@@ -285,6 +285,7 @@ const Nfs4 = struct {
         badxdr = 10036,
         op_illegal = 10044,
         badsession = 10052,
+        serverfault = 10006,
         sequence_pos = 10064,
         op_not_in_session = 10071,
     };
@@ -593,8 +594,12 @@ const Nfs4 = struct {
                 log("  GETATTR \"{s}\" -> {t}", .{ fh.path(), err });
                 return result(w, .getattr, .noent);
             };
+            const fs = s.export_dir.statfs() catch |err| {
+                log("  GETATTR \"{s}\" statfs -> {t}", .{ fh.path(), err });
+                return result(w, .getattr, .serverfault);
+            };
             _ = try result(w, .getattr, .ok);
-            const written = try Attrs.write(w, requested, fh, st, s.limits);
+            const written = try Attrs.write(w, requested, fh, st, fs, s.limits);
             log("  GETATTR \"{s}\": {d} of {d} requested attributes", .{ fh.path(), written, requested.count() });
             return .ok;
         }
@@ -632,6 +637,11 @@ const Nfs4 = struct {
             };
             defer dir.close(s.io);
 
+            const fs = s.export_dir.statfs() catch |err| {
+                log("  READDIR \"{s}\" statfs -> {t}", .{ fh.path(), err });
+                return result(w, .readdir, .serverfault);
+            };
+
             const start = w.pos;
             _ = try result(w, .readdir, .ok);
             try w.fixed(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }); // cookieverf
@@ -647,7 +657,7 @@ const Nfs4 = struct {
                 try w.word(1); // another entry follows
                 try w.hyper(position);
                 try w.bytes(entry.name);
-                _ = try Attrs.write(w, requested, child, st, s.limits);
+                _ = try Attrs.write(w, requested, child, st, fs, s.limits);
                 if (w.pos - start > maxcount) {
                     w.pos = mark;
                     eof = false;
@@ -914,11 +924,148 @@ const Export = struct {
             else => |x| x,
         };
     }
+
+    const StatFs = struct {
+        bsize: u64,
+        blocks: u64,
+        bfree: u64,
+        bavail: u64,
+        files: u64,
+        ffree: u64,
+
+        fn spaceTotal(s: StatFs) u64 {
+            return s.blocks * s.bsize;
+        }
+
+        fn spaceFree(s: StatFs) u64 {
+            return s.bfree * s.bsize;
+        }
+
+        fn spaceAvail(s: StatFs) u64 {
+            return s.bavail * s.bsize;
+        }
+
+        fn spaceUsed(s: StatFs) u64 {
+            return if (s.blocks > s.bfree) (s.blocks - s.bfree) * s.bsize else 0;
+        }
+    };
+
+    const RawStatFs = switch (builtin.os.tag) {
+        .linux => extern struct {
+            f_type: u32,
+            f_bsize: u32,
+            f_blocks_lo: u32,
+            f_blocks_hi: u32,
+            f_bfree_lo: u32,
+            f_bfree_hi: u32,
+            f_bavail_lo: u32,
+            f_bavail_hi: u32,
+            f_files_lo: u32,
+            f_files_hi: u32,
+            f_ffree_lo: u32,
+            f_ffree_hi: u32,
+            f_fsid: [2]i32,
+            f_namelen: u32,
+            f_frsize: u32,
+            f_flags: u32,
+            f_spare: [4]u32,
+
+            fn bsize(r: @This()) u64 {
+                return if (r.f_frsize != 0) r.f_frsize else r.f_bsize;
+            }
+            fn blocks(r: @This()) u64 {
+                return (@as(u64, r.f_blocks_hi) << 32) | r.f_blocks_lo;
+            }
+            fn bfree(r: @This()) u64 {
+                return (@as(u64, r.f_bfree_hi) << 32) | r.f_bfree_lo;
+            }
+            fn bavail(r: @This()) u64 {
+                return (@as(u64, r.f_bavail_hi) << 32) | r.f_bavail_lo;
+            }
+            fn files(r: @This()) u64 {
+                return (@as(u64, r.f_files_hi) << 32) | r.f_files_lo;
+            }
+            fn ffree(r: @This()) u64 {
+                return (@as(u64, r.f_ffree_hi) << 32) | r.f_ffree_lo;
+            }
+        },
+        else => extern struct {
+            f_bsize: u32,
+            f_iosize: i32,
+            f_blocks: u64,
+            f_bfree: u64,
+            f_bavail: u64,
+            f_files: u64,
+            f_ffree: u64,
+            f_fsid: [2]i32,
+            f_owner: u32,
+            f_type: u32,
+            f_flags: u32,
+            f_fssubtype: u32,
+            f_fstypename: [16]u8,
+            f_mntonname: [1024]u8,
+            f_mntfromname: [1024]u8,
+            f_flags_ext: u32,
+            f_reserved: [7]u32,
+
+            fn bsize(r: @This()) u64 {
+                return r.f_bsize;
+            }
+            fn blocks(r: @This()) u64 {
+                return r.f_blocks;
+            }
+            fn bfree(r: @This()) u64 {
+                return r.f_bfree;
+            }
+            fn bavail(r: @This()) u64 {
+                return r.f_bavail;
+            }
+            fn files(r: @This()) u64 {
+                return r.f_files;
+            }
+            fn ffree(r: @This()) u64 {
+                return r.f_ffree;
+            }
+        },
+    };
+
+    const fstatfs_darwin = if (builtin.os.tag == .macos or builtin.os.tag == .ios or builtin.os.tag == .watchos or builtin.os.tag == .tvos or builtin.os.tag == .visionos)
+        switch (builtin.cpu.arch) {
+            .x86_64 => @extern(*const fn (c_int, *RawStatFs) callconv(.c) c_int, .{ .name = "fstatfs$INODE64" }),
+            else => @extern(*const fn (c_int, *RawStatFs) callconv(.c) c_int, .{ .name = "fstatfs" }),
+        }
+    else
+        struct {
+            fn stub(_: c_int, _: *RawStatFs) c_int {
+                return -1;
+            }
+        }.stub;
+
+    fn statfs(e: *const Export) !StatFs {
+        var raw: RawStatFs = undefined;
+        const rc = if (builtin.os.tag == .linux)
+            std.os.linux.syscall3(.fstatfs64, @as(usize, @bitCast(@as(isize, e.dir.handle))), @sizeOf(RawStatFs), @intFromPtr(&raw))
+        else
+            fstatfs_darwin(e.dir.handle, &raw);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {},
+            .ACCES => return error.Access,
+            else => |errno| return std.posix.unexpectedErrno(errno),
+        }
+        return .{
+            .bsize = raw.bsize(),
+            .blocks = raw.blocks(),
+            .bfree = raw.bfree(),
+            .bavail = raw.bavail(),
+            .files = raw.files(),
+            .ffree = raw.ffree(),
+        };
+    }
 };
 
 /// The attributes this server answers, by their numbers in RFC 8881 §5.6/§5.7.
 const Attrs = struct {
-    const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 16, 17, 18, 19, 20, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 47, 52, 53, 55, 75 };
+    const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 52, 53, 55, 75 };
     const words = 3; // bit 75 lives in the third word
 
     const access_read: u32 = 0x01;
@@ -966,14 +1113,14 @@ const Attrs = struct {
 
     /// fattr4: the bitmap of what is actually answered, then the values in
     /// bit order as one opaque. Returns how many attributes were written.
-    fn write(w: *Xdr.Writer, requested: Bitmap, fh: Export.Fh, st: Export.Stat, limits: Nfs4.Limits) !u32 {
+    fn write(w: *Xdr.Writer, requested: Bitmap, fh: Export.Fh, st: Export.Stat, fs: Export.StatFs, limits: Nfs4.Limits) !u32 {
         var scratch: [1024]u8 = undefined;
         var v: Xdr.Writer = .{ .buf = &scratch };
         var answered: Bitmap = .{};
         var n: u32 = 0;
         for (supported) |bit| {
             if (!requested.has(bit)) continue;
-            try value(&v, bit, fh, st, limits);
+            try value(&v, bit, fh, st, fs, limits);
             answered.set(bit);
             n += 1;
         }
@@ -982,7 +1129,7 @@ const Attrs = struct {
         return n;
     }
 
-    fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, limits: Nfs4.Limits) !void {
+    fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export.StatFs, limits: Nfs4.Limits) !void {
         switch (bit) {
             0 => try supported_bitmap.write(v), // supported_attrs
             1 => try v.word(switch (st.kind) { // type: nfs_ftype4
@@ -1009,6 +1156,9 @@ const Attrs = struct {
             18 => try v.word(1), // chown_restricted
             19 => try v.bytes(fh.path()), // filehandle
             20 => try v.hyper(st.ino), // fileid
+            21 => try v.hyper(fs.ffree), // files_avail
+            22 => try v.hyper(fs.ffree), // files_free
+            23 => try v.hyper(fs.files), // files_total
             25 => try v.word(0), // hidden
             26 => try v.word(1), // homogeneous
             27 => try v.hyper(1 << 63), // maxfilesize
@@ -1025,6 +1175,10 @@ const Attrs = struct {
                 try v.word(0);
                 try v.word(0);
             },
+            42 => try v.hyper(fs.spaceAvail()), // space_avail
+            43 => try v.hyper(fs.spaceFree()), // space_free
+            44 => try v.hyper(fs.spaceTotal()), // space_total
+            45 => try v.hyper(fs.spaceUsed()), // space_used
             47 => try nfstime(v, st.atime), // time_access
             52 => try nfstime(v, st.ctime), // time_metadata
             53 => try nfstime(v, st.mtime), // time_modify
