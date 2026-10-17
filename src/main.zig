@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const Io = std.Io;
 
 // ---------------------------------------------------------------- XDR
@@ -152,7 +153,7 @@ const Rpc = struct {
     fn parseCall(record: []const u8) Error!Call {
         var r: Xdr.Reader = .{ .buf = record };
         const xid = try r.word();
-        if (try r.word() != @intFromEnum(MsgType.call)) return error.BadCall;
+        if (try r.word() != @backingInt(MsgType.call)) return error.BadCall;
         if (try r.word() != version) return error.RpcVersion;
         const prog = try r.word();
         const vers = try r.word();
@@ -164,7 +165,7 @@ const Rpc = struct {
     }
 
     fn parseCred(r: *Xdr.Reader) Error!Cred {
-        const flavor: AuthFlavor = @enumFromInt(try r.word());
+        const flavor: AuthFlavor = @fromBackingInt(@intCast(try r.word()));
         const body = try r.bytes();
         if (flavor != .sys) return .{ .flavor = flavor };
         var c: Xdr.Reader = .{ .buf = body };
@@ -179,18 +180,18 @@ const Rpc = struct {
     /// REPLY, MSG_ACCEPTED, a null verifier, then the accept status.
     fn accepted(w: *Xdr.Writer, xid: u32, stat: AcceptStat) Xdr.Error!void {
         try w.word(xid);
-        try w.word(@intFromEnum(MsgType.reply));
-        try w.word(@intFromEnum(ReplyStat.accepted));
-        try w.word(@intFromEnum(AuthFlavor.none));
+        try w.word(@backingInt(MsgType.reply));
+        try w.word(@backingInt(ReplyStat.accepted));
+        try w.word(@backingInt(AuthFlavor.none));
         try w.word(0);
-        try w.word(@intFromEnum(stat));
+        try w.word(@backingInt(stat));
     }
 
     fn denied(w: *Xdr.Writer, xid: u32, stat: RejectStat) Xdr.Error!void {
         try w.word(xid);
-        try w.word(@intFromEnum(MsgType.reply));
-        try w.word(@intFromEnum(ReplyStat.denied));
-        try w.word(@intFromEnum(stat));
+        try w.word(@backingInt(MsgType.reply));
+        try w.word(@backingInt(ReplyStat.denied));
+        try w.word(@backingInt(stat));
         if (stat == .rpc_mismatch) {
             try w.word(version);
             try w.word(version);
@@ -270,7 +271,16 @@ const Nfs4 = struct {
 
     const Status = enum(u32) {
         ok = 0,
+        noent = 2,
+        access = 13,
+        notdir = 20,
+        inval = 22,
+        nametoolong = 63,
+        badhandle = 10001,
+        bad_cookie = 10003,
         notsupp = 10004,
+        toosmall = 10005,
+        nofilehandle = 10020,
         minor_vers_mismatch = 10021,
         badxdr = 10036,
         op_illegal = 10044,
@@ -331,10 +341,13 @@ const Nfs4 = struct {
     const Server = struct {
         limits: Limits = .{},
         boot: u64,
+        io: Io,
+        export_dir: Export,
         next_clientid: u64 = 1,
         clientid: ?u64 = null,
         session: ?[16]u8 = null,
         granted: ?ChannelAttrs = null,
+
         fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer) !void {
             var r: Xdr.Reader = .{ .buf = call.args };
             const tag = try r.bytes();
@@ -347,25 +360,26 @@ const Nfs4 = struct {
             const count_at = try w.hole();
 
             if (minorversion != minor) {
-                w.patch(status_at, @intFromEnum(Status.minor_vers_mismatch));
+                w.patch(status_at, @backingInt(Status.minor_vers_mismatch));
                 return;
             }
 
             var done: u32 = 0;
             var status: Status = .ok;
+            var current: ?Export.Fh = null;
             while (done < nops and status == .ok) : (done += 1) {
-                const op: Op = @enumFromInt(try r.word());
+                const op: Op = @fromBackingInt(@intCast(try r.word()));
                 if (done == 0 and !startsCompound(op)) {
-                    try w.word(@intFromEnum(op));
-                    status = .op_not_in_session;
-                    try w.word(@intFromEnum(status));
+                    try w.word(@backingInt(op));
+                    status = try s.operation(op, &r, w, &current);
+                    try w.word(@backingInt(status));
                     log("  {t} first, without a SEQUENCE -> {t}", .{ op, status });
                     done += 1;
                     break;
                 }
-                status = try s.operation(op, &r, w);
+                status = try s.operation(op, &r, w, &current);
             }
-            w.patch(status_at, @intFromEnum(status));
+            w.patch(status_at, @backingInt(status));
             w.patch(count_at, done);
         }
 
@@ -378,11 +392,75 @@ const Nfs4 = struct {
 
         /// Every result starts with the opcode and the status; a successful
         /// result continues with its body. Each handler writes all three.
-        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
+        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) !Status {
             switch (op) {
                 .exchange_id => return s.exchangeId(r, w),
                 .create_session => return s.createSession(r, w),
                 .sequence => return s.sequenceOp(r, w),
+                .putrootfh => {
+                    current.* = Export.Fh.root;
+                    log("  PUTROOTFH", .{});
+                    return result(w, op, .ok);
+                },
+                .putfh => {
+                    const raw = try r.bytes();
+                    const fh = Export.Fh.decode(raw) orelse {
+                        log("  PUTFH {d} bytes -> badhandle", .{raw.len});
+                        return result(w, op, .badhandle);
+                    };
+                    log("  PUTFH \"{s}\"", .{fh.path()});
+                    current.* = fh;
+                    return result(w, op, .ok);
+                },
+                .getfh => {
+                    const fh = current.* orelse return result(w, op, .nofilehandle);
+                    _ = try result(w, op, .ok);
+                    try w.bytes(fh.path());
+                    return .ok;
+                },
+                .lookup => {
+                    const name = try r.bytes();
+                    const dir = current.* orelse return result(w, op, .nofilehandle);
+                    if (name.len == 0) return result(w, op, .inval);
+                    const child = dir.child(name) catch |err| {
+                        const st: Status = switch (err) {
+                            error.NameTooLong => .nametoolong,
+                            error.BadName => .noent,
+                        };
+                        log("  LOOKUP \"{s}\" -> {t}", .{ name, st });
+                        return result(w, op, st);
+                    };
+                    _ = s.export_dir.stat(s.io, child) catch |err| {
+                        log("  LOOKUP \"{s}\" -> {t}", .{ name, err });
+                        return result(w, op, .noent);
+                    };
+                    log("  LOOKUP \"{s}\" -> \"{s}\"", .{ name, child.path() });
+                    current.* = child;
+                    return result(w, op, .ok);
+                },
+                .lookupp => {
+                    const fh = current.* orelse return result(w, op, .nofilehandle);
+                    const parent = fh.parent() orelse {
+                        log("  LOOKUPP at the root -> noent", .{});
+                        return result(w, op, .noent);
+                    };
+                    log("  LOOKUPP -> \"{s}\"", .{parent.path()});
+                    current.* = parent;
+                    return result(w, op, .ok);
+                },
+                .getattr => return s.getattr(r, w, current.*),
+                .access => return s.accessOp(r, w, current.*),
+                .readdir => return s.readdir(r, w, current.*),
+                .secinfo_no_name => {
+                    const style = try r.word();
+                    if (current.* == null) return result(w, op, .nofilehandle);
+                    log("  SECINFO_NO_NAME style {d} -> AUTH_SYS only", .{style});
+                    _ = try result(w, op, .ok);
+                    try w.word(1); // one flavor follows
+                    try w.word(@backingInt(Rpc.AuthFlavor.sys));
+                    current.* = null; // consumed on success, per the spec
+                    return .ok;
+                },
                 .reclaim_complete => {
                     const one_fs = try r.boolean();
                     log("  RECLAIM_COMPLETE one_fs={}", .{one_fs});
@@ -396,7 +474,7 @@ const Nfs4 = struct {
                 },
 
                 _ => {
-                    log("  op {d} is not an NFSv4.1 operation -> op_illegal", .{@intFromEnum(op)});
+                    log("  op {d} is not an NFSv4.1 operation -> op_illegal", .{@backingInt(op)});
                     return result(w, .illegal, .op_illegal);
                 },
                 else => {
@@ -407,8 +485,8 @@ const Nfs4 = struct {
         }
 
         fn result(w: *Xdr.Writer, op: Op, status: Status) !Status {
-            try w.word(@intFromEnum(op));
-            try w.word(@intFromEnum(status));
+            try w.word(@backingInt(op));
+            try w.word(@backingInt(status));
             return status;
         }
 
@@ -461,7 +539,7 @@ const Nfs4 = struct {
             const n_sec = try r.word();
             var i: u32 = 0;
             while (i < n_sec) : (i += 1) {
-                const flavor: Rpc.AuthFlavor = @enumFromInt(try r.word());
+                const flavor: Rpc.AuthFlavor = @fromBackingInt(@intCast(try r.word()));
                 switch (flavor) {
                     .none => {},
                     .sys => {
@@ -505,6 +583,85 @@ const Nfs4 = struct {
             try w.word(flags & ~create_session_flag_conn_back_chan & ~@as(u32, 1));
             try granted.write(w);
             try back.write(w);
+            return .ok;
+        }
+
+        fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+            const requested = try Attrs.readBitmap(r);
+            const fh = current orelse return result(w, .getattr, .nofilehandle);
+            const st = s.export_dir.stat(s.io, fh) catch |err| {
+                log("  GETATTR \"{s}\" -> {t}", .{ fh.path(), err });
+                return result(w, .getattr, .noent);
+            };
+            _ = try result(w, .getattr, .ok);
+            const written = try Attrs.write(w, requested, fh, st, s.limits);
+            log("  GETATTR \"{s}\": {d} of {d} requested attributes", .{ fh.path(), written, requested.count() });
+            return .ok;
+        }
+
+        fn accessOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+            const asked = try r.word();
+            const fh = current orelse return result(w, .access, .nofilehandle);
+            const st = s.export_dir.stat(s.io, fh) catch return result(w, .access, .noent);
+            // Read-only by construction: nothing past READ, LOOKUP and EXECUTE is
+            // ever granted, and those follow the mode's r and x bits, any class.
+            var rights: u32 = 0;
+            if (st.mode & 0o444 != 0) rights |= Attrs.access_read;
+            if (st.mode & 0o111 != 0) rights |= if (st.kind == .directory) Attrs.access_lookup else Attrs.access_execute;
+            const granted = asked & rights;
+            log("  ACCESS \"{s}\" asked 0x{x:0>2} -> 0x{x:0>2}", .{ fh.path(), asked, granted });
+            _ = try result(w, .access, .ok);
+            try w.word(asked & Attrs.access_all);
+            try w.word(granted);
+            return .ok;
+        }
+
+        fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+            const cookie = try r.hyper();
+            _ = try r.fixed(8); // cookieverf, ignored: our cookies are positions
+            const dircount = try r.word();
+            const maxcount = try r.word();
+            const requested = try Attrs.readBitmap(r);
+            const fh = current orelse return result(w, .readdir, .nofilehandle);
+            if (cookie == 1 or cookie == 2) return result(w, .readdir, .bad_cookie);
+            log("  READDIR \"{s}\" from cookie {d}, dircount {d} maxcount {d}", .{ fh.path(), cookie, dircount, maxcount });
+
+            var dir = s.export_dir.open(s.io, fh) catch |err| {
+                log("    -> {t}", .{err});
+                return result(w, .readdir, if (err == error.NotDir) .notdir else .noent);
+            };
+            defer dir.close(s.io);
+
+            const start = w.pos;
+            _ = try result(w, .readdir, .ok);
+            try w.fixed(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }); // cookieverf
+            var it = dir.iterate();
+            var position: u64 = 3; // 0 starts over; 1 and 2 are reserved by the spec
+            var listed: u32 = 0;
+            var eof = true;
+            while (try it.next(s.io)) |entry| : (position += 1) {
+                if (position <= cookie) continue;
+                const child = fh.child(entry.name) catch continue;
+                const st = s.export_dir.stat(s.io, child) catch continue;
+                const mark = w.pos;
+                try w.word(1); // another entry follows
+                try w.hyper(position);
+                try w.bytes(entry.name);
+                _ = try Attrs.write(w, requested, child, st, s.limits);
+                if (w.pos - start > maxcount) {
+                    w.pos = mark;
+                    eof = false;
+                    if (listed == 0) {
+                        w.pos = start;
+                        return result(w, .readdir, .toosmall);
+                    }
+                    break;
+                }
+                listed += 1;
+            }
+            try w.word(0); // no more entries
+            try w.word(@intFromBool(eof));
+            log("    {d} entries, eof={}", .{ listed, eof });
             return .ok;
         }
 
@@ -572,7 +729,7 @@ fn serve(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, in_buf: []u8, out_
             try Rpc.accepted(&w, call.xid, .prog_mismatch);
             try w.word(Nfs4.version);
             try w.word(Nfs4.version);
-        } else switch (@as(Nfs4.Proc, @enumFromInt(call.proc))) {
+        } else switch (@as(Nfs4.Proc, @fromBackingInt(@intCast(call.proc)))) {
             .null => {
                 log("NULL", .{});
                 try Rpc.accepted(&w, call.xid, .success);
@@ -584,7 +741,7 @@ fn serve(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, in_buf: []u8, out_
                     error.Truncated, error.BadLength => {
                         log("  arguments did not decode ({t}) -> garbage_args", .{err});
                         w.pos = before - 4;
-                        try w.word(@intFromEnum(Rpc.AcceptStat.garbage_args));
+                        try w.word(@backingInt(Rpc.AcceptStat.garbage_args));
                     },
                     else => return err,
                 };
@@ -598,15 +755,311 @@ fn serve(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, in_buf: []u8, out_
     }
 }
 
+// ---------------------------------------------------------------- the export
+
+/// One directory, served read-only. A filehandle is the path below it.
+const Export = struct {
+    dir: Io.Dir,
+    name: []const u8,
+
+    const Fh = struct {
+        buf: [max_len]u8 = undefined,
+        len: u8 = 0,
+
+        const max_len = 128; // NFS4_FHSIZE
+        const root: Fh = blk: {
+            var fh: Fh = .{ .len = 1 };
+            fh.buf[0] = '/';
+            break :blk fh;
+        };
+
+        /// The handle as sent on the wire: "/" for the root, "/a/b" below it.
+        fn path(fh: *const Fh) []const u8 {
+            return fh.buf[0..fh.len];
+        }
+
+        /// The same handle as a path relative to the export directory.
+        fn relative(fh: *const Fh) []const u8 {
+            return if (fh.len == 1) "." else fh.buf[1..fh.len];
+        }
+
+        fn decode(raw: []const u8) ?Fh {
+            if (raw.len == 0 or raw.len > max_len or raw[0] != '/') return null;
+            if (raw.len > 1) {
+                if (raw[raw.len - 1] == '/') return null;
+                var it = std.mem.splitScalar(u8, raw[1..], '/');
+                while (it.next()) |part| if (!validName(part)) return null;
+            }
+            var fh: Fh = .{ .len = @intCast(raw.len) };
+            @memcpy(fh.buf[0..raw.len], raw);
+            return fh;
+        }
+
+        fn child(dir: Fh, name: []const u8) error{ BadName, NameTooLong }!Fh {
+            if (!validName(name)) return error.BadName;
+            const sep: usize = if (dir.len == 1) 0 else 1;
+            if (dir.len + sep + name.len > max_len) return error.NameTooLong;
+            var fh = dir;
+            if (sep == 1) fh.buf[fh.len] = '/';
+            @memcpy(fh.buf[fh.len + sep ..][0..name.len], name);
+            fh.len += @intCast(sep + name.len);
+            return fh;
+        }
+
+        fn parent(fh: Fh) ?Fh {
+            if (fh.len == 1) return null;
+            const cut = std.mem.lastIndexOfScalar(u8, fh.path(), '/').?;
+            var p = fh;
+            p.len = @intCast(@max(cut, 1));
+            return p;
+        }
+
+        fn validName(name: []const u8) bool {
+            if (name.len == 0) return false;
+            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+            return std.mem.indexOfAny(u8, name, "/\x00") == null;
+        }
+    };
+
+    const Stat = struct {
+        kind: enum { file, directory, symlink, other },
+        ino: u64,
+        mode: u32,
+        nlink: u32,
+        uid: u32,
+        gid: u32,
+        size: u64,
+        atime: Time,
+        mtime: Time,
+        ctime: Time,
+
+        const Time = struct { sec: i64, nsec: u32 };
+    };
+
+    /// The kernel's own stat record. std's File.Stat has no uid or gid, and
+    /// on Linux std reaches the kernel through statx, which a 3.2 kernel
+    /// does not have, so on Linux this is the ARM EABI `struct stat64` and
+    /// the fstatat64 syscall; elsewhere it is libc's fstatat.
+    const Raw = switch (builtin.os.tag) {
+        .linux => extern struct {
+            dev: u64,
+            pad0: [4]u8,
+            ino_truncated: u32,
+            mode: u32,
+            nlink: u32,
+            uid: u32,
+            gid: u32,
+            rdev: u64,
+            pad3: [4]u8,
+            size: i64,
+            blksize: u32,
+            blocks: u64,
+            atime: u32,
+            atime_nsec: u32,
+            mtime: u32,
+            mtime_nsec: u32,
+            ctime: u32,
+            ctime_nsec: u32,
+            ino: u64,
+        },
+        else => std.c.Stat,
+    };
+
+    fn stat(e: *const Export, io: Io, fh: Fh) !Stat {
+        _ = io;
+        var z: [Fh.max_len + 2:0]u8 = undefined;
+        const rel = fh.relative();
+        @memcpy(z[0..rel.len], rel);
+        z[rel.len] = 0;
+        var st: Raw = undefined;
+        const rc = if (builtin.os.tag == .linux)
+            std.os.linux.syscall4(.fstatat64, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&z), @intFromPtr(&st), 0x100) // AT_SYMLINK_NOFOLLOW
+        else
+            std.c.fstatat(e.dir.handle, &z, &st, std.c.AT.SYMLINK_NOFOLLOW);
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {},
+            .NOENT => return error.NoEnt,
+            .NOTDIR => return error.NotDir,
+            .ACCES => return error.Access,
+            else => |errno| return std.posix.unexpectedErrno(errno),
+        }
+        const mode: u32 = @intCast(st.mode);
+        return .{
+            .kind = switch (mode & std.posix.S.IFMT) {
+                std.posix.S.IFREG => .file,
+                std.posix.S.IFDIR => .directory,
+                std.posix.S.IFLNK => .symlink,
+                else => .other,
+            },
+            .ino = @intCast(st.ino),
+            .mode = mode & 0o7777,
+            .nlink = @intCast(st.nlink),
+            .uid = @intCast(st.uid),
+            .gid = @intCast(st.gid),
+            .size = @intCast(st.size),
+            .atime = if (builtin.os.tag == .linux) .{ .sec = st.atime, .nsec = st.atime_nsec } else time(st.atime()),
+            .mtime = if (builtin.os.tag == .linux) .{ .sec = st.mtime, .nsec = st.mtime_nsec } else time(st.mtime()),
+            .ctime = if (builtin.os.tag == .linux) .{ .sec = st.ctime, .nsec = st.ctime_nsec } else time(st.ctime()),
+        };
+    }
+
+    fn time(ts: std.c.timespec) Stat.Time {
+        return .{ .sec = @intCast(ts.sec), .nsec = @intCast(ts.nsec) };
+    }
+
+    fn open(e: *const Export, io: Io, fh: Fh) !Io.Dir {
+        return e.dir.openDir(io, fh.relative(), .{ .iterate = true }) catch |err| switch (err) {
+            error.NotDir => error.NotDir,
+            error.FileNotFound => error.NoEnt,
+            else => |x| x,
+        };
+    }
+};
+
+/// The attributes this server answers, by their numbers in RFC 8881 §5.6/§5.7.
+const Attrs = struct {
+    const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 16, 17, 18, 19, 20, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 47, 52, 53, 55, 75 };
+    const words = 3; // bit 75 lives in the third word
+
+    const access_read: u32 = 0x01;
+    const access_lookup: u32 = 0x02;
+    const access_execute: u32 = 0x20;
+    const access_all: u32 = 0x3f;
+
+    const Bitmap = struct {
+        w: [words]u32 = .{ 0, 0, 0 },
+
+        fn has(b: Bitmap, bit: u8) bool {
+            return b.w[bit / 32] >> @intCast(bit % 32) & 1 == 1;
+        }
+
+        fn set(b: *Bitmap, bit: u8) void {
+            b.w[bit / 32] |= @as(u32, 1) << @intCast(bit % 32);
+        }
+
+        fn count(b: Bitmap) u32 {
+            return @popCount(b.w[0]) + @popCount(b.w[1]) + @popCount(b.w[2]);
+        }
+
+        fn write(b: Bitmap, w: *Xdr.Writer) !void {
+            try w.word(words);
+            for (b.w) |x| try w.word(x);
+        }
+    };
+
+    const supported_bitmap: Bitmap = blk: {
+        var b: Bitmap = .{};
+        for (supported) |bit| b.set(bit);
+        break :blk b;
+    };
+
+    fn readBitmap(r: *Xdr.Reader) !Bitmap {
+        const n = try r.word();
+        var b: Bitmap = .{};
+        var i: u32 = 0;
+        while (i < n) : (i += 1) {
+            const x = try r.word();
+            if (i < words) b.w[i] = x;
+        }
+        return b;
+    }
+
+    /// fattr4: the bitmap of what is actually answered, then the values in
+    /// bit order as one opaque. Returns how many attributes were written.
+    fn write(w: *Xdr.Writer, requested: Bitmap, fh: Export.Fh, st: Export.Stat, limits: Nfs4.Limits) !u32 {
+        var scratch: [1024]u8 = undefined;
+        var v: Xdr.Writer = .{ .buf = &scratch };
+        var answered: Bitmap = .{};
+        var n: u32 = 0;
+        for (supported) |bit| {
+            if (!requested.has(bit)) continue;
+            try value(&v, bit, fh, st, limits);
+            answered.set(bit);
+            n += 1;
+        }
+        try answered.write(w);
+        try w.bytes(v.written());
+        return n;
+    }
+
+    fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, limits: Nfs4.Limits) !void {
+        switch (bit) {
+            0 => try supported_bitmap.write(v), // supported_attrs
+            1 => try v.word(switch (st.kind) { // type: nfs_ftype4
+                .file => 1,
+                .directory => 2,
+                .symlink => 5,
+                .other => 7, // NF4SOCK, the least wrong of the rest
+            }),
+            2 => try v.word(0), // fh_expire_type: FH4_PERSISTENT
+            3 => try v.hyper(@as(u64, @intCast(st.mtime.sec)) * std.time.ns_per_s + st.mtime.nsec), // change
+            4 => try v.hyper(st.size),
+            5 => try v.word(1), // link_support
+            6 => try v.word(0), // symlink_support
+            7 => try v.word(0), // named_attr
+            8 => { // fsid
+                try v.hyper(0x6261_7267); // "barg"
+                try v.hyper(0);
+            },
+            9 => try v.word(1), // unique_handles
+            10 => try v.word(lease_seconds),
+            13 => try v.word(0), // aclsupport: none
+            16 => try v.word(0), // case_insensitive
+            17 => try v.word(1), // case_preserving
+            18 => try v.word(1), // chown_restricted
+            19 => try v.bytes(fh.path()), // filehandle
+            20 => try v.hyper(st.ino), // fileid
+            25 => try v.word(0), // hidden
+            26 => try v.word(1), // homogeneous
+            27 => try v.hyper(1 << 63), // maxfilesize
+            28 => try v.word(1), // maxlink
+            29 => try v.word(255), // maxname
+            30 => try v.hyper(limits.max_response - 4096), // maxread
+            31 => try v.hyper(limits.max_request - 4096), // maxwrite
+            33 => try v.word(st.mode), // mode
+            34 => try v.word(1), // no_trunc
+            35 => try v.word(st.nlink), // numlinks
+            36 => try v.bytes(try numeric(st.uid)), // owner
+            37 => try v.bytes(try numeric(st.gid)), // owner_group
+            41 => { // rawdev
+                try v.word(0);
+                try v.word(0);
+            },
+            47 => try nfstime(v, st.atime), // time_access
+            52 => try nfstime(v, st.ctime), // time_metadata
+            53 => try nfstime(v, st.mtime), // time_modify
+            55 => try v.hyper(st.ino), // mounted_on_fileid
+            75 => try v.word(0), // suppattr_exclcreat: an empty bitmap
+            else => unreachable,
+        }
+    }
+
+    const lease_seconds: u32 = 90;
+
+    fn nfstime(v: *Xdr.Writer, t: Export.Stat.Time) !void {
+        try v.hyper(@bitCast(t.sec));
+        try v.word(t.nsec);
+    }
+
+    threadlocal var numeric_buf: [16]u8 = undefined;
+
+    /// RFC 8881 §5.9: a decimal string with no leading zeros may stand for a uid or gid.
+    fn numeric(id: u32) ![]const u8 {
+        return std.fmt.bufPrint(&numeric_buf, "{d}", .{id});
+    }
+};
+
 pub fn main(init: std.process.Init.Minimal) !void {
     var threaded: Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
 
     var port: u16 = 20490;
+    var export_path: []const u8 = ".";
     var args = init.args.iterate();
     _ = args.next();
     if (args.next()) |arg| port = try std.fmt.parseInt(u16, arg, 10);
+    if (args.next()) |arg| export_path = arg;
 
     const limits: Nfs4.Limits = .{};
     const in_buf = try std.heap.page_allocator.alloc(u8, limits.max_request);
@@ -614,13 +1067,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     const now = Io.Clock.Timestamp.now(io, .real);
     const seconds: u64 = @intCast(@divTrunc(now.raw.nanoseconds, std.time.ns_per_s));
-    var server: Nfs4.Server = .{ .limits = limits, .boot = seconds & 0xffff_ffff };
+    const export_dir = try Io.Dir.cwd().openDir(io, export_path, .{ .iterate = true });
+    var server: Nfs4.Server = .{
+        .limits = limits,
+        .boot = seconds & 0xffff_ffff,
+        .io = io,
+        .export_dir = .{ .dir = export_dir, .name = export_path },
+    };
 
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try addr.listen(io, .{ .reuse_address = false });
     defer listener.deinit(io);
-    log("barge: NFSv4.1 on {f}, granting up to {d}-byte requests and replies, {d} slots", .{ addr, limits.max_request, limits.slots });
-
+    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots", .{ addr, export_path, limits.max_request, limits.slots });
     while (true) {
         const stream = try listener.accept(io);
         log("connection from {f}", .{stream.socket.address});
@@ -629,4 +1087,3 @@ pub fn main(init: std.process.Init.Minimal) !void {
         log("connection closed", .{});
     }
 }
-
