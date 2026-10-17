@@ -839,6 +839,7 @@ const Export = struct {
         uid: u32,
         gid: u32,
         size: u64,
+        allocated_bytes: u64,
         atime: Time,
         mtime: Time,
         ctime: Time,
@@ -907,6 +908,7 @@ const Export = struct {
             .uid = @intCast(st.uid),
             .gid = @intCast(st.gid),
             .size = @intCast(st.size),
+            .allocated_bytes = @as(u64, @intCast(st.blocks)) * 512,
             .atime = if (builtin.os.tag == .linux) .{ .sec = st.atime, .nsec = st.atime_nsec } else time(st.atime()),
             .mtime = if (builtin.os.tag == .linux) .{ .sec = st.mtime, .nsec = st.mtime_nsec } else time(st.mtime()),
             .ctime = if (builtin.os.tag == .linux) .{ .sec = st.ctime, .nsec = st.ctime_nsec } else time(st.ctime()),
@@ -943,10 +945,6 @@ const Export = struct {
 
         fn spaceAvail(s: StatFs) u64 {
             return s.bavail * s.bsize;
-        }
-
-        fn spaceUsed(s: StatFs) u64 {
-            return if (s.blocks > s.bfree) (s.blocks - s.bfree) * s.bsize else 0;
         }
     };
 
@@ -1178,7 +1176,7 @@ const Attrs = struct {
             42 => try v.hyper(fs.spaceAvail()), // space_avail
             43 => try v.hyper(fs.spaceFree()), // space_free
             44 => try v.hyper(fs.spaceTotal()), // space_total
-            45 => try v.hyper(fs.spaceUsed()), // space_used
+            45 => try v.hyper(st.allocated_bytes), // space_used: allocated to this object
             47 => try nfstime(v, st.atime), // time_access
             52 => try nfstime(v, st.ctime), // time_metadata
             53 => try nfstime(v, st.mtime), // time_modify
@@ -1202,6 +1200,46 @@ const Attrs = struct {
         return std.fmt.bufPrint(&numeric_buf, "{d}", .{id});
     }
 };
+
+test "filesystem attributes preserve 64-bit counters and per-object allocation" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const file = try tmp.dir.createFile(io, "sparse", .{});
+    defer file.close(io);
+    try file.setLength(io, 1 << 30);
+    const export_dir: Export = .{ .dir = tmp.dir, .name = "." };
+    const fh = try Export.Fh.root.child("sparse");
+    const st = try export_dir.stat(io, fh);
+    try std.testing.expectEqual(@as(u64, 1 << 30), st.size);
+    try std.testing.expect(st.allocated_bytes < st.size);
+    // Exercise the real fstatfs ABI as well as counters beyond 32 bits.
+    const actual = try export_dir.statfs();
+    try std.testing.expect(actual.bsize > 0);
+    try std.testing.expect(actual.blocks >= actual.bfree);
+    const fs: Export.StatFs = .{
+        .bsize = 4096,
+        .blocks = (1 << 32) + 100,
+        .bfree = (1 << 32) + 20,
+        .bavail = (1 << 32) + 10,
+        .files = (1 << 32) + 200,
+        .ffree = (1 << 32) + 30,
+    };
+    var requested: Attrs.Bitmap = .{};
+    for ([_]u8{ 21, 22, 23, 42, 43, 44, 45 }) |bit| requested.set(bit);
+    var buf: [128]u8 = undefined;
+    var w: Xdr.Writer = .{ .buf = &buf };
+    try std.testing.expectEqual(@as(u32, 7), try Attrs.write(&w, requested, fh, st, fs, .{}));
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    const answered = try Attrs.readBitmap(&r);
+    try std.testing.expectEqual(requested, answered);
+    var values: Xdr.Reader = .{ .buf = try r.bytes() };
+    for ([_]u64{ fs.ffree, fs.ffree, fs.files, fs.bavail * 4096, fs.bfree * 4096, fs.blocks * 4096, st.allocated_bytes }) |expected| {
+        try std.testing.expectEqual(expected, try values.hyper());
+    }
+    try std.testing.expectEqual(@as(usize, 0), values.remaining());
+    try std.testing.expectEqual(@as(usize, 0), r.remaining());
+}
 
 pub fn main(init: std.process.Init.Minimal) !void {
     var threaded: Io.Threaded = .init(std.heap.page_allocator, .{});
