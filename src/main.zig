@@ -1285,3 +1285,27 @@ test "a SEQUENCE that is not first gets NFS4ERR_SEQUENCE_POS and stops the compo
     try std.testing.expectEqual(@backingInt(Nfs4.Status.sequence_pos), try r.word());
     try std.testing.expectEqual(0, r.remaining());
 }
+
+test "a first op that does not start a compound gets NFS4ERR_OP_NOT_IN_SESSION and does not run" {
+    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined, .session = @splat(0xab) };
+
+    var args_buf: [64]u8 = undefined;
+    var a: Xdr.Writer = .{ .buf = &args_buf };
+    try a.bytes("putrootfh");
+    try a.word(Nfs4.minor);
+    try a.word(2);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.getfh));
+
+    var out_buf: [64]u8 = undefined;
+    var w: Xdr.Writer = .{ .buf = &out_buf };
+    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.op_not_in_session), try r.word());
+    try std.testing.expectEqualStrings("putrootfh", try r.bytes());
+    try std.testing.expectEqual(1, try r.word());
+    try std.testing.expectEqual(@backingInt(Nfs4.Op.putrootfh), try r.word());
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.op_not_in_session), try r.word());
+    try std.testing.expectEqual(0, r.remaining());
+}
