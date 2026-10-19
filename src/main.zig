@@ -372,7 +372,7 @@ const Nfs4 = struct {
                 const op: Op = @fromBackingInt(@intCast(try r.word()));
                 if (done == 0 and !startsCompound(op)) {
                     try w.word(@backingInt(op));
-                    status = try s.operation(op, &r, w, &current);
+                    status = .op_not_in_session;
                     try w.word(@backingInt(status));
                     log("  {t} first, without a SEQUENCE -> {t}", .{ op, status });
                     done += 1;
