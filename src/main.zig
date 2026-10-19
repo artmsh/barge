@@ -378,6 +378,11 @@ const Nfs4 = struct {
                     done += 1;
                     break;
                 }
+                if (done > 0 and op == .sequence) {
+                    status = try result(w, op, .sequence_pos);
+                    log("  SEQUENCE at position {d}, not first -> {t}", .{ done, status });
+                    continue;
+                }
                 status = try s.operation(op, &r, w, &current);
             }
             w.patch(status_at, @backingInt(status));
@@ -1245,4 +1250,38 @@ pub fn main(init: std.process.Init.Minimal) !void {
         stream.close(io);
         log("connection closed", .{});
     }
+}
+
+test "a SEQUENCE that is not first gets NFS4ERR_SEQUENCE_POS and stops the compound" {
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+
+    var args_buf: [256]u8 = undefined;
+    var a: Xdr.Writer = .{ .buf = &args_buf };
+    try a.bytes("two_sequence");
+    try a.word(Nfs4.minor);
+    try a.word(3);
+    for (0..2) |_| {
+        try a.word(@backingInt(Nfs4.Op.sequence));
+        try a.fixed(&sid);
+        for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+    }
+    try a.word(@backingInt(Nfs4.Op.reclaim_complete));
+    try a.word(0);
+
+    var out_buf: [256]u8 = undefined;
+    var w: Xdr.Writer = .{ .buf = &out_buf };
+    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.sequence_pos), try r.word());
+    try std.testing.expectEqualStrings("two_sequence", try r.bytes());
+    try std.testing.expectEqual(2, try r.word());
+    try std.testing.expectEqual(@backingInt(Nfs4.Op.sequence), try r.word());
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.ok), try r.word());
+    _ = try r.fixed(16 + 5 * 4);
+    try std.testing.expectEqual(@backingInt(Nfs4.Op.sequence), try r.word());
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.sequence_pos), try r.word());
+    try std.testing.expectEqual(0, r.remaining());
 }
