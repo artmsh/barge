@@ -281,6 +281,7 @@ const Nfs4 = struct {
         notsupp = 10004,
         toosmall = 10005,
         serverfault = 10006,
+        not_same = 10027,
         nofilehandle = 10020,
         minor_vers_mismatch = 10021,
         badxdr = 10036,
@@ -633,7 +634,7 @@ const Nfs4 = struct {
 
         fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
             const cookie = try r.hyper();
-            _ = try r.fixed(8); // cookieverf, ignored: our cookies are positions
+            const cookieverf = try r.fixed(8);
             const dircount = try r.word();
             const maxcount = try r.word();
             const requested = try Attrs.readBitmap(r);
@@ -647,6 +648,17 @@ const Nfs4 = struct {
             };
             defer dir.close(s.io);
 
+            // Cookies are positions, so they mean something only while the
+            // directory has the mtime they were handed out under. RFC 8881
+            // 18.23.3: cookieverf is zero on cookie 0, and on any other cookie
+            // a verifier that is no longer valid gets NFS4ERR_NOT_SAME.
+            const dst = s.export_dir.stat(s.io, fh) catch return result(w, .readdir, .noent);
+            const verf = Export.verifier(dst);
+            if (cookie != 0 and !std.mem.eql(u8, cookieverf, &verf)) {
+                log("    cookieverf {x} is not {x}: the directory changed -> not_same", .{ cookieverf, verf });
+                return result(w, .readdir, .not_same);
+            }
+
             const fs = s.export_dir.statfs() catch |err| {
                 log("  READDIR \"{s}\" statfs -> {t}", .{ fh.path(), err });
                 return result(w, .readdir, .serverfault);
@@ -654,7 +666,7 @@ const Nfs4 = struct {
 
             const start = w.pos;
             _ = try result(w, .readdir, .ok);
-            try w.fixed(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }); // cookieverf
+            try w.fixed(&verf);
             var it = dir.iterate();
             var position: u64 = 3; // 0 starts over; 1 and 2 are reserved by the spec
             var listed: u32 = 0;
@@ -923,6 +935,14 @@ const Export = struct {
             .mtime = if (builtin.os.tag == .linux) .{ .sec = st.mtime, .nsec = st.mtime_nsec } else time(st.mtime()),
             .ctime = if (builtin.os.tag == .linux) .{ .sec = st.ctime, .nsec = st.ctime_nsec } else time(st.ctime()),
         };
+    }
+
+    /// READDIR's cookieverf: the directory's mtime in nanoseconds, big-endian.
+    /// A create, unlink or rename inside the directory changes it.
+    fn verifier(st: Stat) [8]u8 {
+        var out: [8]u8 = undefined;
+        std.mem.writeInt(u64, &out, @as(u64, @intCast(st.mtime.sec)) * std.time.ns_per_s + st.mtime.nsec, .big);
+        return out;
     }
 
     fn time(ts: std.c.timespec) Stat.Time {
@@ -1265,4 +1285,45 @@ test "a first op that does not start a compound gets NFS4ERR_OP_NOT_IN_SESSION a
     try std.testing.expectEqual(@backingInt(Nfs4.Op.putrootfh), try r.word());
     try std.testing.expectEqual(@backingInt(Nfs4.Status.op_not_in_session), try r.word());
     try std.testing.expectEqual(0, r.remaining());
+}
+
+test "a READDIR continued with the verifier of an older listing gets NFS4ERR_NOT_SAME" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "c" }) |n| (try tmp.dir.createFile(io, n, .{})).close(io);
+
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+
+    const verf = Export.verifier(try server.export_dir.stat(io, Export.Fh.root));
+    try std.testing.expectEqual(Nfs4.Status.ok, try readdirStatus(&server, 3, &verf));
+    try std.testing.expectEqual(Nfs4.Status.not_same, try readdirStatus(&server, 3, &@as([8]u8, @splat(0))));
+    try std.testing.expectEqual(Nfs4.Status.ok, try readdirStatus(&server, 0, &@as([8]u8, @splat(0))));
+
+    (try tmp.dir.createFile(io, "d", .{})).close(io);
+    try std.testing.expectEqual(Nfs4.Status.not_same, try readdirStatus(&server, 3, &verf));
+}
+
+fn readdirStatus(server: *Nfs4.Server, cookie: u64, verf: *const [8]u8) !Nfs4.Status {
+    var args_buf: [256]u8 = undefined;
+    var a: Xdr.Writer = .{ .buf = &args_buf };
+    try a.bytes("readdir");
+    try a.word(Nfs4.minor);
+    try a.word(3);
+    try a.word(@backingInt(Nfs4.Op.sequence));
+    try a.fixed(&server.session.?);
+    for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.readdir));
+    try a.hyper(cookie);
+    try a.fixed(verf);
+    for ([_]u32{ 4096, 4096, 0 }) |v| try a.word(v); // dircount, maxcount, no attributes
+
+    var out_buf: [4096]u8 = undefined;
+    var w: Xdr.Writer = .{ .buf = &out_buf };
+    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    return @fromBackingInt(@intCast(try r.word()));
 }
