@@ -849,6 +849,7 @@ const Export = struct {
         uid: u32,
         gid: u32,
         size: u64,
+        allocated_bytes: u64,
         atime: Time,
         mtime: Time,
         ctime: Time,
@@ -917,6 +918,7 @@ const Export = struct {
             .uid = @intCast(st.uid),
             .gid = @intCast(st.gid),
             .size = @intCast(st.size),
+            .allocated_bytes = @as(u64, @intCast(st.blocks)) * 512,
             .atime = if (builtin.os.tag == .linux) .{ .sec = st.atime, .nsec = st.atime_nsec } else time(st.atime()),
             .mtime = if (builtin.os.tag == .linux) .{ .sec = st.mtime, .nsec = st.mtime_nsec } else time(st.mtime()),
             .ctime = if (builtin.os.tag == .linux) .{ .sec = st.ctime, .nsec = st.ctime_nsec } else time(st.ctime()),
@@ -955,9 +957,6 @@ const Export = struct {
             return s.bavail * s.bsize;
         }
 
-        fn spaceUsed(s: StatFs) u64 {
-            return if (s.blocks > s.bfree) (s.blocks - s.bfree) * s.bsize else 0;
-        }
     };
 
     const RawStatFs = switch (builtin.os.tag) {
@@ -1188,7 +1187,7 @@ const Attrs = struct {
             42 => try v.hyper(fs.spaceAvail()), // space_avail
             43 => try v.hyper(fs.spaceFree()), // space_free
             44 => try v.hyper(fs.spaceTotal()), // space_total
-            45 => try v.hyper(fs.spaceUsed()), // space_used
+            45 => try v.hyper(st.allocated_bytes), // space_used: allocated to this object
             47 => try nfstime(v, st.atime), // time_access
             52 => try nfstime(v, st.ctime), // time_metadata
             53 => try nfstime(v, st.mtime), // time_modify
