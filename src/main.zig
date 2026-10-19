@@ -473,7 +473,12 @@ const Nfs4 = struct {
                     s.session = null;
                     return result(w, op, .ok);
                 },
-
+                .destroy_clientid => {
+                    const id = try r.hyper();
+                    log("  DESTROY_CLIENTID {x}", .{id});
+                    s.clientid = null;
+                    return result(w, op, .ok);
+                },
                 _ => {
                     log("  op {d} is not an NFSv4.1 operation -> op_illegal", .{@backingInt(op)});
                     return result(w, .illegal, .op_illegal);
