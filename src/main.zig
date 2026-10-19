@@ -295,16 +295,19 @@ const Nfs4 = struct {
         bad_cookie = 10003,
         notsupp = 10004,
         toosmall = 10005,
+        serverfault = 10006,
         resource = 10018,
         nofilehandle = 10020,
         minor_vers_mismatch = 10021,
         bad_stateid = 10025,
+        not_same = 10027,
         symlink = 10029,
         restorefh = 10030,
         badxdr = 10036,
         op_illegal = 10044,
         badsession = 10052,
         sequence_pos = 10064,
+        too_many_ops = 10070,
         op_not_in_session = 10071,
         wrong_type = 10083,
     };
@@ -409,7 +412,7 @@ const Nfs4 = struct {
                     log("  SEQUENCE at position {d}, not first -> {t}", .{ done, status });
                     continue;
                 }
-                status = try s.operation(op, &r, w, &current, &saved);
+                status = try s.operation(op, &r, w, &current, &saved, nops);
             }
             w.patch(status_at, @backingInt(status));
             w.patch(count_at, done);
@@ -424,11 +427,11 @@ const Nfs4 = struct {
 
         /// Every result starts with the opcode and the status; a successful
         /// result continues with its body. Each handler writes all three.
-        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, saved: *?Export.Fh) !Status {
+        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, saved: *?Export.Fh, nops: u32) !Status {
             switch (op) {
                 .exchange_id => return s.exchangeId(r, w),
                 .create_session => return s.createSession(r, w),
-                .sequence => return s.sequenceOp(r, w),
+                .sequence => return s.sequenceOp(r, w, nops),
                 .putrootfh => {
                     current.* = Export.Fh.root;
                     log("  PUTROOTFH", .{});
@@ -887,7 +890,10 @@ const Nfs4 = struct {
             return .ok;
         }
 
-        fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
+        /// RFC 8881 §18.36.3 (ca_maxoperations) and §15.1.3.11: more operations than
+        /// the session's fore channel granted is NFS4ERR_TOO_MANY_OPS, returned
+        /// as the SEQUENCE result (the session is only known here) with nothing run.
+        fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, nops: u32) !Status {
             const sessionid = try r.fixed(16);
             const sequenceid = try r.word();
             const slotid = try r.word();
@@ -900,6 +906,10 @@ const Nfs4 = struct {
             if (!std.mem.eql(u8, sessionid, &ours)) {
                 log("  SEQUENCE for session {x}, ours is {x} -> badsession", .{ sessionid[0..4], ours[0..4] });
                 return result(w, .sequence, .badsession);
+            }
+            if (nops > s.granted.?.maxoperations) {
+                log("  SEQUENCE: {d} ops, session allows {d} -> too_many_ops", .{ nops, s.granted.?.maxoperations });
+                return result(w, .sequence, .too_many_ops);
             }
             log("  SEQUENCE slot {d}/{d} seq {d} cachethis={}", .{ slotid, highest, sequenceid, cachethis });
             _ = try result(w, .sequence, .ok);
@@ -1529,4 +1539,42 @@ fn readdirStatus(server: *Nfs4.Server, cookie: u64, verf: *const [8]u8) !Nfs4.St
     try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
     var r: Xdr.Reader = .{ .buf = w.written() };
     return @fromBackingInt(@intCast(try r.word()));
+}
+
+test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OPS on the SEQUENCE and nothing runs" {
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 3, .maxrequests = 64, .rdma_ird = null };
+
+    // Three operations fit; four do not.
+    for ([_]u32{ 3, 4 }) |nops| {
+        var args_buf: [256]u8 = undefined;
+        var a: Xdr.Writer = .{ .buf = &args_buf };
+        try a.bytes("ops");
+        try a.word(Nfs4.minor);
+        try a.word(nops);
+        try a.word(@backingInt(Nfs4.Op.sequence));
+        try a.fixed(&sid);
+        for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+        try a.word(@backingInt(Nfs4.Op.putrootfh));
+        for (0..nops - 2) |_| try a.word(@backingInt(Nfs4.Op.getfh));
+
+        var out_buf: [256]u8 = undefined;
+        var w: Xdr.Writer = .{ .buf = &out_buf };
+        try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+
+        var r: Xdr.Reader = .{ .buf = w.written() };
+        if (nops <= 3) {
+            try std.testing.expectEqual(@backingInt(Nfs4.Status.ok), try r.word());
+            try std.testing.expectEqualStrings("ops", try r.bytes());
+            try std.testing.expectEqual(3, try r.word());
+        } else {
+            try std.testing.expectEqual(@backingInt(Nfs4.Status.too_many_ops), try r.word());
+            try std.testing.expectEqualStrings("ops", try r.bytes());
+            try std.testing.expectEqual(1, try r.word());
+            try std.testing.expectEqual(@backingInt(Nfs4.Op.sequence), try r.word());
+            try std.testing.expectEqual(@backingInt(Nfs4.Status.too_many_ops), try r.word());
+            try std.testing.expectEqual(0, r.remaining());
+        }
+    }
 }
