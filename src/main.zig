@@ -299,6 +299,7 @@ const Nfs4 = struct {
         resource = 10018,
         nofilehandle = 10020,
         minor_vers_mismatch = 10021,
+        stale_stateid = 10023,
         bad_stateid = 10025,
         not_same = 10027,
         symlink = 10029,
@@ -815,14 +816,27 @@ const Nfs4 = struct {
             try w.word(s.opens[slot].?.gen);
         }
 
-        fn lookupOpen(s: *Server, sid: Stateid, fh: Export.Fh) ?usize {
+        /// RFC 8881 §15.1.5.2: a stateid from before the last restart is
+        /// NFS4ERR_STALE_STATEID, "the server has restarted"; one from this
+        /// run that names nothing (closed, wrong file, bad slot) is BAD_STATEID.
+        const StateidError = error{ Stale, Bad };
+
+        fn lookupOpen(s: *Server, sid: Stateid, fh: Export.Fh) StateidError!usize {
             const boot = std.mem.readInt(u32, sid.other[0..4], .big);
             const slot = std.mem.readInt(u32, sid.other[4..8], .big);
             const gen = std.mem.readInt(u32, sid.other[8..12], .big);
-            if (boot != @as(u32, @truncate(s.boot)) or slot >= max_opens) return null;
-            const o = s.opens[slot] orelse return null;
-            if (o.gen != gen or !std.mem.eql(u8, o.fh.path(), fh.path())) return null;
+            if (boot != @as(u32, @truncate(s.boot))) return error.Stale;
+            if (slot >= max_opens) return error.Bad;
+            const o = s.opens[slot] orelse return error.Bad;
+            if (o.gen != gen or !std.mem.eql(u8, o.fh.path(), fh.path())) return error.Bad;
             return slot;
+        }
+
+        fn stateidStatus(err: StateidError) Status {
+            return switch (err) {
+                error.Stale => .stale_stateid,
+                error.Bad => .bad_stateid,
+            };
         }
 
         fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) !Status {
@@ -924,9 +938,9 @@ const Nfs4 = struct {
             _ = try r.word(); // seqid, ignored like OPEN's
             const sid = try readStateid(r);
             const fh = current orelse return result(w, .close, .nofilehandle);
-            const slot = s.lookupOpen(sid, fh) orelse {
-                log("  CLOSE \"{s}\" with a stateid that is not ours -> bad_stateid", .{fh.path()});
-                return result(w, .close, .bad_stateid);
+            const slot = s.lookupOpen(sid, fh) catch |err| {
+                log("  CLOSE \"{s}\" with a stateid that is not ours -> {t}", .{ fh.path(), stateidStatus(err) });
+                return result(w, .close, stateidStatus(err));
             };
             log("  CLOSE \"{s}\" slot {d}", .{ fh.path(), slot });
             s.opens[slot].?.file.close(s.io);
@@ -946,9 +960,9 @@ const Nfs4 = struct {
             const fh = current orelse return result(w, .read, .nofilehandle);
             const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
             const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
-            const slot: ?usize = if (anonymous or bypass) null else s.lookupOpen(sid, fh) orelse {
-                log("  READ \"{s}\" with a stateid that is not ours -> bad_stateid", .{fh.path()});
-                return result(w, .read, .bad_stateid);
+            const slot: ?usize = if (anonymous or bypass) null else s.lookupOpen(sid, fh) catch |err| {
+                log("  READ \"{s}\" with a stateid that is not ours -> {t}", .{ fh.path(), stateidStatus(err) });
+                return result(w, .read, stateidStatus(err));
             };
             const st = s.export_dir.stat(s.io, fh) catch return result(w, .read, .noent);
             switch (st.kind) {
@@ -2018,4 +2032,58 @@ test "an open stateid keeps its descriptor: READ sees the file as OPEN did, and 
     w = .{ .buf = &out_buf };
     try server.compound(.{ .xid = 3, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
     try std.testing.expect(server.opens[0] == null);
+}
+
+fn compoundWithStateid(server: *Nfs4.Server, op: Nfs4.Op, boot: u32, slot: u32, gen: u32) !Nfs4.Status {
+    var args_buf: [256]u8 = undefined;
+    var a: Xdr.Writer = .{ .buf = &args_buf };
+    try a.bytes("sid");
+    try a.word(Nfs4.minor);
+    try a.word(3);
+    try a.word(@backingInt(Nfs4.Op.sequence));
+    try a.fixed(&server.session.?);
+    for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+    try a.word(@backingInt(Nfs4.Op.putfh));
+    try a.bytes("/f");
+    try a.word(@backingInt(op));
+    if (op == .close) try a.word(0); // seqid
+    for ([_]u32{ 1, boot, slot, gen }) |v| try a.word(v); // stateid: seqid, then other
+    if (op == .read) {
+        try a.hyper(0);
+        try a.word(16);
+    }
+    var out_buf: [512]u8 = undefined;
+    var w: Xdr.Writer = .{ .buf = &out_buf };
+    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    return @fromBackingInt(@intCast(try r.word()));
+}
+
+test "a stateid from before a restart is NFS4ERR_STALE_STATEID, one that names nothing now is BAD_STATEID" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789abcdef" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 7, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+
+    const fh = Export.Fh.decode("/f").?;
+    const file = try server.export_dir.openFile(io, fh);
+    const slot = server.allocOpen(fh, 1, file, 0, "").?;
+    const gen = server.opens[slot].?.gen;
+    for ([_]Nfs4.Op{ .read, .close }) |op| {
+        // This run's boot, the live slot and generation: ours (the CLOSE below frees it).
+        if (op == .read) try std.testing.expectEqual(Nfs4.Status.ok, try compoundWithStateid(&server, op, 7, @intCast(slot), gen));
+        // Any other boot word is an earlier run, whatever slot and generation it names.
+        try std.testing.expectEqual(Nfs4.Status.stale_stateid, try compoundWithStateid(&server, op, 6, @intCast(slot), gen));
+        try std.testing.expectEqual(Nfs4.Status.stale_stateid, try compoundWithStateid(&server, op, 0, 999, 0));
+        // This run, but nothing there: wrong generation, slot out of range, slot never opened.
+        try std.testing.expectEqual(Nfs4.Status.bad_stateid, try compoundWithStateid(&server, op, 7, @intCast(slot), gen + 1));
+        try std.testing.expectEqual(Nfs4.Status.bad_stateid, try compoundWithStateid(&server, op, 7, 999, 0));
+        try std.testing.expectEqual(Nfs4.Status.bad_stateid, try compoundWithStateid(&server, op, 7, @intCast(slot + 1), 0));
+    }
+    // CLOSE frees the slot once; the same stateid is then BAD, not STALE.
+    try std.testing.expectEqual(Nfs4.Status.ok, try compoundWithStateid(&server, .close, 7, @intCast(slot), gen));
+    try std.testing.expectEqual(Nfs4.Status.bad_stateid, try compoundWithStateid(&server, .close, 7, @intCast(slot), gen));
 }
