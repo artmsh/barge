@@ -465,6 +465,15 @@ const Nfs4 = struct {
                         log("  LOOKUP \"{s}\" -> {t}", .{ name, st });
                         return result(w, op, st);
                     };
+                    // §18.13.3: the current filehandle must be a directory. Without
+                    // this check "/link/x" is resolved by fstatat, which follows
+                    // "link" as an intermediate component, out of the export.
+                    const dst = s.export_dir.stat(s.io, dir) catch return result(w, op, .noent);
+                    if (dst.kind != .directory) {
+                        const bad: Status = if (dst.kind == .symlink) .symlink else .notdir;
+                        log("  LOOKUP \"{s}\" in \"{s}\" -> {t}", .{ name, dir.path(), bad });
+                        return result(w, op, bad);
+                    }
                     _ = s.export_dir.stat(s.io, child) catch |err| {
                         log("  LOOKUP \"{s}\" -> {t}", .{ name, err });
                         return result(w, op, .noent);
@@ -498,6 +507,35 @@ const Nfs4 = struct {
                 .open => return s.open(r, w, current),
                 .close => return s.close(r, w, current.*),
                 .read => return s.read(r, w, current.*),
+                .readlink => {
+                    const fh = current.* orelse return result(w, op, .nofilehandle);
+                    const st = s.export_dir.stat(s.io, fh) catch return result(w, op, .noent);
+                    switch (st.kind) {
+                        .symlink => {},
+                        .directory => return result(w, op, .isdir),
+                        else => return result(w, op, .wrong_type),
+                    }
+                    var buf: [Export.link_max]u8 = undefined;
+                    const target = s.export_dir.readlink(fh, &buf) catch |err| {
+                        log("  READLINK \"{s}\" -> {t}", .{ fh.path(), err });
+                        return result(w, op, switch (err) {
+                            error.NameTooLong => .nametoolong,
+                            error.NoEnt => .noent,
+                            error.Access => .access,
+                            error.Inval => .wrong_type, // replaced between the stat and now
+                            error.Io => .serverfault,
+                        });
+                    };
+                    // The text is the client's to interpret (§18.24.4). The server
+                    // never follows it, so a target that leaves the export costs
+                    // nothing here; it is logged because it is worth seeing.
+                    log("  READLINK \"{s}\" -> \"{s}\"{s}", .{
+                        fh.path(), target, if (Export.escapes(fh.depth() - 1, target)) " (leaves the export)" else "",
+                    });
+                    _ = try result(w, op, .ok);
+                    try w.bytes(target);
+                    return .ok;
+                },
                 .getattr => return s.getattr(r, w, current.*),
                 .access => return s.accessOp(r, w, current.*),
                 .readdir => return s.readdir(r, w, current.*),
@@ -1046,12 +1084,59 @@ const Export = struct {
             return p;
         }
 
+        /// Components below the export: 0 for the root, 2 for "/a/b".
+        fn depth(fh: Fh) usize {
+            return if (fh.len == 1) 0 else std.mem.count(u8, fh.path(), "/");
+        }
+
         fn validName(name: []const u8) bool {
             if (name.len == 0) return false;
             if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
             return std.mem.indexOfAny(u8, name, "/\x00") == null;
         }
     };
+
+    /// PATH_MAX. A target that fills the buffer may have been cut off.
+    const link_max = 4096;
+
+    fn readlink(e: *const Export, fh: Fh, buf: *[link_max]u8) error{ NameTooLong, NoEnt, Access, Inval, Io }![]const u8 {
+        e.beneath(fh) catch |err| return switch (err) {
+            error.NoEnt => error.NoEnt,
+            error.Access => error.Access,
+            else => error.Inval,
+        };
+        var z: [Fh.max_len + 2:0]u8 = undefined;
+        const rel = fh.relative();
+        @memcpy(z[0..rel.len], rel);
+        z[rel.len] = 0;
+        const rc = if (builtin.os.tag == .linux)
+            std.os.linux.readlinkat(e.dir.handle, &z, buf, buf.len)
+        else
+            @as(usize, @bitCast(std.c.readlinkat(e.dir.handle, &z, buf, buf.len)));
+        switch (std.posix.errno(rc)) {
+            .SUCCESS => {},
+            .NOENT => return error.NoEnt,
+            .ACCES => return error.Access,
+            .INVAL => return error.Inval,
+            else => return error.Io,
+        }
+        if (rc == buf.len) return error.NameTooLong;
+        return buf[0..rc];
+    }
+
+    /// Would a client that resolves `target` from a directory `depth_below`
+    /// levels below the export root end up above the root? Absolute targets do.
+    fn escapes(depth_below: usize, target: []const u8) bool {
+        if (target.len > 0 and target[0] == '/') return true;
+        var d: isize = @intCast(depth_below);
+        var it = std.mem.tokenizeScalar(u8, target, '/');
+        while (it.next()) |part| {
+            if (std.mem.eql(u8, part, ".")) continue;
+            d += if (std.mem.eql(u8, part, "..")) -1 else 1;
+            if (d < 0) return true;
+        }
+        return false;
+    }
 
     const Stat = struct {
         kind: enum { file, directory, symlink, other },
@@ -1105,8 +1190,26 @@ const Export = struct {
 
     fn stat(e: *const Export, io: Io, fh: Fh) !Stat {
         _ = io;
-        var z: [Fh.max_len + 2:0]u8 = undefined;
+        try e.beneath(fh);
+        return e.lstat(fh.relative());
+    }
+
+    /// Every directory on the way to `fh` must really be a directory. fstatat,
+    /// readlinkat and openat follow a symlink in the middle of a path, so a
+    /// forged handle "/link/passwd" (decode accepts it: it is a well-formed
+    /// path) would be resolved outside the export. A link as the last
+    /// component is fine; it is what READLINK reads.
+    fn beneath(e: *const Export, fh: Fh) !void {
         const rel = fh.relative();
+        var i: usize = 0;
+        while (std.mem.indexOfScalarPos(u8, rel, i, '/')) |cut| : (i = cut + 1) {
+            const st = try e.lstat(rel[0..cut]);
+            if (st.kind != .directory) return error.NotDir;
+        }
+    }
+
+    fn lstat(e: *const Export, rel: []const u8) !Stat {
+        var z: [Fh.max_len + 2:0]u8 = undefined;
         @memcpy(z[0..rel.len], rel);
         z[rel.len] = 0;
         var st: Raw = undefined;
@@ -1155,6 +1258,7 @@ const Export = struct {
     }
 
     fn openFile(e: *const Export, io: Io, fh: Fh) !Io.File {
+        try e.beneath(fh);
         return e.dir.openFile(io, fh.relative(), .{}) catch |err| switch (err) {
             error.FileNotFound => error.NoEnt,
             error.AccessDenied => error.Access,
@@ -1163,6 +1267,7 @@ const Export = struct {
     }
 
     fn open(e: *const Export, io: Io, fh: Fh) !Io.Dir {
+        try e.beneath(fh);
         return e.dir.openDir(io, fh.relative(), .{ .iterate = true }) catch |err| switch (err) {
             error.NotDir => error.NotDir,
             error.FileNotFound => error.NoEnt,
@@ -1313,7 +1418,7 @@ const Attrs = struct {
             3 => try v.hyper(st.change()), // change
             4 => try v.hyper(st.size),
             5 => try v.word(1), // link_support
-            6 => try v.word(0), // symlink_support
+            6 => try v.word(1), // symlink_support: READLINK works; creating links does not
             7 => try v.word(0), // named_attr
             8 => { // fsid
                 try v.hyper(0x6261_7267); // "barg"
@@ -1577,4 +1682,98 @@ test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OP
             try std.testing.expectEqual(0, r.remaining());
         }
     }
+}
+
+test "escapes: absolute targets and too many .. leave the export" {
+    try std.testing.expect(!Export.escapes(0, "a/b"));
+    try std.testing.expect(!Export.escapes(0, "./a"));
+    try std.testing.expect(!Export.escapes(1, "../a"));
+    try std.testing.expect(!Export.escapes(2, "../../a"));
+    try std.testing.expect(Export.escapes(0, "../a"));
+    try std.testing.expect(Export.escapes(1, "../../a"));
+    try std.testing.expect(Export.escapes(0, "a/../.."));
+    try std.testing.expect(Export.escapes(3, "/etc/passwd"));
+}
+
+test "READLINK returns the target, LOOKUP refuses to walk through a link" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    (try tmp.dir.createFile(io, "file", .{})).close(io);
+    try tmp.dir.createDir(io, "sub", .default_dir);
+    try tmp.dir.symLink(io, "sub/../file", "rel", .{});
+    try tmp.dir.symLink(io, "/etc", "abs", .{});
+
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+
+    // PUTROOTFH, LOOKUP <a>, then <last>; returns the last op's status and, for READLINK ok, its text.
+    const Run = struct {
+        fn go(srv: *Nfs4.Server, a_name: []const u8, last: Nfs4.Op, b_name: []const u8, text: *[64]u8) !struct { Nfs4.Status, []const u8 } {
+            var args_buf: [256]u8 = undefined;
+            var a: Xdr.Writer = .{ .buf = &args_buf };
+            try a.bytes("readlink");
+            try a.word(Nfs4.minor);
+            try a.word(if (b_name.len > 0) 5 else 4);
+            try a.word(@backingInt(Nfs4.Op.sequence));
+            try a.fixed(&srv.session.?);
+            for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+            try a.word(@backingInt(Nfs4.Op.putrootfh));
+            try a.word(@backingInt(Nfs4.Op.lookup));
+            try a.bytes(a_name);
+            if (b_name.len > 0) {
+                try a.word(@backingInt(Nfs4.Op.lookup));
+                try a.bytes(b_name);
+            }
+            try a.word(@backingInt(last));
+            var out_buf: [512]u8 = undefined;
+            var w: Xdr.Writer = .{ .buf = &out_buf };
+            try srv.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+            var r: Xdr.Reader = .{ .buf = w.written() };
+            const top: Nfs4.Status = @fromBackingInt(@intCast(try r.word()));
+            _ = try r.bytes(); // tag
+            const n = try r.word();
+            var st: Nfs4.Status = top;
+            var n_seen: u32 = 0;
+            var out: []const u8 = "";
+            while (n_seen < n) : (n_seen += 1) {
+                const op = try r.word();
+                st = @fromBackingInt(@intCast(try r.word()));
+                if (op == @backingInt(Nfs4.Op.sequence) and st == .ok) _ = try r.fixed(16 + 5 * 4);
+                if (op == @backingInt(Nfs4.Op.readlink) and st == .ok) {
+                    const t = try r.bytes();
+                    @memcpy(text[0..t.len], t);
+                    out = text[0..t.len];
+                }
+            }
+            return .{ st, out };
+        }
+    };
+    var text: [64]u8 = undefined;
+    var res = try Run.go(&server, "rel", .readlink, "", &text);
+    try std.testing.expectEqual(Nfs4.Status.ok, res[0]);
+    try std.testing.expectEqualStrings("sub/../file", res[1]);
+    res = try Run.go(&server, "abs", .readlink, "", &text);
+    try std.testing.expectEqualStrings("/etc", res[1]);
+    res = try Run.go(&server, "file", .readlink, "", &text);
+    try std.testing.expectEqual(Nfs4.Status.wrong_type, res[0]);
+    res = try Run.go(&server, "sub", .readlink, "", &text);
+    try std.testing.expectEqual(Nfs4.Status.isdir, res[0]);
+    // abs -> /etc: LOOKUP "hosts" below the link must not reach /etc/hosts
+    res = try Run.go(&server, "abs", .lookup, "hosts", &text);
+    try std.testing.expectEqual(Nfs4.Status.symlink, res[0]);
+    res = try Run.go(&server, "file", .lookup, "x", &text);
+    try std.testing.expectEqual(Nfs4.Status.notdir, res[0]);
+}
+
+test "a path handle cannot walk through a symlink to leave the export" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.symLink(io, "/etc", "out", .{});
+    const e: Export = .{ .dir = tmp.dir, .name = "." };
+    // "/out" itself is a link and may be stat'ed; "/out/hosts" is a forged handle.
+    try std.testing.expectEqual(.symlink, (try e.stat(io, Export.Fh.decode("/out").?)).kind);
+    try std.testing.expectError(error.NotDir, e.stat(io, Export.Fh.decode("/out/hosts").?));
 }
