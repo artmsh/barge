@@ -77,6 +77,19 @@ const Xdr = struct {
             try w.fixed(zeros[0..padding(data.len)]);
         }
 
+        /// The unwritten remainder of the buffer, for data that is read
+        /// straight into the reply instead of through a copy.
+        fn room(w: *Writer) []u8 {
+            return w.buf[w.pos..];
+        }
+
+        /// Commit `n` bytes placed in `room` as the body of an opaque, padded.
+        fn advance(w: *Writer, n: usize) Error!void {
+            w.pos += n;
+            const zeros = [4]u8{ 0, 0, 0, 0 };
+            try w.fixed(zeros[0..padding(n)]);
+        }
+
         /// Reserve a word now, fill it in later.
         fn hole(w: *Writer) Error!usize {
             const at = w.pos;
@@ -274,21 +287,26 @@ const Nfs4 = struct {
         noent = 2,
         access = 13,
         notdir = 20,
+        isdir = 21,
         inval = 22,
+        rofs = 30,
         nametoolong = 63,
         badhandle = 10001,
         bad_cookie = 10003,
         notsupp = 10004,
         toosmall = 10005,
-        serverfault = 10006,
-        not_same = 10027,
+        resource = 10018,
         nofilehandle = 10020,
         minor_vers_mismatch = 10021,
+        bad_stateid = 10025,
+        symlink = 10029,
+        restorefh = 10030,
         badxdr = 10036,
         op_illegal = 10044,
         badsession = 10052,
         sequence_pos = 10064,
         op_not_in_session = 10071,
+        wrong_type = 10083,
     };
 
     const exchgid_flag_use_non_pnfs: u32 = 0x0001_0000;
@@ -349,6 +367,12 @@ const Nfs4 = struct {
         clientid: ?u64 = null,
         session: ?[16]u8 = null,
         granted: ?ChannelAttrs = null,
+        opens: [max_opens]?Open = @splat(null),
+        next_gen: u32 = 1,
+
+        /// One OPEN the server has granted and not yet seen CLOSEd.
+        const Open = struct { fh: Export.Fh, gen: u32, access: u32 };
+        const max_opens = 64;
 
         fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer) !void {
             var r: Xdr.Reader = .{ .buf = call.args };
@@ -369,6 +393,7 @@ const Nfs4 = struct {
             var done: u32 = 0;
             var status: Status = .ok;
             var current: ?Export.Fh = null;
+            var saved: ?Export.Fh = null;
             while (done < nops and status == .ok) : (done += 1) {
                 const op: Op = @fromBackingInt(@intCast(try r.word()));
                 if (done == 0 and !startsCompound(op)) {
@@ -384,7 +409,7 @@ const Nfs4 = struct {
                     log("  SEQUENCE at position {d}, not first -> {t}", .{ done, status });
                     continue;
                 }
-                status = try s.operation(op, &r, w, &current);
+                status = try s.operation(op, &r, w, &current, &saved);
             }
             w.patch(status_at, @backingInt(status));
             w.patch(count_at, done);
@@ -399,7 +424,7 @@ const Nfs4 = struct {
 
         /// Every result starts with the opcode and the status; a successful
         /// result continues with its body. Each handler writes all three.
-        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) !Status {
+        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, saved: *?Export.Fh) !Status {
             switch (op) {
                 .exchange_id => return s.exchangeId(r, w),
                 .create_session => return s.createSession(r, w),
@@ -455,6 +480,21 @@ const Nfs4 = struct {
                     current.* = parent;
                     return result(w, op, .ok);
                 },
+                .savefh => {
+                    const fh = current.* orelse return result(w, op, .nofilehandle);
+                    saved.* = fh;
+                    log("  SAVEFH \"{s}\"", .{fh.path()});
+                    return result(w, op, .ok);
+                },
+                .restorefh => {
+                    const fh = saved.* orelse return result(w, op, .restorefh);
+                    current.* = fh;
+                    log("  RESTOREFH \"{s}\"", .{fh.path()});
+                    return result(w, op, .ok);
+                },
+                .open => return s.open(r, w, current),
+                .close => return s.close(r, w, current.*),
+                .read => return s.read(r, w, current.*),
                 .getattr => return s.getattr(r, w, current.*),
                 .access => return s.accessOp(r, w, current.*),
                 .readdir => return s.readdir(r, w, current.*),
@@ -697,6 +737,156 @@ const Nfs4 = struct {
             return .ok;
         }
 
+        const Stateid = struct { seqid: u32, other: [12]u8 };
+
+        fn readStateid(r: *Xdr.Reader) !Stateid {
+            const seqid = try r.word();
+            var sid: Stateid = .{ .seqid = seqid, .other = undefined };
+            @memcpy(&sid.other, try r.fixed(12));
+            return sid;
+        }
+
+        /// A stateid's "other" field is ours to define: the server's boot
+        /// time, the slot in `opens`, and that slot's generation, so a
+        /// stateid from a previous run or a closed open is recognised as such.
+        fn writeStateid(s: *Server, w: *Xdr.Writer, slot: usize) !void {
+            try w.word(1); // seqid: the first and only version of this open
+            try w.word(@truncate(s.boot));
+            try w.word(@intCast(slot));
+            try w.word(s.opens[slot].?.gen);
+        }
+
+        fn lookupOpen(s: *Server, sid: Stateid, fh: Export.Fh) ?usize {
+            const boot = std.mem.readInt(u32, sid.other[0..4], .big);
+            const slot = std.mem.readInt(u32, sid.other[4..8], .big);
+            const gen = std.mem.readInt(u32, sid.other[8..12], .big);
+            if (boot != @as(u32, @truncate(s.boot)) or slot >= max_opens) return null;
+            const o = s.opens[slot] orelse return null;
+            if (o.gen != gen or !std.mem.eql(u8, o.fh.path(), fh.path())) return null;
+            return slot;
+        }
+
+        fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) !Status {
+            _ = try r.word(); // seqid: "MAY have any value, and the server MUST ignore" it
+            const share_access = try r.word();
+            const share_deny = try r.word();
+            const owner_clientid = try r.hyper();
+            const owner = try r.bytes();
+            const opentype = try r.word();
+            const start = current.* orelse return result(w, .open, .nofilehandle);
+            if (opentype != 0) { // OPEN4_CREATE
+                log("  OPEN with create -> rofs", .{});
+                return result(w, .open, .rofs);
+            }
+            const claim = try r.word();
+            const fh: Export.Fh = switch (claim) {
+                0 => blk: { // CLAIM_NULL: a name in the current directory
+                    const name = try r.bytes();
+                    if (name.len == 0) return result(w, .open, .inval);
+                    break :blk start.child(name) catch return result(w, .open, .noent);
+                },
+                4 => start, // CLAIM_FH: the current filehandle is the file itself
+                else => {
+                    log("  OPEN claim {d} -> notsupp", .{claim});
+                    return result(w, .open, .notsupp);
+                },
+            };
+            if (share_access & 0x2 != 0) { // OPEN4_SHARE_ACCESS_WRITE
+                log("  OPEN \"{s}\" for write -> rofs", .{fh.path()});
+                return result(w, .open, .rofs);
+            }
+            const st = s.export_dir.stat(s.io, fh) catch return result(w, .open, .noent);
+            switch (st.kind) {
+                .file => {},
+                .directory => return result(w, .open, .isdir),
+                .symlink => return result(w, .open, .symlink),
+                .other => return result(w, .open, .wrong_type),
+            }
+            if (st.mode & 0o444 == 0) return result(w, .open, .access);
+            const dir_st = s.export_dir.stat(s.io, fh.parent() orelse Export.Fh.root) catch return result(w, .open, .noent);
+            const slot = s.allocOpen(fh, share_access) orelse {
+                log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.path(), max_opens });
+                return result(w, .open, .resource);
+            };
+            log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes -> slot {d}", .{ fh.path(), claim, share_access, share_deny, owner_clientid, owner.len, slot });
+            current.* = fh;
+            _ = try result(w, .open, .ok);
+            try s.writeStateid(w, slot);
+            try w.word(1); // change_info4.atomic
+            try w.hyper(dir_st.change()); // before
+            try w.hyper(dir_st.change()); // after: a read-only directory did not change
+            try w.word(0); // rflags
+            try w.word(0); // attrset: an empty bitmap, nothing was created
+            try w.word(0); // OPEN_DELEGATE_NONE
+            return .ok;
+        }
+
+        fn allocOpen(s: *Server, fh: Export.Fh, access: u32) ?usize {
+            for (&s.opens, 0..) |*slot, i| {
+                if (slot.* != null) continue;
+                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access };
+                s.next_gen += 1;
+                return i;
+            }
+            return null;
+        }
+
+        fn close(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+            _ = try r.word(); // seqid, ignored like OPEN's
+            const sid = try readStateid(r);
+            const fh = current orelse return result(w, .close, .nofilehandle);
+            const slot = s.lookupOpen(sid, fh) orelse {
+                log("  CLOSE \"{s}\" with a stateid that is not ours -> bad_stateid", .{fh.path()});
+                return result(w, .close, .bad_stateid);
+            };
+            log("  CLOSE \"{s}\" slot {d}", .{ fh.path(), slot });
+            s.opens[slot] = null;
+            _ = try result(w, .close, .ok);
+            // §18.2.4: the returned stateid is deprecated, and the server SHOULD
+            // hand back the invalid special stateid so any use of it fails.
+            try w.word(0xffff_ffff);
+            try w.fixed(&[12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+            return .ok;
+        }
+
+        fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+            const sid = try readStateid(r);
+            const offset = try r.hyper();
+            const asked = try r.word();
+            const fh = current orelse return result(w, .read, .nofilehandle);
+            const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
+            const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
+            if (!anonymous and !bypass and s.lookupOpen(sid, fh) == null) {
+                log("  READ \"{s}\" with a stateid that is not ours -> bad_stateid", .{fh.path()});
+                return result(w, .read, .bad_stateid);
+            }
+            const st = s.export_dir.stat(s.io, fh) catch return result(w, .read, .noent);
+            switch (st.kind) {
+                .file => {},
+                .directory => return result(w, .read, .isdir),
+                .symlink => return result(w, .read, .symlink),
+                .other => return result(w, .read, .wrong_type),
+            }
+            const count: u32 = @min(asked, s.limits.max_response - 4096);
+            var file = s.export_dir.openFile(s.io, fh) catch |err| {
+                log("  READ \"{s}\" -> {t}", .{ fh.path(), err });
+                return result(w, .read, if (err == error.Access) .access else .noent);
+            };
+            defer file.close(s.io);
+            _ = try result(w, .read, .ok);
+            const eof_at = try w.hole();
+            const len_at = try w.hole();
+            const room = w.room();
+            if (room.len < count + 3) return error.NoSpace;
+            const n = try file.readPositionalAll(s.io, room[0..count], offset);
+            try w.advance(n);
+            const eof = offset + n >= st.size;
+            w.patch(eof_at, @intFromBool(eof));
+            w.patch(len_at, @intCast(n));
+            log("  READ \"{s}\" offset {d} count {d} -> {d} bytes, eof={}", .{ fh.path(), offset, asked, n, eof });
+            return .ok;
+        }
+
         fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
             const sessionid = try r.fixed(16);
             const sequenceid = try r.word();
@@ -867,6 +1057,11 @@ const Export = struct {
         ctime: Time,
 
         const Time = struct { sec: i64, nsec: u32 };
+
+        /// The change attribute: the modification time in nanoseconds.
+        fn change(st: Stat) u64 {
+            return @as(u64, @intCast(st.mtime.sec)) * std.time.ns_per_s + st.mtime.nsec;
+        }
     };
 
     /// The kernel's own stat record. std's File.Stat has no uid or gid, and
@@ -947,6 +1142,14 @@ const Export = struct {
 
     fn time(ts: std.c.timespec) Stat.Time {
         return .{ .sec = @intCast(ts.sec), .nsec = @intCast(ts.nsec) };
+    }
+
+    fn openFile(e: *const Export, io: Io, fh: Fh) !Io.File {
+        return e.dir.openFile(io, fh.relative(), .{}) catch |err| switch (err) {
+            error.FileNotFound => error.NoEnt,
+            error.AccessDenied => error.Access,
+            else => |x| x,
+        };
     }
 
     fn open(e: *const Export, io: Io, fh: Fh) !Io.Dir {
@@ -1097,7 +1300,7 @@ const Attrs = struct {
                 .other => 7, // NF4SOCK, the least wrong of the rest
             }),
             2 => try v.word(0), // fh_expire_type: FH4_PERSISTENT
-            3 => try v.hyper(@as(u64, @intCast(st.mtime.sec)) * std.time.ns_per_s + st.mtime.nsec), // change
+            3 => try v.hyper(st.change()), // change
             4 => try v.hyper(st.size),
             5 => try v.word(1), // link_support
             6 => try v.word(0), // symlink_support
