@@ -374,8 +374,24 @@ const Nfs4 = struct {
         next_gen: u32 = 1,
 
         /// One OPEN the server has granted and not yet seen CLOSEd.
-        const Open = struct { fh: Export.Fh, gen: u32, access: u32 };
+        /// `seqid` counts the OPENs of this (owner, file) pair that share the slot (§8.2.2).
+        const Open = struct {
+            fh: Export.Fh,
+            gen: u32,
+            access: u32,
+            seqid: u32 = 1,
+            clientid: u64 = 0,
+            owner_len: u8 = 0,
+            owner: [max_owner]u8 = undefined,
+            /// false when the owner string was too long to keep: such an open is never merged.
+            keyed: bool = false,
+
+            fn sameOwner(o: *const Open, clientid: u64, owner: []const u8) bool {
+                return o.keyed and o.clientid == clientid and std.mem.eql(u8, o.owner[0..o.owner_len], owner);
+            }
+        };
         const max_opens = 64;
+        const max_owner = 128;
 
         fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer) !void {
             var r: Xdr.Reader = .{ .buf = call.args };
@@ -791,7 +807,7 @@ const Nfs4 = struct {
         /// time, the slot in `opens`, and that slot's generation, so a
         /// stateid from a previous run or a closed open is recognised as such.
         fn writeStateid(s: *Server, w: *Xdr.Writer, slot: usize) !void {
-            try w.word(1); // seqid: the first and only version of this open
+            try w.word(s.opens[slot].?.seqid); // one at creation, +1 per repeated OPEN by the same owner
             try w.word(@truncate(s.boot));
             try w.word(@intCast(slot));
             try w.word(s.opens[slot].?.gen);
@@ -845,11 +861,15 @@ const Nfs4 = struct {
             }
             if (st.mode & 0o444 == 0) return result(w, .open, .access);
             const dir_st = s.export_dir.stat(s.io, fh.parent() orelse Export.Fh.root) catch return result(w, .open, .noent);
-            const slot = s.allocOpen(fh, share_access) orelse {
+            // §8.2.2: the same open-owner opening the same file again is one set
+            // of locks, so the same `other` comes back with `seqid` one higher.
+            const slot = s.findOpen(fh, owner_clientid, owner) orelse s.allocOpen(fh, share_access, owner_clientid, owner) orelse {
                 log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.path(), max_opens });
                 return result(w, .open, .resource);
             };
-            log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes -> slot {d}", .{ fh.path(), claim, share_access, share_deny, owner_clientid, owner.len, slot });
+            const o = &s.opens[slot].?;
+            o.access |= share_access & 0x3;
+            log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes -> slot {d} seqid {d}", .{ fh.path(), claim, share_access, share_deny, owner_clientid, owner.len, slot, o.seqid });
             current.* = fh;
             _ = try result(w, .open, .ok);
             try s.writeStateid(w, slot);
@@ -862,10 +882,27 @@ const Nfs4 = struct {
             return .ok;
         }
 
-        fn allocOpen(s: *Server, fh: Export.Fh, access: u32) ?usize {
+        /// The slot already held by this owner for this file, with its seqid bumped.
+        fn findOpen(s: *Server, fh: Export.Fh, clientid: u64, owner: []const u8) ?usize {
+            for (&s.opens, 0..) |*slot, i| {
+                const o = &(slot.* orelse continue);
+                if (!o.sameOwner(clientid, owner) or !std.mem.eql(u8, o.fh.path(), fh.path())) continue;
+                o.seqid +%= 1;
+                if (o.seqid == 0) o.seqid = 1; // §8.2.2: wraps past zero
+                return i;
+            }
+            return null;
+        }
+
+        fn allocOpen(s: *Server, fh: Export.Fh, access: u32, clientid: u64, owner: []const u8) ?usize {
             for (&s.opens, 0..) |*slot, i| {
                 if (slot.* != null) continue;
-                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access };
+                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .clientid = clientid };
+                if (owner.len <= max_owner) {
+                    @memcpy(slot.*.?.owner[0..owner.len], owner);
+                    slot.*.?.owner_len = @intCast(owner.len);
+                    slot.*.?.keyed = true;
+                }
                 s.next_gen += 1;
                 return i;
             }
@@ -1776,4 +1813,107 @@ test "a path handle cannot walk through a symlink to leave the export" {
     // "/out" itself is a link and may be stat'ed; "/out/hosts" is a forged handle.
     try std.testing.expectEqual(.symlink, (try e.stat(io, Export.Fh.decode("/out").?)).kind);
     try std.testing.expectError(error.NotDir, e.stat(io, Export.Fh.decode("/out/hosts").?));
+}
+
+test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE releases it once" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    (try tmp.dir.createFile(io, "f", .{})).close(io);
+    (try tmp.dir.createFile(io, "g", .{})).close(io);
+
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+
+    const Run = struct {
+        /// PUTROOTFH, OPEN(owner, name); returns the stateid (seqid, other).
+        fn open(srv: *Nfs4.Server, clientid: u64, owner: []const u8, name: []const u8) !Nfs4.Server.Stateid {
+            var args_buf: [256]u8 = undefined;
+            var a: Xdr.Writer = .{ .buf = &args_buf };
+            try a.bytes("open");
+            try a.word(Nfs4.minor);
+            try a.word(3);
+            try a.word(@backingInt(Nfs4.Op.sequence));
+            try a.fixed(&srv.session.?);
+            for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+            try a.word(@backingInt(Nfs4.Op.putrootfh));
+            try a.word(@backingInt(Nfs4.Op.open));
+            try a.word(0); // seqid
+            try a.word(0x1); // share_access READ
+            try a.word(0); // share_deny
+            try a.hyper(clientid);
+            try a.bytes(owner);
+            try a.word(0); // NOCREATE
+            try a.word(0); // CLAIM_NULL
+            try a.bytes(name);
+            var out_buf: [512]u8 = undefined;
+            var w: Xdr.Writer = .{ .buf = &out_buf };
+            try srv.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+            var r: Xdr.Reader = .{ .buf = w.written() };
+            try std.testing.expectEqual(0, try r.word());
+            _ = try r.bytes();
+            try std.testing.expectEqual(3, try r.word());
+            try std.testing.expectEqual(@backingInt(Nfs4.Op.sequence), try r.word());
+            try std.testing.expectEqual(0, try r.word());
+            _ = try r.fixed(16 + 5 * 4);
+            try std.testing.expectEqual(@backingInt(Nfs4.Op.putrootfh), try r.word());
+            try std.testing.expectEqual(0, try r.word());
+            try std.testing.expectEqual(@backingInt(Nfs4.Op.open), try r.word());
+            try std.testing.expectEqual(0, try r.word());
+            return Nfs4.Server.readStateid(&r);
+        }
+
+        /// PUTROOTFH, LOOKUP name, CLOSE(stateid); returns CLOSE's status.
+        fn close(srv: *Nfs4.Server, name: []const u8, st: Nfs4.Server.Stateid) !u32 {
+            var args_buf: [256]u8 = undefined;
+            var a: Xdr.Writer = .{ .buf = &args_buf };
+            try a.bytes("close");
+            try a.word(Nfs4.minor);
+            try a.word(4);
+            try a.word(@backingInt(Nfs4.Op.sequence));
+            try a.fixed(&srv.session.?);
+            for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+            try a.word(@backingInt(Nfs4.Op.putrootfh));
+            try a.word(@backingInt(Nfs4.Op.lookup));
+            try a.bytes(name);
+            try a.word(@backingInt(Nfs4.Op.close));
+            try a.word(0);
+            try a.word(st.seqid);
+            try a.fixed(&st.other);
+            var out_buf: [512]u8 = undefined;
+            var w: Xdr.Writer = .{ .buf = &out_buf };
+            try srv.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+            var r: Xdr.Reader = .{ .buf = w.written() };
+            return try r.word(); // the compound stops at a failing CLOSE, so its status is CLOSE's
+        }
+        fn used(srv: *const Nfs4.Server) usize {
+            var n: usize = 0;
+            for (srv.opens) |o| n += @intFromBool(o != null);
+            return n;
+        }
+    };
+
+    const a1 = try Run.open(&server, 7, "owner-a", "f");
+    const a2 = try Run.open(&server, 7, "owner-a", "f");
+    try std.testing.expectEqual(1, a1.seqid);
+    try std.testing.expectEqual(2, a2.seqid);
+    try std.testing.expectEqualSlices(u8, &a1.other, &a2.other);
+    try std.testing.expectEqual(1, Run.used(&server));
+
+    // Another owner, another client id, or another file each get their own state.
+    const b = try Run.open(&server, 7, "owner-b", "f");
+    const c = try Run.open(&server, 8, "owner-a", "f");
+    const d = try Run.open(&server, 7, "owner-a", "g");
+    for ([_]Nfs4.Server.Stateid{ b, c, d }) |x| {
+        try std.testing.expectEqual(1, x.seqid);
+        try std.testing.expect(!std.mem.eql(u8, &a1.other, &x.other));
+    }
+    try std.testing.expectEqual(4, Run.used(&server));
+
+    // One CLOSE releases the shared open; the second finds nothing.
+    try std.testing.expectEqual(0, try Run.close(&server, "f", a2));
+    try std.testing.expectEqual(3, Run.used(&server));
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), try Run.close(&server, "f", a1));
+    try std.testing.expectEqual(3, Run.used(&server));
 }
