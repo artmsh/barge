@@ -1509,6 +1509,12 @@ const Attrs = struct {
             27 => try v.hyper(1 << 63), // maxfilesize
             28 => try v.word(1), // maxlink
             29 => try v.word(255), // maxname
+            // Never lower this below what the session grants (Part 3, exercise 5). The client
+            // clamps rsize to it after mounting but sizes its I/O buffers as max(rsize, wsize)
+            // from the clamped rsize, and a regular-file buffer is always that big: it splits
+            // into ceil(bufsize / rsize) READs whatever the file size. rsize=64K with wsize=1M
+            // is 16 READs for a 17-byte file, and 10 MiB costs 160 reads instead of 10.
+            // If a cap is ever wanted, cap maxwrite with it.
             30 => try v.hyper(limits.max_response - 4096), // maxread
             31 => try v.hyper(limits.max_request - 4096), // maxwrite
             33 => try v.word(st.mode), // mode
