@@ -379,6 +379,8 @@ const Nfs4 = struct {
             fh: Export.Fh,
             gen: u32,
             access: u32,
+            /// Opened by the first OPEN, shared by repeats, reused by READ, closed by CLOSE.
+            file: Io.File,
             seqid: u32 = 1,
             clientid: u64 = 0,
             owner_len: u8 = 0,
@@ -863,9 +865,18 @@ const Nfs4 = struct {
             const dir_st = s.export_dir.stat(s.io, fh.parent() orelse Export.Fh.root) catch return result(w, .open, .noent);
             // §8.2.2: the same open-owner opening the same file again is one set
             // of locks, so the same `other` comes back with `seqid` one higher.
-            const slot = s.findOpen(fh, owner_clientid, owner) orelse s.allocOpen(fh, share_access, owner_clientid, owner) orelse {
-                log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.path(), max_opens });
-                return result(w, .open, .resource);
+            // The descriptor lives as long as the slot: OPEN pays the openat, every
+            // READ on this stateid reuses it, CLOSE gives it back.
+            const slot = s.findOpen(fh, owner_clientid, owner) orelse blk: {
+                var file = s.export_dir.openFile(s.io, fh) catch |err| {
+                    log("  OPEN \"{s}\" -> {t}", .{ fh.path(), err });
+                    return result(w, .open, if (err == error.Access) .access else .noent);
+                };
+                break :blk s.allocOpen(fh, share_access, file, owner_clientid, owner) orelse {
+                    file.close(s.io);
+                    log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.path(), max_opens });
+                    return result(w, .open, .resource);
+                };
             };
             const o = &s.opens[slot].?;
             o.access |= share_access & 0x3;
@@ -894,10 +905,10 @@ const Nfs4 = struct {
             return null;
         }
 
-        fn allocOpen(s: *Server, fh: Export.Fh, access: u32, clientid: u64, owner: []const u8) ?usize {
+        fn allocOpen(s: *Server, fh: Export.Fh, access: u32, file: Io.File, clientid: u64, owner: []const u8) ?usize {
             for (&s.opens, 0..) |*slot, i| {
                 if (slot.* != null) continue;
-                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .clientid = clientid };
+                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .file = file, .clientid = clientid };
                 if (owner.len <= max_owner) {
                     @memcpy(slot.*.?.owner[0..owner.len], owner);
                     slot.*.?.owner_len = @intCast(owner.len);
@@ -918,6 +929,7 @@ const Nfs4 = struct {
                 return result(w, .close, .bad_stateid);
             };
             log("  CLOSE \"{s}\" slot {d}", .{ fh.path(), slot });
+            s.opens[slot].?.file.close(s.io);
             s.opens[slot] = null;
             _ = try result(w, .close, .ok);
             // §18.2.4: the returned stateid is deprecated, and the server SHOULD
@@ -934,10 +946,10 @@ const Nfs4 = struct {
             const fh = current orelse return result(w, .read, .nofilehandle);
             const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
             const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
-            if (!anonymous and !bypass and s.lookupOpen(sid, fh) == null) {
+            const slot: ?usize = if (anonymous or bypass) null else s.lookupOpen(sid, fh) orelse {
                 log("  READ \"{s}\" with a stateid that is not ours -> bad_stateid", .{fh.path()});
                 return result(w, .read, .bad_stateid);
-            }
+            };
             const st = s.export_dir.stat(s.io, fh) catch return result(w, .read, .noent);
             switch (st.kind) {
                 .file => {},
@@ -946,11 +958,17 @@ const Nfs4 = struct {
                 .other => return result(w, .read, .wrong_type),
             }
             const count: u32 = @min(asked, s.limits.max_response - 4096);
-            var file = s.export_dir.openFile(s.io, fh) catch |err| {
-                log("  READ \"{s}\" -> {t}", .{ fh.path(), err });
-                return result(w, .read, if (err == error.Access) .access else .noent);
+            // An open stateid carries its descriptor; the anonymous and bypass
+            // stateids have none and open the file for this one READ.
+            var one_shot: ?Io.File = null;
+            defer if (one_shot) |f| f.close(s.io);
+            const file = if (slot) |i| s.opens[i].?.file else blk: {
+                one_shot = s.export_dir.openFile(s.io, fh) catch |err| {
+                    log("  READ \"{s}\" -> {t}", .{ fh.path(), err });
+                    return result(w, .read, if (err == error.Access) .access else .noent);
+                };
+                break :blk one_shot.?;
             };
-            defer file.close(s.io);
             _ = try result(w, .read, .ok);
             const eof_at = try w.hole();
             const len_at = try w.hole();
@@ -1916,4 +1934,88 @@ test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE rel
     try std.testing.expectEqual(3, Run.used(&server));
     try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), try Run.close(&server, "f", a1));
     try std.testing.expectEqual(3, Run.used(&server));
+}
+
+test "an open stateid keeps its descriptor: READ sees the file as OPEN did, and CLOSE releases the slot" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "old bytes" });
+
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+
+    var args_buf: [256]u8 = undefined;
+    var out_buf: [1024]u8 = undefined;
+
+    // SEQUENCE, PUTROOTFH, OPEN "f" (CLAIM_NULL).
+    var a: Xdr.Writer = .{ .buf = &args_buf };
+    try a.bytes("open");
+    try a.word(Nfs4.minor);
+    try a.word(3);
+    try a.word(@backingInt(Nfs4.Op.sequence));
+    try a.fixed(&sid);
+    for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.open));
+    for ([_]u32{ 0, 1, 0 }) |v| try a.word(v); // seqid, ACCESS_READ, deny none
+    try a.hyper(7);
+    try a.bytes("owner");
+    try a.word(0); // OPEN4_NOCREATE
+    try a.word(0); // CLAIM_NULL
+    try a.bytes("f");
+    var w: Xdr.Writer = .{ .buf = &out_buf };
+    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.ok), try r.word());
+    _ = try r.bytes();
+    _ = try r.word();
+    _ = try r.fixed(8 + 16 + 5 * 4 + 8); // SEQUENCE result, PUTROOTFH result
+    try std.testing.expectEqual(@backingInt(Nfs4.Op.open), try r.word());
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.ok), try r.word());
+    const stateid: [16]u8 = (try r.fixed(16))[0..16].*;
+    try std.testing.expect(server.opens[0] != null);
+
+    // The name now belongs to a different file of the same size.
+    try tmp.dir.deleteFile(io, "f");
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "new bytes" });
+
+    // SEQUENCE, PUTROOTFH, LOOKUP "f", READ.
+    a = .{ .buf = &args_buf };
+    try a.bytes("read");
+    try a.word(Nfs4.minor);
+    try a.word(4);
+    try a.word(@backingInt(Nfs4.Op.sequence));
+    try a.fixed(&sid);
+    for ([_]u32{ 2, 0, 0, 0 }) |v| try a.word(v);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.lookup));
+    try a.bytes("f");
+    try a.word(@backingInt(Nfs4.Op.read));
+    try a.fixed(&stateid);
+    try a.hyper(0);
+    try a.word(100);
+    w = .{ .buf = &out_buf };
+    try server.compound(.{ .xid = 2, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "old bytes") != null);
+    try std.testing.expect(std.mem.indexOf(u8, w.written(), "new bytes") == null);
+
+    // CLOSE frees the slot (and its descriptor); the stateid is then bad.
+    a = .{ .buf = &args_buf };
+    try a.bytes("close");
+    try a.word(Nfs4.minor);
+    try a.word(4);
+    try a.word(@backingInt(Nfs4.Op.sequence));
+    try a.fixed(&sid);
+    for ([_]u32{ 3, 0, 0, 0 }) |v| try a.word(v);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.lookup));
+    try a.bytes("f");
+    try a.word(@backingInt(Nfs4.Op.close));
+    try a.word(0);
+    try a.fixed(&stateid);
+    w = .{ .buf = &out_buf };
+    try server.compound(.{ .xid = 3, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    try std.testing.expect(server.opens[0] == null);
 }
