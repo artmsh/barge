@@ -1300,12 +1300,31 @@ fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer) !void {
     }
 }
 
+/// Request-and-reply buffers shared by every connection: one queue of free
+/// buffers, `count` in all. A worker takes one for the length of a request.
+const Pool = struct {
+    queue: Io.Queue([]u8),
+    slots: [][]u8,
+    slab: []u8,
+
+    fn init(server: *const Nfs4.Server, count: u32) !*Pool {
+        const each = server.limits.max_request + server.limits.max_response;
+        const p = try std.heap.page_allocator.create(Pool);
+        p.slab = try std.heap.page_allocator.alloc(u8, count * each);
+        p.slots = try std.heap.page_allocator.alloc([]u8, count);
+        p.queue = .init(p.slots);
+        for (0..count) |i| p.queue.putOneUncancelable(server.io, p.slab[i * each ..][0..each]) catch unreachable;
+        return p;
+    }
+};
+
 /// One TCP connection: a reader and a writer, each behind a mutex, and the
 /// workers that take turns reading the next record and answer it in buffers
 /// of their own.
 const Connection = struct {
     io: Io,
     server: *Nfs4.Server,
+    pool: *Pool,
     stream: Io.net.Stream,
     reader: Io.net.Stream.Reader,
     writer: Io.net.Stream.Writer,
@@ -1314,10 +1333,25 @@ const Connection = struct {
     read_buf: [4096]u8 = undefined,
     write_buf: [4096]u8 = undefined,
 
-    fn worker(c: *Connection, id: u32, in_buf: []u8, out_buf: []u8) void {
+    fn worker(c: *Connection, id: u32) void {
         worker_id = id;
         while (true) {
             c.read_mutex.lockUncancelable(c.io);
+            // Wait for the next record's first byte holding no buffer: an
+            // idle worker must not sit on one while another connection
+            // starves. Only the worker holding read_mutex waits for the
+            // pool, and the holders of buffers never wait for it.
+            _ = c.reader.interface.peekByte() catch |err| {
+                c.read_mutex.unlock(c.io);
+                return c.fail(err);
+            };
+            const buf = c.pool.queue.getOneUncancelable(c.io) catch {
+                c.read_mutex.unlock(c.io);
+                return;
+            };
+            defer c.pool.queue.putOneUncancelable(c.io, buf) catch {};
+            const in_buf = buf[0..c.server.limits.max_request];
+            const out_buf = buf[c.server.limits.max_request..];
             const record = Rpc.readRecord(&c.reader.interface, in_buf) catch |err| {
                 c.read_mutex.unlock(c.io);
                 return c.fail(err);
@@ -1339,22 +1373,14 @@ const Connection = struct {
     }
 };
 
-fn connection(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, workers: u32) void {
-    var c: Connection = .{ .io = io, .server = server, .stream = stream, .reader = undefined, .writer = undefined };
+fn connection(io: Io, server: *Nfs4.Server, pool: *Pool, stream: Io.net.Stream, workers: u32) void {
+    var c: Connection = .{ .io = io, .server = server, .pool = pool, .stream = stream, .reader = undefined, .writer = undefined };
     c.reader = stream.reader(io, &c.read_buf);
     c.writer = stream.writer(io, &c.write_buf);
-    const each = server.limits.max_request + server.limits.max_response;
-    const bufs = std.heap.page_allocator.alloc(u8, workers * each) catch |err| {
-        log("connection error: {t}", .{err});
-        stream.close(io);
-        return;
-    };
-    defer std.heap.page_allocator.free(bufs);
     var group: Io.Group = .init;
     var id: u32 = 1;
     while (id <= workers) : (id += 1) {
-        const mine = bufs[(id - 1) * each ..][0..each];
-        group.concurrent(io, Connection.worker, .{ &c, id, mine[0..server.limits.max_request], mine[server.limits.max_request..] }) catch |err| {
+        group.concurrent(io, Connection.worker, .{ &c, id }) catch |err| {
             log("worker {d} not started: {t}", .{ id, err });
             break;
         };
@@ -2021,6 +2047,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (args.next()) |arg| export_path = arg;
     if (args.next()) |arg| workers = @max(1, try std.fmt.parseInt(u32, arg, 10));
     if (args.next()) |arg| limits.slots = @min(@max(1, try std.fmt.parseInt(u32, arg, 10)), Nfs4.Server.max_slots);
+    var pool_size: u32 = workers;
+    if (args.next()) |arg| pool_size = @max(1, try std.fmt.parseInt(u32, arg, 10));
 
     const now = Io.Clock.Timestamp.now(io, .real);
     const seconds: u64 = @intCast(@divTrunc(now.raw.nanoseconds, std.time.ns_per_s));
@@ -2032,15 +2060,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .export_dir = .{ .dir = export_dir, .name = export_path },
     };
 
+    const pool = try Pool.init(&server, pool_size);
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try addr.listen(io, .{ .reuse_address = false });
     defer listener.deinit(io);
-    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection", .{ addr, export_path, limits.max_request, limits.slots, workers });
+    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} shared buffers", .{ addr, export_path, limits.max_request, limits.slots, workers, pool_size });
     var connections: Io.Group = .init;
     while (true) {
         const stream = try listener.accept(io);
         log("connection from {f}", .{stream.socket.address});
-        connections.concurrent(io, connection, .{ io, &server, stream, workers }) catch |err| {
+        connections.concurrent(io, connection, .{ io, &server, pool, stream, workers }) catch |err| {
             log("connection error: {t}", .{err});
             stream.close(io);
         };
