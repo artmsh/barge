@@ -291,6 +291,7 @@ const Nfs4 = struct {
         inval = 22,
         rofs = 30,
         nametoolong = 63,
+        stale = 70,
         badhandle = 10001,
         bad_cookie = 10003,
         notsupp = 10004,
@@ -514,9 +515,9 @@ const Nfs4 = struct {
                 },
                 .putfh => {
                     const raw = try r.bytes();
-                    const fh = Export.Fh.decode(raw) orelse {
-                        log("  PUTFH {d} bytes -> badhandle", .{raw.len});
-                        return result(w, op, .badhandle);
+                    const fh = s.export_dir.resolve(s.io, raw) catch |err| {
+                        log("  PUTFH {d} bytes -> {t}", .{ raw.len, err });
+                        return result(w, op, if (err == error.Stale) .stale else .badhandle);
                     };
                     log("  PUTFH \"{s}\"", .{fh.path()});
                     current.* = fh;
@@ -524,8 +525,12 @@ const Nfs4 = struct {
                 },
                 .getfh => {
                     const fh = current.* orelse return result(w, op, .nofilehandle);
+                    const h = s.export_dir.handle(fh) catch |err| {
+                        log("  GETFH \"{s}\" -> {t}", .{ fh.path(), err });
+                        return result(w, op, if (err == error.NameTooLong) .nametoolong else .stale);
+                    };
                     _ = try result(w, op, .ok);
-                    try w.bytes(fh.path());
+                    try w.bytes(h.bytes());
                     return .ok;
                 },
                 .lookup => {
@@ -552,6 +557,12 @@ const Nfs4 = struct {
                     _ = s.export_dir.stat(s.io, child) catch |err| {
                         log("  LOOKUP \"{s}\" -> {t}", .{ name, err });
                         return result(w, op, .noent);
+                    };
+                    // GETFH or the filehandle attribute comes next, so a path
+                    // that no handle can hold is refused here, not there.
+                    _ = s.export_dir.handle(child) catch |err| {
+                        log("  LOOKUP \"{s}\" handle -> {t}", .{ name, err });
+                        return result(w, op, if (err == error.NameTooLong) .nametoolong else .noent);
                     };
                     log("  LOOKUP \"{s}\" -> \"{s}\"", .{ name, child.path() });
                     current.* = child;
@@ -766,8 +777,12 @@ const Nfs4 = struct {
                 log("  GETATTR \"{s}\" statfs -> {t}", .{ fh.path(), err });
                 return result(w, .getattr, .serverfault);
             };
+            const h: Export.Handle = if (requested.has(19)) s.export_dir.handle(fh) catch |err| {
+                log("  GETATTR \"{s}\" handle -> {t}", .{ fh.path(), err });
+                return result(w, .getattr, if (err == error.NameTooLong) .nametoolong else .noent);
+            } else .{};
             _ = try result(w, .getattr, .ok);
-            const written = try Attrs.write(w, requested, fh, st, fs, s.limits);
+            const written = try Attrs.write(w, requested, h.bytes(), st, fs, s.limits);
             log("  GETATTR \"{s}\": {d} of {d} requested attributes", .{ fh.path(), written, requested.count() });
             return .ok;
         }
@@ -830,13 +845,43 @@ const Nfs4 = struct {
             var eof = true;
             while (try it.next(s.io)) |entry| : (position += 1) {
                 if (position <= cookie) continue;
-                const child = fh.child(entry.name) catch continue;
-                const st = s.export_dir.stat(s.io, child) catch continue;
                 const mark = w.pos;
-                try w.word(1); // another entry follows
-                try w.hyper(position);
-                try w.bytes(entry.name);
-                _ = try Attrs.write(w, requested, child, st, fs, s.limits);
+                const failed: ?Status = entry: {
+                    const child = fh.child(entry.name) catch |err| switch (err) {
+                        error.NameTooLong => break :entry .nametoolong,
+                        error.BadName => continue, // the iterator never returns one
+                    };
+                    const st = s.export_dir.stat(s.io, child) catch |err| switch (err) {
+                        error.NoEnt => continue, // removed since the directory was read
+                        error.Access => break :entry .access,
+                        else => break :entry .serverfault,
+                    };
+                    const h: Export.Handle = if (requested.has(19)) s.export_dir.handle(child) catch |err| switch (err) {
+                        error.NoEnt => continue,
+                        error.NameTooLong => break :entry .nametoolong,
+                        else => break :entry .serverfault,
+                    } else .{};
+                    try w.word(1); // another entry follows
+                    try w.hyper(position);
+                    try w.bytes(entry.name);
+                    _ = try Attrs.write(w, requested, h.bytes(), st, fs, s.limits);
+                    break :entry null;
+                };
+                if (failed) |status| {
+                    // RFC 8881 §18.23.3: an entry whose attributes cannot be had is
+                    // listed with the error in rdattr_error, if the client asked
+                    // for that attribute; if not, the whole READDIR fails. Leaving
+                    // the entry out would tell the client that the name is not there.
+                    log("    \"{s}\" -> {t}{s}", .{ entry.name, status, if (requested.has(11)) " in rdattr_error" else ", READDIR fails" });
+                    if (!requested.has(11)) {
+                        w.pos = start;
+                        return result(w, .readdir, status);
+                    }
+                    try w.word(1);
+                    try w.hyper(position);
+                    try w.bytes(entry.name);
+                    try Attrs.writeError(w, status);
+                }
                 if (w.pos - start > maxcount) {
                     w.pos = mark;
                     eof = false;
@@ -914,7 +959,8 @@ const Nfs4 = struct {
                 0 => blk: { // CLAIM_NULL: a name in the current directory
                     const name = try r.bytes();
                     if (name.len == 0) return result(w, .open, .inval);
-                    break :blk start.child(name) catch return result(w, .open, .noent);
+                    break :blk start.child(name) catch |err|
+                        return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
                 },
                 4 => start, // CLAIM_FH: the current filehandle is the file itself
                 else => {
@@ -927,6 +973,8 @@ const Nfs4 = struct {
                 return result(w, .open, .rofs);
             }
             const st = s.export_dir.stat(s.io, fh) catch return result(w, .open, .noent);
+            _ = s.export_dir.handle(fh) catch |err|
+                return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
             switch (st.kind) {
                 .file => {},
                 .directory => return result(w, .open, .isdir),
@@ -1299,29 +1347,37 @@ const Export = struct {
     dir: Io.Dir,
     name: []const u8,
 
-    const Fh = struct {
-        buf: [max_len]u8 = undefined,
-        len: u8 = 0,
+    /// The longest path barge serves, in bytes, counting the leading "/" of
+    /// "/a/b". NFSv4.1 limits names (maxname) and handles (`handle_max`), not
+    /// paths; Linux's own limit is 4096. 1024 bytes is 512 Cyrillic letters.
+    const path_max = 1024;
 
-        const max_len = 128; // NFS4_FHSIZE
+    /// What a filehandle names: a path below the export, "/" for the root.
+    /// Inside barge only the path exists. `handle` makes the bytes the client
+    /// holds, and `resolve` turns them back into the path.
+    const Fh = struct {
+        buf: [path_max]u8 = undefined,
+        len: u16 = 0,
+
         const root: Fh = blk: {
             var fh: Fh = .{ .len = 1 };
             fh.buf[0] = '/';
             break :blk fh;
         };
 
-        /// The handle as sent on the wire: "/" for the root, "/a/b" below it.
+        /// "/" for the root, "/a/b" below it.
         fn path(fh: *const Fh) []const u8 {
             return fh.buf[0..fh.len];
         }
 
-        /// The same handle as a path relative to the export directory.
+        /// The same path relative to the export directory.
         fn relative(fh: *const Fh) []const u8 {
             return if (fh.len == 1) "." else fh.buf[1..fh.len];
         }
 
-        fn decode(raw: []const u8) ?Fh {
-            if (raw.len == 0 or raw.len > max_len or raw[0] != '/') return null;
+        /// `raw` as a path in the form `path` returns, or null if it is not one.
+        fn fromPath(raw: []const u8) ?Fh {
+            if (raw.len == 0 or raw.len > path_max or raw[0] != '/') return null;
             if (raw.len > 1) {
                 if (raw[raw.len - 1] == '/') return null;
                 var it = std.mem.splitScalar(u8, raw[1..], '/');
@@ -1335,7 +1391,7 @@ const Export = struct {
         fn child(dir: Fh, name: []const u8) error{ BadName, NameTooLong }!Fh {
             if (!validName(name)) return error.BadName;
             const sep: usize = if (dir.len == 1) 0 else 1;
-            if (dir.len + sep + name.len > max_len) return error.NameTooLong;
+            if (dir.len + sep + name.len > path_max) return error.NameTooLong;
             var fh = dir;
             if (sep == 1) fh.buf[fh.len] = '/';
             @memcpy(fh.buf[fh.len + sep ..][0..name.len], name);
@@ -1363,6 +1419,125 @@ const Export = struct {
         }
     };
 
+    /// NFS4_FHSIZE (RFC 8881 §3.1). The Mac's client takes a longer handle for
+    /// a malformed reply, "RPC struct is bad", and loses all of the READDIR or
+    /// LOOKUP reply that carried it, not just the one entry.
+    const handle_max = 128;
+
+    const Handle = struct {
+        buf: [handle_max]u8 = undefined,
+        len: u8 = 0,
+
+        fn bytes(h: *const Handle) []const u8 {
+            return h.buf[0..h.len];
+        }
+    };
+
+    /// The filehandle for `fh`. Every handle barge hands out is made here, so
+    /// LOOKUP, GETFH and READDIR's filehandle attribute agree byte for byte.
+    /// A path that fits is its own handle, as it always was. A longer one is
+    /// the longest leading part of the path that fits, a zero byte, and then
+    /// the inode number of each remaining component, outermost first, as
+    /// unsigned LEB128: "/2013", 0, and two varints for
+    /// "/2013/<a long folder name>/<a long photo name>". Names never contain
+    /// a zero byte, so the two forms cannot be mistaken for each other. The
+    /// server keeps nothing, and the handle still resolves after a restart,
+    /// as fh_expire_type FH4_PERSISTENT promises.
+    fn handle(e: *const Export, fh: Fh) !Handle {
+        const p = fh.path();
+        var h: Handle = .{};
+        if (p.len <= handle_max) {
+            @memcpy(h.buf[0..p.len], p);
+            h.len = @intCast(p.len);
+            return h;
+        }
+        // Move components from the end of the path into the inode list, one
+        // at a time, until the rest of the path, the zero and the list fit.
+        var inodes: [handle_max]u64 = undefined;
+        var n: usize = 0;
+        var varint_bytes: usize = 0;
+        var cut = p.len;
+        while (true) {
+            const st = try e.lstat(p[1..cut]);
+            inodes[n] = st.ino;
+            n += 1;
+            varint_bytes += varintLen(st.ino);
+            // "/", the zero and the list: past this, no prefix is short enough.
+            if (2 + varint_bytes > handle_max) return error.NameTooLong;
+            cut = std.mem.lastIndexOfScalar(u8, p[0..cut], '/').?;
+            if (@max(cut, 1) + 1 + varint_bytes <= handle_max) break;
+        }
+        const prefix = @max(cut, 1); // "/" once every component is an inode
+        @memcpy(h.buf[0..prefix], p[0..prefix]);
+        h.buf[prefix] = 0;
+        var at = prefix + 1;
+        while (n > 0) {
+            n -= 1;
+            at += putVarint(h.buf[at..], inodes[n]);
+        }
+        h.len = @intCast(at);
+        return h;
+    }
+
+    /// PUTFH's side of `handle`: the path a handle names. For a path handle
+    /// only the shape is checked, as before; whether the path exists is for
+    /// the next operation to find out. Each inode is looked for among the
+    /// entries of the directory reached so far, which is opened without
+    /// following a symlink, so a forged handle cannot leave the export this
+    /// way either.
+    fn resolve(e: *const Export, io: Io, raw: []const u8) error{ BadHandle, Stale }!Fh {
+        if (raw.len > handle_max) return error.BadHandle;
+        const zero = std.mem.indexOfScalar(u8, raw, 0) orelse
+            return Fh.fromPath(raw) orelse error.BadHandle;
+        var fh = Fh.fromPath(raw[0..zero]) orelse return error.BadHandle;
+        var rest = raw[zero + 1 ..];
+        if (rest.len == 0) return error.BadHandle;
+        while (rest.len > 0) {
+            const ino, const used = getVarint(rest) orelse return error.BadHandle;
+            rest = rest[used..];
+            e.beneath(fh) catch return error.Stale;
+            var dir = e.dir.openDir(io, fh.relative(), .{ .iterate = true, .follow_symlinks = false }) catch return error.Stale;
+            defer dir.close(io);
+            var it = dir.iterate();
+            while (it.next(io) catch return error.Stale) |entry| {
+                if (entry.inode != ino) continue;
+                fh = fh.child(entry.name) catch return error.Stale;
+                break;
+            } else return error.Stale;
+        }
+        return fh;
+    }
+
+    fn varintLen(x: u64) usize {
+        var n: usize = 1;
+        var v = x >> 7;
+        while (v != 0) : (v >>= 7) n += 1;
+        return n;
+    }
+
+    fn putVarint(out: []u8, x: u64) usize {
+        var v = x;
+        var i: usize = 0;
+        while (v >= 0x80) : (v >>= 7) {
+            out[i] = @as(u8, @truncate(v)) | 0x80;
+            i += 1;
+        }
+        out[i] = @intCast(v);
+        return i + 1;
+    }
+
+    /// The varint at the front of `in` and how many bytes it took, or null
+    /// if `in` ends inside it or it does not fit in 64 bits.
+    fn getVarint(in: []const u8) ?struct { u64, usize } {
+        var x: u64 = 0;
+        for (in, 0..) |b, i| {
+            if (i == 10 or (i == 9 and b > 1)) return null;
+            x |= @as(u64, b & 0x7f) << @intCast(7 * i);
+            if (b & 0x80 == 0) return .{ x, i + 1 };
+        }
+        return null;
+    }
+
     /// PATH_MAX. A target that fills the buffer may have been cut off.
     const link_max = 4096;
 
@@ -1372,8 +1547,9 @@ const Export = struct {
             error.Access => error.Access,
             else => error.Inval,
         };
-        var z: [Fh.max_len + 2:0]u8 = undefined;
+        var z: [path_max:0]u8 = undefined;
         const rel = fh.relative();
+        if (rel.len >= z.len) return error.NameTooLong;
         @memcpy(z[0..rel.len], rel);
         z[rel.len] = 0;
         const rc = if (builtin.os.tag == .linux)
@@ -1476,7 +1652,8 @@ const Export = struct {
     }
 
     fn lstat(e: *const Export, rel: []const u8) !Stat {
-        var z: [Fh.max_len + 2:0]u8 = undefined;
+        var z: [path_max:0]u8 = undefined;
+        if (rel.len >= z.len) return error.NameTooLong;
         @memcpy(z[0..rel.len], rel);
         z[rel.len] = 0;
         var st: Raw = undefined;
@@ -1608,7 +1785,7 @@ const Export = struct {
 
 /// The attributes this server answers, by their numbers in RFC 8881 §5.6/§5.7.
 const Attrs = struct {
-    const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 52, 53, 55, 75 };
+    const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 52, 53, 55, 75 };
     const words = 3; // bit 75 lives in the third word
 
     const access_read: u32 = 0x01;
@@ -1656,14 +1833,14 @@ const Attrs = struct {
 
     /// fattr4: the bitmap of what is actually answered, then the values in
     /// bit order as one opaque. Returns how many attributes were written.
-    fn write(w: *Xdr.Writer, requested: Bitmap, fh: Export.Fh, st: Export.Stat, fs: Export.StatFs, limits: Nfs4.Limits) !u32 {
+    fn write(w: *Xdr.Writer, requested: Bitmap, handle: []const u8, st: Export.Stat, fs: Export.StatFs, limits: Nfs4.Limits) !u32 {
         var scratch: [1024]u8 = undefined;
         var v: Xdr.Writer = .{ .buf = &scratch };
         var answered: Bitmap = .{};
         var n: u32 = 0;
         for (supported) |bit| {
             if (!requested.has(bit)) continue;
-            try value(&v, bit, fh, st, fs, limits);
+            try value(&v, bit, handle, st, fs, limits);
             answered.set(bit);
             n += 1;
         }
@@ -1672,7 +1849,17 @@ const Attrs = struct {
         return n;
     }
 
-    fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export.StatFs, limits: Nfs4.Limits) !void {
+    /// The fattr4 of a READDIR entry that has nothing to report but its error.
+    fn writeError(w: *Xdr.Writer, status: Nfs4.Status) !void {
+        var only: Bitmap = .{};
+        only.set(11);
+        try only.write(w);
+        var value_buf: [4]u8 = undefined;
+        std.mem.writeInt(u32, &value_buf, @backingInt(status), .big);
+        try w.bytes(&value_buf);
+    }
+
+    fn value(v: *Xdr.Writer, bit: u8, handle: []const u8, st: Export.Stat, fs: Export.StatFs, limits: Nfs4.Limits) !void {
         switch (bit) {
             0 => try supported_bitmap.write(v), // supported_attrs
             1 => try v.word(switch (st.kind) { // type: nfs_ftype4
@@ -1693,11 +1880,12 @@ const Attrs = struct {
             },
             9 => try v.word(1), // unique_handles
             10 => try v.word(lease_seconds),
+            11 => try v.word(0), // rdattr_error: NFS4_OK; READDIR writes a failed entry's own
             13 => try v.word(0), // aclsupport: none
             16 => try v.word(0), // case_insensitive
             17 => try v.word(1), // case_preserving
             18 => try v.word(1), // chown_restricted
-            19 => try v.bytes(fh.path()), // filehandle
+            19 => try v.bytes(handle), // filehandle
             20 => try v.hyper(st.ino), // fileid
             21 => try v.hyper(fs.files_free), // files_avail: statfs has no per-user count
             22 => try v.hyper(fs.files_free), // files_free
@@ -1771,7 +1959,7 @@ test "filesystem attributes come from statfs, space_used from the file's blocks"
     for ([_]u8{ 45, 21, 44, 22, 43, 23, 42 }) |bit| requested.set(bit);
     var buf: [128]u8 = undefined;
     var w: Xdr.Writer = .{ .buf = &buf };
-    try std.testing.expectEqual(@as(u32, 7), try Attrs.write(&w, requested, fh, st, fs, .{}));
+    try std.testing.expectEqual(@as(u32, 7), try Attrs.write(&w, requested, fh.path(), st, fs, .{}));
     var r: Xdr.Reader = .{ .buf = w.written() };
     try std.testing.expectEqual(requested, try Attrs.readBitmap(&r));
     var values: Xdr.Reader = .{ .buf = try r.bytes() };
@@ -2052,8 +2240,265 @@ test "a path handle cannot walk through a symlink to leave the export" {
     try tmp.dir.symLink(io, "/etc", "out", .{});
     const e: Export = .{ .dir = tmp.dir, .name = "." };
     // "/out" itself is a link and may be stat'ed; "/out/hosts" is a forged handle.
-    try std.testing.expectEqual(.symlink, (try e.stat(io, Export.Fh.decode("/out").?)).kind);
-    try std.testing.expectError(error.NotDir, e.stat(io, Export.Fh.decode("/out/hosts").?));
+    try std.testing.expectEqual(.symlink, (try e.stat(io, Export.Fh.fromPath("/out").?)).kind);
+    try std.testing.expectError(error.NotDir, e.stat(io, Export.Fh.fromPath("/out/hosts").?));
+}
+
+/// `s` written `n` times, at compile time.
+fn repeated(comptime s: []const u8, comptime n: usize) *const [s.len * n]u8 {
+    return comptime blk: {
+        @setEvalBranchQuota(10 * s.len * n + 1000);
+        var out: [s.len * n]u8 = undefined;
+        for (0..n) |i| @memcpy(out[i * s.len ..][0..s.len], s);
+        const final = out;
+        break :blk &final;
+    };
+}
+
+test "a path too long for a handle is the part that fits and inode numbers, and resolves back" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = repeated("Б", 60); // 120 bytes: two per Cyrillic letter
+    const inner = repeated("Д", 60);
+    try tmp.dir.createDirPath(io, folder ++ "/" ++ inner);
+    (try tmp.dir.createFile(io, "short.txt", .{})).close(io);
+    (try tmp.dir.createFile(io, folder ++ "/IMG_0001.JPG", .{})).close(io);
+    (try tmp.dir.createFile(io, folder ++ "/" ++ inner ++ "/IMG_0002.JPG", .{})).close(io);
+    const e: Export = .{ .dir = tmp.dir, .name = "." };
+
+    const Case = struct { path: []const u8, starts: []const u8 };
+    for ([_]Case{
+        .{ .path = "/short.txt", .starts = "/short.txt" }, // fits: the path itself, as always
+        .{ .path = "/" ++ folder, .starts = "/" ++ folder }, // 121 bytes, still fits
+        .{ .path = "/" ++ folder ++ "/IMG_0001.JPG", .starts = "/" ++ folder ++ "\x00" }, // 134: folder, then one inode
+        .{ .path = "/" ++ folder ++ "/" ++ inner, .starts = "/" ++ folder ++ "\x00" }, // 242
+        .{ .path = "/" ++ folder ++ "/" ++ inner ++ "/IMG_0002.JPG", .starts = "/\x00" }, // 255: three inodes
+    }) |case| {
+        const h = try e.handle(Export.Fh.fromPath(case.path).?);
+        try std.testing.expect(h.len <= Export.handle_max);
+        try std.testing.expect(std.mem.startsWith(u8, h.bytes(), case.starts));
+        if (case.path.len <= Export.handle_max) try std.testing.expectEqualStrings(case.path, h.bytes());
+        const back = try e.resolve(io, h.bytes());
+        try std.testing.expectEqualStrings(case.path, back.path());
+        try std.testing.expectEqualStrings(h.bytes(), (try e.handle(back)).bytes());
+    }
+
+    // A handle for something that is no longer there is stale, not malformed.
+    const gone = try e.handle(Export.Fh.fromPath("/" ++ folder ++ "/IMG_0001.JPG").?);
+    try tmp.dir.deleteFile(io, folder ++ "/IMG_0001.JPG");
+    try std.testing.expectError(error.Stale, e.resolve(io, gone.bytes()));
+    // Malformed: nothing after the zero, a varint cut short, a prefix that is not a path.
+    try std.testing.expectError(error.BadHandle, e.resolve(io, "/\x00"));
+    try std.testing.expectError(error.BadHandle, e.resolve(io, "/\x00\x81"));
+    try std.testing.expectError(error.BadHandle, e.resolve(io, "x\x00\x01"));
+}
+
+test "a handle of inodes cannot walk through a symlink to leave the export" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.createDirPath(io, "outside");
+    try tmp.dir.createDirPath(io, "export/in");
+    (try tmp.dir.createFile(io, "outside/secret", .{})).close(io);
+    (try tmp.dir.createFile(io, "export/in/x", .{})).close(io);
+    try tmp.dir.symLink(io, "../outside", "export/out", .{});
+    const top: Export = .{ .dir = tmp.dir, .name = "." };
+    var export_dir = try tmp.dir.openDir(io, "export", .{ .iterate = true });
+    defer export_dir.close(io);
+    const e: Export = .{ .dir = export_dir, .name = "export" };
+
+    const secret = (try top.lstat("outside/secret")).ino;
+    const link = (try e.lstat("out")).ino;
+    var buf: [64]u8 = undefined;
+    // "/out" then the secret's inode: "/out" is a link, not a directory.
+    var n = putTestHandle(&buf, "/out", &.{secret});
+    try std.testing.expectError(error.Stale, e.resolve(io, buf[0..n]));
+    // From the root, the link by its inode, then the secret: the same refusal.
+    n = putTestHandle(&buf, "/", &.{ link, secret });
+    try std.testing.expectError(error.Stale, e.resolve(io, buf[0..n]));
+    // The same shape through a real directory works.
+    n = putTestHandle(&buf, "/", &.{ (try e.lstat("in")).ino, (try e.lstat("in/x")).ino });
+    try std.testing.expectEqualStrings("/in/x", (try e.resolve(io, buf[0..n])).path());
+}
+
+fn putTestHandle(buf: []u8, prefix: []const u8, inodes: []const u64) usize {
+    @memcpy(buf[0..prefix.len], prefix);
+    buf[prefix.len] = 0;
+    var at = prefix.len + 1;
+    for (inodes) |ino| at += Export.putVarint(buf[at..], ino);
+    return at;
+}
+
+test "a path no handle can hold: deeper than 128 bytes of names or inodes, or longer than path_max" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const e: Export = .{ .dir = tmp.dir, .name = "." };
+    // 130 one-letter folders: 260 bytes as names, at least 132 as inodes.
+    const deep = repeated("/d", 130);
+    try tmp.dir.createDirPath(io, deep[1..]);
+    try std.testing.expectError(error.NameTooLong, e.handle(Export.Fh.fromPath(deep).?));
+    // Over path_max a path cannot even be named.
+    try std.testing.expectEqual(@as(?Export.Fh, null), Export.Fh.fromPath("/" ++ repeated("a", Export.path_max)));
+    try std.testing.expectError(error.NameTooLong, Export.Fh.fromPath("/" ++ repeated("a", 1000)).?.child(repeated("b", 24)));
+}
+
+/// SEQUENCE and then `ops`, which hold `nops` operations already encoded.
+/// Returns the reply positioned after the SEQUENCE result.
+fn compoundAfterSequence(server: *Nfs4.Server, seq: u32, nops: u32, ops: []const u8, out: []u8) !Xdr.Reader {
+    var args_buf: [4096]u8 = undefined;
+    var a: Xdr.Writer = .{ .buf = &args_buf };
+    try a.bytes("long");
+    try a.word(Nfs4.minor);
+    try a.word(nops + 1);
+    try a.word(@backingInt(Nfs4.Op.sequence));
+    try a.fixed(&server.session.?);
+    for ([_]u32{ seq, 0, 0, 0 }) |v| try a.word(v);
+    try a.fixed(ops);
+    var w: Xdr.Writer = .{ .buf = out };
+    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    _ = try r.word(); // status of the compound
+    _ = try r.bytes(); // tag
+    _ = try r.word(); // number of results
+    try std.testing.expectEqual(@backingInt(Nfs4.Op.sequence), try r.word());
+    try std.testing.expectEqual(@as(u32, 0), try r.word());
+    _ = try r.fixed(16 + 5 * 4);
+    return r;
+}
+
+fn expectOp(r: *Xdr.Reader, op: Nfs4.Op, status: Nfs4.Status) !void {
+    try std.testing.expectEqual(@backingInt(op), try r.word());
+    try std.testing.expectEqual(@backingInt(status), try r.word());
+}
+
+test "LOOKUP and GETFH, PUTFH and GETFH, and READDIR's filehandle attribute agree on a long path's handle" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const folder = repeated("Б", 60);
+    const inner = repeated("Д", 60);
+    try tmp.dir.createDirPath(io, folder ++ "/" ++ inner);
+    (try tmp.dir.createFile(io, folder ++ "/" ++ inner ++ "/IMG_0002.JPG", .{})).close(io);
+
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var out: [4096]u8 = undefined;
+    var ops_buf: [1024]u8 = undefined;
+
+    // PUTROOTFH, LOOKUP x3, GETFH
+    var o: Xdr.Writer = .{ .buf = &ops_buf };
+    try o.word(@backingInt(Nfs4.Op.putrootfh));
+    for ([_][]const u8{ folder, inner, "IMG_0002.JPG" }) |name| {
+        try o.word(@backingInt(Nfs4.Op.lookup));
+        try o.bytes(name);
+    }
+    try o.word(@backingInt(Nfs4.Op.getfh));
+    var r = try compoundAfterSequence(&server, 1, 5, o.written(), &out);
+    try expectOp(&r, .putrootfh, .ok);
+    for (0..3) |_| try expectOp(&r, .lookup, .ok);
+    try expectOp(&r, .getfh, .ok);
+    var looked_up: [Export.handle_max]u8 = undefined;
+    const fh_bytes = try r.bytes();
+    try std.testing.expect(fh_bytes.len <= Export.handle_max);
+    @memcpy(looked_up[0..fh_bytes.len], fh_bytes);
+    const handle = looked_up[0..fh_bytes.len];
+
+    // PUTFH what came back, GETFH: the same bytes.
+    o = .{ .buf = &ops_buf };
+    try o.word(@backingInt(Nfs4.Op.putfh));
+    try o.bytes(handle);
+    try o.word(@backingInt(Nfs4.Op.getfh));
+    r = try compoundAfterSequence(&server, 2, 2, o.written(), &out);
+    try expectOp(&r, .putfh, .ok);
+    try expectOp(&r, .getfh, .ok);
+    try std.testing.expectEqualSlices(u8, handle, try r.bytes());
+
+    // READDIR of the folder above it, asking for the filehandle attribute.
+    o = .{ .buf = &ops_buf };
+    try o.word(@backingInt(Nfs4.Op.putrootfh));
+    for ([_][]const u8{ folder, inner }) |name| {
+        try o.word(@backingInt(Nfs4.Op.lookup));
+        try o.bytes(name);
+    }
+    try o.word(@backingInt(Nfs4.Op.readdir));
+    try o.hyper(0);
+    try o.fixed(&@as([8]u8, @splat(0)));
+    for ([_]u32{ 4096, 4096, 1, 1 << 19 }) |v| try o.word(v); // dircount, maxcount, one bitmap word: filehandle
+    r = try compoundAfterSequence(&server, 3, 4, o.written(), &out);
+    try expectOp(&r, .putrootfh, .ok);
+    for (0..2) |_| try expectOp(&r, .lookup, .ok);
+    try expectOp(&r, .readdir, .ok);
+    _ = try r.fixed(8); // cookieverf
+    try std.testing.expect(try r.boolean()); // one entry
+    _ = try r.hyper();
+    try std.testing.expectEqualStrings("IMG_0002.JPG", try r.bytes());
+    var only: Attrs.Bitmap = .{};
+    only.set(19);
+    try std.testing.expectEqual(only, try Attrs.readBitmap(&r));
+    var values: Xdr.Reader = .{ .buf = try r.bytes() };
+    try std.testing.expectEqualSlices(u8, handle, try values.bytes());
+}
+
+test "READDIR lists a name no handle can hold with rdattr_error if asked, and fails if not" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    // Four 250-byte folders, 1004 bytes as a path; "ok" fits in path_max, the 30-byte name does not.
+    const level = repeated("a", 250);
+    try tmp.dir.createDirPath(io, level ++ "/" ++ level ++ "/" ++ level ++ "/" ++ level);
+    var deepest = try tmp.dir.openDir(io, level ++ "/" ++ level ++ "/" ++ level ++ "/" ++ level, .{});
+    defer deepest.close(io);
+    (try deepest.createFile(io, "ok", .{})).close(io);
+    (try deepest.createFile(io, repeated("b", 30), .{})).close(io);
+
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    const dir = try server.export_dir.handle(Export.Fh.fromPath("/" ++ level ++ "/" ++ level ++ "/" ++ level ++ "/" ++ level).?);
+
+    var out: [4096]u8 = undefined;
+    var ops_buf: [512]u8 = undefined;
+    for ([_]bool{ true, false }, 1..) |with_rdattr_error, seq| {
+        var o: Xdr.Writer = .{ .buf = &ops_buf };
+        try o.word(@backingInt(Nfs4.Op.putfh));
+        try o.bytes(dir.bytes());
+        try o.word(@backingInt(Nfs4.Op.readdir));
+        try o.hyper(0);
+        try o.fixed(&@as([8]u8, @splat(0)));
+        const bits: u32 = (if (with_rdattr_error) @as(u32, 1) << 11 else 0) | 1 << 19 | 1 << 20;
+        for ([_]u32{ 4096, 4096, 1, bits }) |v| try o.word(v);
+        var r = try compoundAfterSequence(&server, @intCast(seq), 2, o.written(), &out);
+        try expectOp(&r, .putfh, .ok);
+        if (!with_rdattr_error) {
+            try expectOp(&r, .readdir, .nametoolong);
+            continue;
+        }
+        try expectOp(&r, .readdir, .ok);
+        _ = try r.fixed(8);
+        var seen_ok = false;
+        var seen_long = false;
+        while (try r.boolean()) {
+            _ = try r.hyper();
+            const name = try r.bytes();
+            const answered = try Attrs.readBitmap(&r);
+            var values: Xdr.Reader = .{ .buf = try r.bytes() };
+            if (std.mem.eql(u8, name, "ok")) {
+                seen_ok = true;
+                try std.testing.expect(answered.has(19) and answered.has(20));
+                try std.testing.expectEqual(@as(u32, 0), try values.word()); // rdattr_error: NFS4_OK
+            } else {
+                seen_long = true;
+                var only: Attrs.Bitmap = .{};
+                only.set(11);
+                try std.testing.expectEqual(only, answered);
+                try std.testing.expectEqual(@backingInt(Nfs4.Status.nametoolong), try values.word());
+            }
+        }
+        try std.testing.expect(seen_ok and seen_long);
+    }
 }
 
 test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE releases it once" {
@@ -2280,7 +2725,7 @@ test "a stateid from before a restart is NFS4ERR_STALE_STATEID, one that names n
     var server: Nfs4.Server = .{ .boot = 7, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
     server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
 
-    const fh = Export.Fh.decode("/f").?;
+    const fh = Export.Fh.fromPath("/f").?;
     const file = try server.export_dir.openFile(io, fh);
     const slot = server.allocOpen(fh, 1, file, 0, "").?;
     const gen = server.opens[slot].?.gen;
