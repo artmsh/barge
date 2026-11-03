@@ -843,11 +843,13 @@ const Nfs4 = struct {
             var position: u64 = 3; // 0 starts over; 1 and 2 are reserved by the spec
             var listed: u32 = 0;
             var eof = true;
+            var child = fh; // each entry rewrites only what follows the directory's path
             while (try it.next(s.io)) |entry| : (position += 1) {
                 if (position <= cookie) continue;
                 const mark = w.pos;
                 const failed: ?Status = entry: {
-                    const child = fh.child(entry.name) catch |err| switch (err) {
+                    child.len = fh.len;
+                    child.push(entry.name) catch |err| switch (err) {
                         error.NameTooLong => break :entry .nametoolong,
                         error.BadName => continue, // the iterator never returns one
                     };
@@ -1389,14 +1391,21 @@ const Export = struct {
         }
 
         fn child(dir: Fh, name: []const u8) error{ BadName, NameTooLong }!Fh {
-            if (!validName(name)) return error.BadName;
-            const sep: usize = if (dir.len == 1) 0 else 1;
-            if (dir.len + sep + name.len > path_max) return error.NameTooLong;
             var fh = dir;
+            try fh.push(name);
+            return fh;
+        }
+
+        /// `name` added below the path, in place. READDIR uses this to reuse
+        /// one Fh for every entry: an Fh is path_max bytes, and copying one
+        /// per entry is measurable on the NAS's single core.
+        fn push(fh: *Fh, name: []const u8) error{ BadName, NameTooLong }!void {
+            if (!validName(name)) return error.BadName;
+            const sep: usize = if (fh.len == 1) 0 else 1;
+            if (fh.len + sep + name.len > path_max) return error.NameTooLong;
             if (sep == 1) fh.buf[fh.len] = '/';
             @memcpy(fh.buf[fh.len + sep ..][0..name.len], name);
             fh.len += @intCast(sep + name.len);
-            return fh;
         }
 
         fn parent(fh: Fh) ?Fh {
@@ -1651,16 +1660,21 @@ const Export = struct {
         }
     }
 
+    /// lstat's NUL-terminated copy of the path. On the stack it would cost a
+    /// path_max fill of undefined memory on every call in a safe build, and
+    /// READDIR makes two calls per entry. One per thread: lstat never nests.
+    threadlocal var lstat_path: [path_max:0]u8 = undefined;
+
     fn lstat(e: *const Export, rel: []const u8) !Stat {
-        var z: [path_max:0]u8 = undefined;
+        const z = &lstat_path;
         if (rel.len >= z.len) return error.NameTooLong;
         @memcpy(z[0..rel.len], rel);
         z[rel.len] = 0;
         var st: Raw = undefined;
         const rc = if (builtin.os.tag == .linux)
-            std.os.linux.syscall4(.fstatat64, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&z), @intFromPtr(&st), 0x100) // AT_SYMLINK_NOFOLLOW
+            std.os.linux.syscall4(.fstatat64, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(z), @intFromPtr(&st), 0x100) // AT_SYMLINK_NOFOLLOW
         else
-            std.c.fstatat(e.dir.handle, &z, &st, std.c.AT.SYMLINK_NOFOLLOW);
+            std.c.fstatat(e.dir.handle, z, &st, std.c.AT.SYMLINK_NOFOLLOW);
         switch (std.posix.errno(rc)) {
             .SUCCESS => {},
             .NOENT => return error.NoEnt,
