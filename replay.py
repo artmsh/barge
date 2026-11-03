@@ -101,7 +101,6 @@ show('slot 0 seq 3 -> seq_misordered', reply_body(rpc(sock, compound([seq(sid, 3
 show('slot 0 seq 2 -> fine', reply_body(rpc(sock, compound([seq(sid, 2, 0, 15, True), word(PUTROOTFH)]))))
 # 4. a slot past the grant
 show(f'slot {granted} -> badslot', reply_body(rpc(sock, compound([seq(sid, 1, granted, 15, True), word(PUTROOTFH)]))))
-# 5. a reply too big for the cache, asked to be cached: one 8 KiB READ of big.bin with the anonymous stateid.
-# (Part 4's text uses 40 PUTROOTFH/GETATTR pairs, 81 ops; this barge enforces ca_maxoperations, exercise 1-2, so that compound gets too_many_ops.)
+# 5. a reply too big for the cache, asked to be cached: one 8 KiB READ of big.bin, anonymous stateid
 anonymous = word(0) + b'\0' * 12
 show('slot 2 seq 1 cachethis, 8 KiB READ', reply_body(rpc(sock, compound([seq(sid, 1, 2, 15, True), word(PUTROOTFH), word(LOOKUP) + opaque(b'big.bin'), word(READ) + anonymous + hyper(0) + word(8192)]))))
