@@ -89,6 +89,14 @@ def show(label, body):
     print(f'{label:<44} status {st:<6} ops {[(o, s) for o, s in ops]}  {len(body)} bytes')
     return body
 
+if sys.argv[3:] == ['--false-retry']:
+    # RFC 8881 §2.10.6.1.3.1: slot 0 seq 1 again, but the GETATTR mask differs -> seq_false_retry
+    first = show('slot 0 seq 1 cachethis, PUTROOTFH GETATTR', reply_body(rpc(sock, compound([seq(sid, 1, 0, 15, True), word(PUTROOTFH), getattr_(1 << 1)]))))
+    show('slot 0 seq 1 again, other mask -> false_retry', reply_body(rpc(sock, compound([seq(sid, 1, 0, 15, True), word(PUTROOTFH), getattr_(1 << 3)]))))
+    again = reply_body(rpc(sock, compound([seq(sid, 1, 0, 15, True), word(PUTROOTFH), getattr_(1 << 1)])))
+    print('  original retry still replays identically:', first == again)
+    show('slot 0 seq 2 -> fine', reply_body(rpc(sock, compound([seq(sid, 2, 0, 15, True), word(PUTROOTFH)]))))
+    sys.exit()
 # 1. a cached compound, then the same request again: the reply must be byte-identical
 first = show('slot 0 seq 1 cachethis, PUTROOTFH GETATTR', reply_body(rpc(sock, compound([seq(sid, 1, 0, 15, True), word(PUTROOTFH), getattr_(1 << 1)]))))
 again = show('slot 0 seq 1 again', reply_body(rpc(sock, compound([seq(sid, 1, 0, 15, True), word(PUTROOTFH), getattr_(1 << 1)]))))
