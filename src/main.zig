@@ -1612,9 +1612,13 @@ const Export = struct {
 
         const Time = struct { sec: i64, nsec: u32 };
 
-        /// The change attribute: the modification time in nanoseconds.
+        /// The change attribute: the inode's change time in nanoseconds, which
+        /// is time_metadata (RFC 8881 §5.8.1.4). barge is read-only but the
+        /// folder is not: chmod, link, unlink, a rename onto or away from the
+        /// file and a rewrite that sets the mtime back all move the ctime, and
+        /// leave the mtime where it was or put it anywhere.
         fn change(st: Stat) u64 {
-            return @as(u64, @intCast(st.mtime.sec)) * std.time.ns_per_s + st.mtime.nsec;
+            return @as(u64, @intCast(st.ctime.sec)) * std.time.ns_per_s + st.ctime.nsec;
         }
     };
 
@@ -1899,7 +1903,7 @@ const Attrs = struct {
                 try v.hyper(0x6261_7267); // "barg"
                 try v.hyper(0);
             },
-            9 => try v.word(1), // unique_handles
+            9 => try v.word(0), // unique_handles: false, a hard link has a handle per name
             10 => try v.word(lease_seconds),
             11 => try v.word(0), // rdattr_error: NFS4_OK; READDIR writes a failed entry's own
             13 => try v.word(0), // aclsupport: none
