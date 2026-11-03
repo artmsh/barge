@@ -296,6 +296,7 @@ const Nfs4 = struct {
         notsupp = 10004,
         toosmall = 10005,
         serverfault = 10006,
+        delay = 10008,
         resource = 10018,
         nofilehandle = 10020,
         minor_vers_mismatch = 10021,
@@ -307,7 +308,11 @@ const Nfs4 = struct {
         badxdr = 10036,
         op_illegal = 10044,
         badsession = 10052,
+        badslot = 10053,
+        seq_misordered = 10063,
         sequence_pos = 10064,
+        rep_too_big_to_cache = 10067,
+        retry_uncached_rep = 10068,
         too_many_ops = 10070,
         op_not_in_session = 10071,
         wrong_type = 10083,
@@ -315,6 +320,8 @@ const Nfs4 = struct {
 
     const exchgid_flag_use_non_pnfs: u32 = 0x0001_0000;
     const create_session_flag_conn_back_chan: u32 = 0x0000_0002;
+    /// The most a reply the client asks to have cached may be; ca_maxresponsesize_cached is granted no higher.
+    const reply_cache_bytes = 4096;
 
     const ChannelAttrs = struct {
         headerpadsize: u32,
@@ -357,7 +364,7 @@ const Nfs4 = struct {
     const Limits = struct {
         max_request: u32 = (1 << 20) + 4096,
         max_response: u32 = (1 << 20) + 4096,
-        max_cached: u32 = 4096,
+        max_cached: u32 = reply_cache_bytes,
         max_ops: u32 = 32,
         slots: u32 = 64,
     };
@@ -373,6 +380,20 @@ const Nfs4 = struct {
         granted: ?ChannelAttrs = null,
         opens: [max_opens]?Open = @splat(null),
         next_gen: u32 = 1,
+        mutex: Io.Mutex = .init,
+        slots: [max_slots]Slot = @splat(.{}),
+
+        /// One slot of the session's reply cache: the last sequence id seen on
+        /// it, whether that request is still running, and its reply. The reply
+        /// may be the cache size plus the 8-byte result of the operation that
+        /// did not fit (§2.10.6.4).
+        const Slot = struct {
+            seq: u32 = 0,
+            state: enum { idle, busy, done } = .idle,
+            len: u32 = 0,
+            reply: [reply_cache_bytes + 8]u8 = undefined,
+        };
+        const max_slots = 64;
 
         /// One OPEN the server has granted and not yet seen CLOSEd.
         /// `seqid` counts the OPENs of this (owner, file) pair that share the slot (§8.2.2).
@@ -388,6 +409,11 @@ const Nfs4 = struct {
             owner: [max_owner]u8 = undefined,
             /// false when the owner string was too long to keep: such an open is never merged.
             keyed: bool = false,
+            /// READs using `file` right now, outside the lock. CLOSE does not
+            /// close `file` under them: it marks the open closed, and the last
+            /// reader out closes the file and frees the slot.
+            readers: u32 = 0,
+            closed: bool = false,
 
             fn sameOwner(o: *const Open, clientid: u64, owner: []const u8) bool {
                 return o.keyed and o.clientid == clientid and std.mem.eql(u8, o.owner[0..o.owner_len], owner);
@@ -395,6 +421,19 @@ const Nfs4 = struct {
         };
         const max_opens = 64;
         const max_owner = 128;
+
+        /// What a compound carries from its SEQUENCE to its end: the slot it
+        /// runs on, whether the client asked for the whole reply to be kept,
+        /// and where in the reply the SEQUENCE result ends.
+        const Sequenced = struct {
+            body_at: usize,
+            count_at: usize,
+            slot: ?u32 = null,
+            cachethis: bool = false,
+            replayed: bool = false,
+            seq_end: usize = 0,
+            second_op: ?Op = null,
+        };
 
         fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer) !void {
             var r: Xdr.Reader = .{ .buf = call.args };
@@ -412,6 +451,7 @@ const Nfs4 = struct {
                 return;
             }
 
+            var seq: Sequenced = .{ .body_at = status_at, .count_at = count_at };
             var done: u32 = 0;
             var status: Status = .ok;
             var current: ?Export.Fh = null;
@@ -426,15 +466,20 @@ const Nfs4 = struct {
                     done += 1;
                     break;
                 }
-                if (done > 0 and op == .sequence) {
-                    status = try result(w, op, .sequence_pos);
-                    log("  SEQUENCE at position {d}, not first -> {t}", .{ done, status });
-                    continue;
+                if (done == 1) seq.second_op = op;
+                const op_at = w.pos;
+                status = if (op == .sequence) try s.sequenceOp(&r, w, &seq, done, nops) else try s.operation(op, &r, w, &current, &saved);
+                if (seq.replayed) return;
+                if (seq.cachethis and w.pos - seq.body_at > reply_cache_bytes) {
+                    // §2.10.6.4: a reply the client asked to have cached has to fit the cache.
+                    w.pos = op_at;
+                    status = try result(w, op, .rep_too_big_to_cache);
+                    log("  {t} reply would not fit the {d}-byte cache -> {t}", .{ op, reply_cache_bytes, status });
                 }
-                status = try s.operation(op, &r, w, &current, &saved, nops);
             }
             w.patch(status_at, @backingInt(status));
             w.patch(count_at, done);
+            if (seq.slot) |slot| try s.remember(slot, &seq, w.written()[seq.body_at..]);
         }
 
         fn startsCompound(op: Op) bool {
@@ -446,11 +491,22 @@ const Nfs4 = struct {
 
         /// Every result starts with the opcode and the status; a successful
         /// result continues with its body. Each handler writes all three.
-        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, saved: *?Export.Fh, nops: u32) !Status {
+        /// The operations that change the client, session or open state run
+        /// one at a time; the rest only read the export, and run together.
+        fn changesState(op: Op) bool {
+            return switch (op) {
+                .exchange_id, .create_session, .destroy_session, .destroy_clientid, .open, .close => true,
+                else => false,
+            };
+        }
+
+        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, saved: *?Export.Fh) !Status {
+            const guarded = changesState(op);
+            if (guarded) s.hold();
+            defer if (guarded) s.release();
             switch (op) {
                 .exchange_id => return s.exchangeId(r, w),
                 .create_session => return s.createSession(r, w),
-                .sequence => return s.sequenceOp(r, w, nops),
                 .putrootfh => {
                     current.* = Export.Fh.root;
                     log("  PUTROOTFH", .{});
@@ -688,6 +744,7 @@ const Nfs4 = struct {
             std.mem.writeInt(u64, sessionid[8..16], seq, .big);
             s.session = sessionid;
             s.granted = granted;
+            s.slots = @splat(.{});
 
             _ = try result(w, .create_session, .ok);
             try w.fixed(&sessionid);
@@ -828,6 +885,7 @@ const Nfs4 = struct {
             if (boot != @as(u32, @truncate(s.boot))) return error.Stale;
             if (slot >= max_opens) return error.Bad;
             const o = s.opens[slot] orelse return error.Bad;
+            if (o.closed) return error.Bad;
             if (o.gen != gen or !std.mem.eql(u8, o.fh.path(), fh.path())) return error.Bad;
             return slot;
         }
@@ -911,6 +969,7 @@ const Nfs4 = struct {
         fn findOpen(s: *Server, fh: Export.Fh, clientid: u64, owner: []const u8) ?usize {
             for (&s.opens, 0..) |*slot, i| {
                 const o = &(slot.* orelse continue);
+                if (o.closed) continue;
                 if (!o.sameOwner(clientid, owner) or !std.mem.eql(u8, o.fh.path(), fh.path())) continue;
                 o.seqid +%= 1;
                 if (o.seqid == 0) o.seqid = 1; // §8.2.2: wraps past zero
@@ -934,6 +993,22 @@ const Nfs4 = struct {
             return null;
         }
 
+        /// Close the open's file and free its slot. Called with the lock held,
+        /// once the open is closed and no READ is using its file.
+        fn freeOpen(s: *Server, slot: usize) void {
+            s.opens[slot].?.file.close(s.io);
+            s.opens[slot] = null;
+        }
+
+        /// A READ is done with the open's file: the last one out after a CLOSE frees it.
+        fn releaseOpen(s: *Server, slot: usize) void {
+            s.hold();
+            defer s.release();
+            const o = &s.opens[slot].?;
+            o.readers -= 1;
+            if (o.closed and o.readers == 0) s.freeOpen(slot);
+        }
+
         fn close(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
             _ = try r.word(); // seqid, ignored like OPEN's
             const sid = try readStateid(r);
@@ -942,9 +1017,10 @@ const Nfs4 = struct {
                 log("  CLOSE \"{s}\" with a stateid that is not ours -> {t}", .{ fh.path(), stateidStatus(err) });
                 return result(w, .close, stateidStatus(err));
             };
-            log("  CLOSE \"{s}\" slot {d}", .{ fh.path(), slot });
-            s.opens[slot].?.file.close(s.io);
-            s.opens[slot] = null;
+            const o = &s.opens[slot].?;
+            o.closed = true;
+            log("  CLOSE \"{s}\" slot {d}{s}", .{ fh.path(), slot, if (o.readers > 0) " (file closed by the last READ still using it)" else "" });
+            if (o.readers == 0) s.freeOpen(slot);
             _ = try result(w, .close, .ok);
             // §18.2.4: the returned stateid is deprecated, and the server SHOULD
             // hand back the invalid special stateid so any use of it fails.
@@ -960,10 +1036,19 @@ const Nfs4 = struct {
             const fh = current orelse return result(w, .read, .nofilehandle);
             const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
             const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
-            const slot: ?usize = if (anonymous or bypass) null else s.lookupOpen(sid, fh) catch |err| {
-                log("  READ \"{s}\" with a stateid that is not ours -> {t}", .{ fh.path(), stateidStatus(err) });
-                return result(w, .read, stateidStatus(err));
+            const slot: ?usize = if (anonymous or bypass) null else blk: {
+                s.hold();
+                defer s.release();
+                const i = s.lookupOpen(sid, fh) catch |err| {
+                    log("  READ \"{s}\" with a stateid that is not ours -> {t}", .{ fh.path(), stateidStatus(err) });
+                    return result(w, .read, stateidStatus(err));
+                };
+                // The pread below runs outside the lock: hold the file open
+                // until it is done, whatever CLOSE does meanwhile.
+                s.opens[i].?.readers += 1;
+                break :blk i;
             };
+            defer if (slot) |i| s.releaseOpen(i);
             const st = s.export_dir.stat(s.io, fh) catch return result(w, .read, .noent);
             switch (st.kind) {
                 .file => {},
@@ -1000,12 +1085,18 @@ const Nfs4 = struct {
         /// RFC 8881 §18.36.3 (ca_maxoperations) and §15.1.3.11: more operations than
         /// the session's fore channel granted is NFS4ERR_TOO_MANY_OPS, returned
         /// as the SEQUENCE result (the session is only known here) with nothing run.
-        fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, nops: u32) !Status {
+        fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, position: u32, nops: u32) !Status {
             const sessionid = try r.fixed(16);
             const sequenceid = try r.word();
             const slotid = try r.word();
             const highest = try r.word();
             const cachethis = try r.boolean();
+            if (position != 0) {
+                log("  SEQUENCE at position {d} -> sequence_pos", .{position});
+                return result(w, .sequence, .sequence_pos);
+            }
+            s.hold();
+            defer s.release();
             const ours = s.session orelse {
                 log("  SEQUENCE for session {x} but there is none -> badsession", .{sessionid[0..4]});
                 return result(w, .sequence, .badsession);
@@ -1014,89 +1105,196 @@ const Nfs4 = struct {
                 log("  SEQUENCE for session {x}, ours is {x} -> badsession", .{ sessionid[0..4], ours[0..4] });
                 return result(w, .sequence, .badsession);
             }
-            if (nops > s.granted.?.maxoperations) {
-                log("  SEQUENCE: {d} ops, session allows {d} -> too_many_ops", .{ nops, s.granted.?.maxoperations });
+            const granted = s.granted.?;
+            if (slotid >= granted.maxrequests) {
+                log("  SEQUENCE slot {d} of {d} granted -> badslot", .{ slotid, granted.maxrequests });
+                return result(w, .sequence, .badslot);
+            }
+            if (nops > granted.maxoperations) {
+                log("  SEQUENCE: {d} ops, session allows {d} -> too_many_ops", .{ nops, granted.maxoperations });
                 return result(w, .sequence, .too_many_ops);
             }
+            const slot = &s.slots[slotid];
+            if (slot.state == .busy) {
+                // §2.10.6.2: the request on this slot is still running; the answer is "ask again"
+                log("  SEQUENCE slot {d} seq {d} while seq {d} is still running -> delay", .{ slotid, sequenceid, slot.seq });
+                return result(w, .sequence, .delay);
+            }
+            if (slot.state == .done and sequenceid == slot.seq) {
+                log("  SEQUENCE slot {d} seq {d} again -> {d} cached bytes", .{ slotid, sequenceid, slot.len });
+                w.pos = seq.body_at;
+                try w.fixed(slot.reply[0..slot.len]);
+                seq.replayed = true;
+                return .ok;
+            }
+            if (sequenceid != slot.seq +% 1) {
+                log("  SEQUENCE slot {d} seq {d} after seq {d} -> seq_misordered", .{ slotid, sequenceid, slot.seq });
+                return result(w, .sequence, .seq_misordered);
+            }
+            slot.seq = sequenceid;
+            slot.state = .busy;
+            slot.len = 0;
+            seq.slot = slotid;
+            seq.cachethis = cachethis;
             log("  SEQUENCE slot {d}/{d} seq {d} cachethis={}", .{ slotid, highest, sequenceid, cachethis });
             _ = try result(w, .sequence, .ok);
             try w.fixed(sessionid);
             try w.word(sequenceid);
             try w.word(slotid);
-            try w.word(s.granted.?.maxrequests - 1);
-            try w.word(s.granted.?.maxrequests - 1);
+            try w.word(granted.maxrequests - 1);
+            try w.word(granted.maxrequests - 1);
             try w.word(0); // sr_status_flags
+            seq.seq_end = w.pos;
             return .ok;
+        }
+
+        /// The compound is done: keep its reply in the slot, whole if the
+        /// client asked for that, otherwise as the SEQUENCE result followed by
+        /// the second operation answering NFS4ERR_RETRY_UNCACHED_REP (§2.10.6.1.3).
+        fn remember(s: *Server, slotid: u32, seq: *const Sequenced, body: []const u8) !void {
+            s.hold();
+            defer s.release();
+            const slot = &s.slots[slotid];
+            var cw: Xdr.Writer = .{ .buf = &slot.reply };
+            if (seq.cachethis or seq.second_op == null) {
+                try cw.fixed(body);
+            } else {
+                try cw.fixed(body[0 .. seq.seq_end - seq.body_at]);
+                _ = try result(&cw, seq.second_op.?, .retry_uncached_rep);
+                cw.patch(0, @backingInt(Status.retry_uncached_rep));
+                cw.patch(seq.count_at - seq.body_at, 2);
+            }
+            slot.len = @intCast(cw.pos);
+            slot.state = .done;
+        }
+
+        fn hold(s: *Server) void {
+            s.mutex.lockUncancelable(s.io);
+        }
+
+        fn release(s: *Server) void {
+            s.mutex.unlock(s.io);
         }
     };
 };
 
 // ---------------------------------------------------------------- the daemon
 
+/// Which worker a log line comes from: 0 is the thread that accepts
+/// connections, 1 and up are the workers of a connection.
+threadlocal var worker_id: u32 = 0;
+
 fn log(comptime fmt: []const u8, args: anytype) void {
-    std.debug.print(fmt ++ "\n", args);
+    std.debug.print("[{d}] " ++ fmt ++ "\n", .{worker_id} ++ args);
 }
 
-fn serve(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, in_buf: []u8, out_buf: []u8) !void {
-    var read_buf: [4096]u8 = undefined;
-    var write_buf: [4096]u8 = undefined;
-    var reader = stream.reader(io, &read_buf);
-    var writer = stream.writer(io, &write_buf);
+/// Answer one RPC record into `w`: the reply header, then the procedure's result.
+fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer) !void {
+    const call = Rpc.parseCall(record) catch |err| switch (err) {
+        error.RpcVersion => {
+            const xid = std.mem.readInt(u32, record[0..4], .big);
+            log("call {x}: RPC version is not 2 -> denied", .{xid});
+            return Rpc.denied(w, xid, .rpc_mismatch);
+        },
+        else => return err,
+    };
 
-    while (true) {
-        const record = Rpc.readRecord(&reader.interface, in_buf) catch |err| switch (err) {
-            error.EndOfStream => return,
-            else => return err,
-        };
-        var w: Xdr.Writer = .{ .buf = out_buf };
-        const call = Rpc.parseCall(record) catch |err| switch (err) {
-            error.RpcVersion => {
-                const xid = std.mem.readInt(u32, record[0..4], .big);
-                log("call {x}: RPC version is not 2 -> denied", .{xid});
-                try Rpc.denied(&w, xid, .rpc_mismatch);
-                try Rpc.writeRecord(&writer.interface, w.written());
-                continue;
-            },
-            else => return err,
-        };
-
-        if (call.prog != Nfs4.program) {
-            log("call {x}: program {d} -> prog_unavail", .{ call.xid, call.prog });
-            try Rpc.accepted(&w, call.xid, .prog_unavail);
-        } else if (call.vers != Nfs4.version) {
-            log("call {x}: NFS version {d} -> prog_mismatch, we speak 4", .{ call.xid, call.vers });
-            try Rpc.accepted(&w, call.xid, .prog_mismatch);
-            try w.word(Nfs4.version);
-            try w.word(Nfs4.version);
-        } else switch (@as(Nfs4.Proc, @fromBackingInt(@intCast(call.proc)))) {
-            .null => {
-                log("NULL", .{});
-                try Rpc.accepted(&w, call.xid, .success);
-            },
-            .compound => {
-                try Rpc.accepted(&w, call.xid, .success);
-                const before = w.pos;
-                server.compound(call, &w) catch |err| switch (err) {
-                    error.Truncated, error.BadLength => {
-                        log("  arguments did not decode ({t}) -> garbage_args", .{err});
-                        w.pos = before - 4;
-                        try w.word(@backingInt(Rpc.AcceptStat.garbage_args));
-                    },
-                    else => return err,
-                };
-            },
-            _ => {
-                log("call {x}: procedure {d} -> proc_unavail", .{ call.xid, call.proc });
-                try Rpc.accepted(&w, call.xid, .proc_unavail);
-            },
-        }
-        try Rpc.writeRecord(&writer.interface, w.written());
+    if (call.prog != Nfs4.program) {
+        log("call {x}: program {d} -> prog_unavail", .{ call.xid, call.prog });
+        try Rpc.accepted(w, call.xid, .prog_unavail);
+    } else if (call.vers != Nfs4.version) {
+        log("call {x}: NFS version {d} -> prog_mismatch, we speak 4", .{ call.xid, call.vers });
+        try Rpc.accepted(w, call.xid, .prog_mismatch);
+        try w.word(Nfs4.version);
+        try w.word(Nfs4.version);
+    } else switch (@as(Nfs4.Proc, @fromBackingInt(@intCast(call.proc)))) {
+        .null => {
+            log("NULL", .{});
+            try Rpc.accepted(w, call.xid, .success);
+        },
+        .compound => {
+            try Rpc.accepted(w, call.xid, .success);
+            const before = w.pos;
+            server.compound(call, w) catch |err| switch (err) {
+                error.Truncated, error.BadLength => {
+                    log("  arguments did not decode ({t}) -> garbage_args", .{err});
+                    w.pos = before - 4;
+                    try w.word(@backingInt(Rpc.AcceptStat.garbage_args));
+                },
+                else => return err,
+            };
+        },
+        _ => {
+            log("call {x}: procedure {d} -> proc_unavail", .{ call.xid, call.proc });
+            try Rpc.accepted(w, call.xid, .proc_unavail);
+        },
     }
 }
 
-// ---------------------------------------------------------------- the export
+/// One TCP connection: a reader and a writer, each behind a mutex, and the
+/// workers that take turns reading the next record and answer it in buffers
+/// of their own.
+const Connection = struct {
+    io: Io,
+    server: *Nfs4.Server,
+    stream: Io.net.Stream,
+    reader: Io.net.Stream.Reader,
+    writer: Io.net.Stream.Writer,
+    read_mutex: Io.Mutex = .init,
+    write_mutex: Io.Mutex = .init,
+    read_buf: [4096]u8 = undefined,
+    write_buf: [4096]u8 = undefined,
 
-/// One directory, served read-only. A filehandle is the path below it.
+    fn worker(c: *Connection, id: u32, in_buf: []u8, out_buf: []u8) void {
+        worker_id = id;
+        while (true) {
+            c.read_mutex.lockUncancelable(c.io);
+            const record = Rpc.readRecord(&c.reader.interface, in_buf) catch |err| {
+                c.read_mutex.unlock(c.io);
+                return c.fail(err);
+            };
+            c.read_mutex.unlock(c.io);
+            var w: Xdr.Writer = .{ .buf = out_buf };
+            answer(c.server, record, &w) catch |err| return c.fail(err);
+            c.write_mutex.lockUncancelable(c.io);
+            defer c.write_mutex.unlock(c.io);
+            Rpc.writeRecord(&c.writer.interface, w.written()) catch |err| return c.fail(err);
+        }
+    }
+
+    /// End the connection for every worker: shutting the socket down makes
+    /// the one that is reading see the end of the stream.
+    fn fail(c: *Connection, err: anyerror) void {
+        if (err != error.EndOfStream) log("connection error: {t}", .{err});
+        c.stream.shutdown(c.io, .both) catch {};
+    }
+};
+
+fn connection(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, workers: u32) void {
+    var c: Connection = .{ .io = io, .server = server, .stream = stream, .reader = undefined, .writer = undefined };
+    c.reader = stream.reader(io, &c.read_buf);
+    c.writer = stream.writer(io, &c.write_buf);
+    const each = server.limits.max_request + server.limits.max_response;
+    const bufs = std.heap.page_allocator.alloc(u8, workers * each) catch |err| {
+        log("connection error: {t}", .{err});
+        stream.close(io);
+        return;
+    };
+    defer std.heap.page_allocator.free(bufs);
+    var group: Io.Group = .init;
+    var id: u32 = 1;
+    while (id <= workers) : (id += 1) {
+        const mine = bufs[(id - 1) * each ..][0..each];
+        group.concurrent(io, Connection.worker, .{ &c, id, mine[0..server.limits.max_request], mine[server.limits.max_request..] }) catch |err| {
+            log("worker {d} not started: {t}", .{ id, err });
+            break;
+        };
+    }
+    group.await(io) catch {};
+    stream.close(io);
+    log("connection closed", .{});
+}
+
 const Export = struct {
     dir: Io.Dir,
     name: []const u8,
@@ -1590,14 +1788,14 @@ pub fn main(init: std.process.Init.Minimal) !void {
 
     var port: u16 = 20490;
     var export_path: []const u8 = ".";
+    var workers: u32 = 4;
+    var limits: Nfs4.Limits = .{};
     var args = init.args.iterate();
     _ = args.next();
     if (args.next()) |arg| port = try std.fmt.parseInt(u16, arg, 10);
     if (args.next()) |arg| export_path = arg;
-
-    const limits: Nfs4.Limits = .{};
-    const in_buf = try std.heap.page_allocator.alloc(u8, limits.max_request);
-    const out_buf = try std.heap.page_allocator.alloc(u8, limits.max_response);
+    if (args.next()) |arg| workers = @max(1, try std.fmt.parseInt(u32, arg, 10));
+    if (args.next()) |arg| limits.slots = @min(@max(1, try std.fmt.parseInt(u32, arg, 10)), Nfs4.Server.max_slots);
 
     const now = Io.Clock.Timestamp.now(io, .real);
     const seconds: u64 = @intCast(@divTrunc(now.raw.nanoseconds, std.time.ns_per_s));
@@ -1612,13 +1810,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try addr.listen(io, .{ .reuse_address = false });
     defer listener.deinit(io);
-    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots", .{ addr, export_path, limits.max_request, limits.slots });
+    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection", .{ addr, export_path, limits.max_request, limits.slots, workers });
+    var connections: Io.Group = .init;
     while (true) {
         const stream = try listener.accept(io);
         log("connection from {f}", .{stream.socket.address});
-        serve(io, &server, stream, in_buf, out_buf) catch |err| log("connection error: {t}", .{err});
-        stream.close(io);
-        log("connection closed", .{});
+        connections.concurrent(io, connection, .{ io, &server, stream, workers }) catch |err| {
+            log("connection error: {t}", .{err});
+            stream.close(io);
+        };
     }
 }
 
@@ -1707,7 +1907,8 @@ fn readdirStatus(server: *Nfs4.Server, cookie: u64, verf: *const [8]u8) !Nfs4.St
     try a.word(3);
     try a.word(@backingInt(Nfs4.Op.sequence));
     try a.fixed(&server.session.?);
-    for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+    try a.word(server.slots[0].seq +% 1); // the next sequence id on slot 0
+    for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
     try a.word(@backingInt(Nfs4.Op.putrootfh));
     try a.word(@backingInt(Nfs4.Op.readdir));
     try a.hyper(cookie);
@@ -1735,7 +1936,8 @@ test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OP
         try a.word(nops);
         try a.word(@backingInt(Nfs4.Op.sequence));
         try a.fixed(&sid);
-        for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+        try a.word(server.slots[0].seq +% 1); // the next sequence id on slot 0
+        for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
         try a.word(@backingInt(Nfs4.Op.putrootfh));
         for (0..nops - 2) |_| try a.word(@backingInt(Nfs4.Op.getfh));
 
@@ -1793,7 +1995,8 @@ test "READLINK returns the target, LOOKUP refuses to walk through a link" {
             try a.word(if (b_name.len > 0) 5 else 4);
             try a.word(@backingInt(Nfs4.Op.sequence));
             try a.fixed(&srv.session.?);
-            for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+            try a.word(srv.slots[0].seq +% 1); // the next sequence id on slot 0
+            for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
             try a.word(@backingInt(Nfs4.Op.putrootfh));
             try a.word(@backingInt(Nfs4.Op.lookup));
             try a.bytes(a_name);
@@ -1874,7 +2077,8 @@ test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE rel
             try a.word(3);
             try a.word(@backingInt(Nfs4.Op.sequence));
             try a.fixed(&srv.session.?);
-            for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+            try a.word(srv.slots[0].seq +% 1); // the next sequence id on slot 0
+            for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
             try a.word(@backingInt(Nfs4.Op.putrootfh));
             try a.word(@backingInt(Nfs4.Op.open));
             try a.word(0); // seqid
@@ -1911,7 +2115,8 @@ test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE rel
             try a.word(4);
             try a.word(@backingInt(Nfs4.Op.sequence));
             try a.fixed(&srv.session.?);
-            for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+            try a.word(srv.slots[0].seq +% 1); // the next sequence id on slot 0
+            for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
             try a.word(@backingInt(Nfs4.Op.putrootfh));
             try a.word(@backingInt(Nfs4.Op.lookup));
             try a.bytes(name);
@@ -2048,7 +2253,8 @@ fn compoundWithStateid(server: *Nfs4.Server, op: Nfs4.Op, boot: u32, slot: u32, 
     try a.word(3);
     try a.word(@backingInt(Nfs4.Op.sequence));
     try a.fixed(&server.session.?);
-    for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+    try a.word(server.slots[0].seq +% 1); // the next sequence id on slot 0
+    for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
     try a.word(@backingInt(Nfs4.Op.putfh));
     try a.bytes("/f");
     try a.word(@backingInt(op));
@@ -2092,4 +2298,47 @@ test "a stateid from before a restart is NFS4ERR_STALE_STATEID, one that names n
     // CLOSE frees the slot once; the same stateid is then BAD, not STALE.
     try std.testing.expectEqual(Nfs4.Status.ok, try compoundWithStateid(&server, .close, 7, @intCast(slot), gen));
     try std.testing.expectEqual(Nfs4.Status.bad_stateid, try compoundWithStateid(&server, .close, 7, @intCast(slot), gen));
+}
+
+test "a CLOSE while a READ still uses the open's file leaves the file to that READ, which closes it and frees the slot" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "file bytes" });
+
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." } };
+    const fh = try Export.Fh.root.child("f");
+    const file = try server.export_dir.openFile(io, fh);
+    const slot = server.allocOpen(fh, 1, file, 7, "owner").?;
+
+    // The stateid as OPEN would have sent it.
+    var sid_buf: [16]u8 = undefined;
+    var sw: Xdr.Writer = .{ .buf = &sid_buf };
+    try server.writeStateid(&sw, slot);
+
+    // A READ on another worker has taken its reference and is in pread.
+    server.opens[slot].?.readers += 1;
+
+    // CLOSE arrives: it answers ok, but the file stays open for the READ.
+    var args_buf: [64]u8 = undefined;
+    var a: Xdr.Writer = .{ .buf = &args_buf };
+    try a.word(0); // seqid
+    try a.fixed(&sid_buf);
+    var r: Xdr.Reader = .{ .buf = a.written() };
+    var out_buf: [64]u8 = undefined;
+    var w: Xdr.Writer = .{ .buf = &out_buf };
+    try std.testing.expectEqual(Nfs4.Status.ok, try server.close(&r, &w, fh));
+    try std.testing.expect(server.opens[slot] != null);
+    try std.testing.expect(server.opens[slot].?.closed);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqual(10, try server.opens[slot].?.file.readPositionalAll(io, &buf, 0));
+
+    // The stateid is already gone for everyone else, and a new OPEN of the same file by the same owner does not join the closed one.
+    const stateid: Nfs4.Server.Stateid = .{ .seqid = 1, .other = sid_buf[4..16].* };
+    try std.testing.expectError(error.Bad, server.lookupOpen(stateid, fh));
+    try std.testing.expectEqual(null, server.findOpen(fh, 7, "owner"));
+
+    // The READ finishes: the last reader out closes the file and frees the slot.
+    server.releaseOpen(slot);
+    try std.testing.expectEqual(null, server.opens[slot]);
 }
