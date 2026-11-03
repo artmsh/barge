@@ -87,6 +87,13 @@ def create(sock, clientid, seq):
     st = r.word()
     return st, (r.fixed(16) if st == 0 else None)
 
+def create_body(sock, clientid, seq):
+    return reply_body(rpc(sock, compound([word(43) + hyper(clientid) + word(seq) + word(0) + chan + chan + word(0x40000000) + word(1) + word(0) + opaque(b'')])))
+
+def destroy_session(sock, sid):
+    st, ops = results(reply_body(rpc(sock, compound([word(44) + sid]))))
+    return ops[0][1]
+
 def ping(sock, sid, seqid, slot):
     st, ops = results(reply_body(rpc(sock, compound([seq(sid, seqid, slot, 15, False), word(PUTROOTFH)]))))
     return st
@@ -112,3 +119,29 @@ print('A DESTROY_CLIENTID while its session lives       ->', destroy_clientid(a,
 _, ca3, sa3 = exchange(a, os.urandom(8), b'client A'); print(f'A EXCHANGE_ID with a new verifier (restart) -> clientid {ca3:x} ({"same" if ca3 == ca else "new"}), seq {sa3}')
 print('A SEQUENCE on the old session after the restart  ->', ping(a, sid_a, 3, 0))
 print('B SEQUENCE slot 0 seq 2, untouched by all that   ->', ping(b, sid_b, 2, 0))
+
+# §18.36.4: the CREATE_SESSION reply cache belongs to the client id, not to the session
+c = socket.create_connection((host, port))
+vc = os.urandom(8)
+_, cc, sc = exchange(c, vc, b'client C')
+first = create_body(c, cc, sc)
+r = R(first); r.word(); r.opaque(); r.word(); r.word(); st = r.word(); sid_c = r.fixed(16)
+print(f'C: clientid {cc:x}, session {sid_c.hex()} (status {st})')
+print('C SEQUENCE slot 0 seq 1                          ->', ping(c, sid_c, 1, 0))
+print('C DESTROY_SESSION                                ->', destroy_session(c, sid_c))
+print('C SEQUENCE on the destroyed session              ->', ping(c, sid_c, 2, 0))
+again = create_body(c, cc, sc)
+st, sid_c2 = create(c, cc, sc)
+print(f'C CREATE_SESSION seq {sc} again after DESTROY_SESSION -> status {st}, session {sid_c2.hex() if sid_c2 else None} ({"old" if sid_c2 == sid_c else "DIFFERENT"}), reply bytes {"identical" if again == first else "DIFFERENT"}')
+st, _ = create(c, cc, sc + 5); print(f'C CREATE_SESSION seq {sc + 5} -> status {st}')
+st, sid_c3 = create(c, cc, sc + 1); print(f'C CREATE_SESSION seq {sc + 1} (new) -> status {st}, session {sid_c3.hex() if sid_c3 else None} ({"new" if sid_c3 != sid_c else "OLD"})')
+st, _ = create(c, cc, sc); print(f'C CREATE_SESSION seq {sc} once the next one is made -> status {st}')
+st, sid_c4 = create(c, cc, sc + 1); print(f'C CREATE_SESSION seq {sc + 1} again -> status {st}, session {sid_c4.hex() if sid_c4 else None} ({"same" if sid_c4 == sid_c3 else "DIFFERENT"})')
+print('C DESTROY_SESSION                                ->', destroy_session(c, sid_c3))
+print('C DESTROY_CLIENTID                               ->', destroy_clientid(c, cc))
+st, _ = create(c, cc, sc + 1); print(f'C CREATE_SESSION seq {sc + 1} after DESTROY_CLIENTID -> status {st}')
+_, cd, sd = exchange(c, os.urandom(8), b'client D')
+st, sid_d = create(c, cd, sd)
+_, cd2, sd2 = exchange(c, os.urandom(8), b'client D'); print(f'D EXCHANGE_ID with a new verifier (restart) -> clientid {cd2:x} (old {cd:x}), seq {sd2}')
+st, _ = create(c, cd, sd); print(f'D CREATE_SESSION seq {sd} of the old clientid -> status {st}')
+st, _ = create(c, cd2, sd2 - 1); print(f'D CREATE_SESSION seq {sd2 - 1} of the new one, before its first -> status {st}')
