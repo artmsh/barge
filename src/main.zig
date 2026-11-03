@@ -400,12 +400,21 @@ const Nfs4 = struct {
             clientid: u64,
             create_seq: u32,
             session: ?Session = null,
+            /// The CREATE_SESSION reply cache of §18.36.4, one slot, as the bytes
+            /// of the operation's result (op, status, resok) that went out for
+            /// sequence `create_seq - 1`. Empty until the first success, and it
+            /// outlives the session: DESTROY_SESSION discards the session's reply
+            /// cache (§18.37.3), not this one.
+            create_reply: [create_reply_max]u8 = undefined,
+            create_reply_len: u8 = 0,
 
             fn ownedBy(c: *const Client, owner: []const u8) bool {
                 return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
             }
         };
         const max_clients = 8;
+        /// op + status + sessionid + sequenceid + flags + two channel attribute blocks of seven words
+        const create_reply_max = 4 + 4 + 16 + 4 + 4 + 2 * 28;
         const max_owner = 128;
 
         /// One session: its id, what CREATE_SESSION granted it, and its slots.
@@ -778,6 +787,7 @@ const Nfs4 = struct {
                 s.next_clientid += 1;
                 client.create_seq = 1;
                 client.session = null;
+                client.create_reply_len = 0; // §18.36.4: the slot starts over, with no result to replay
                 log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
             }
             const clientid = client.clientid;
@@ -831,18 +841,13 @@ const Nfs4 = struct {
                 log("    no client with that id -> stale_clientid", .{});
                 return result(w, .create_session, .stale_clientid);
             };
-            if (seq +% 1 == client.create_seq) {
-                // §18.36.4: the previous CREATE_SESSION again; the session it made still stands
-                if (client.session) |*session| {
-                    log("    CREATE_SESSION seq {d} again -> session {x} again", .{ seq, session.id[0..4] });
-                    _ = try result(w, .create_session, .ok);
-                    try w.fixed(&session.id);
-                    try w.word(seq);
-                    try w.word(flags & ~create_session_flag_conn_back_chan & ~@as(u32, 1));
-                    try session.granted.write(w);
-                    try back.write(w);
-                    return .ok;
-                }
+            if (seq +% 1 == client.create_seq and client.create_reply_len > 0) {
+                // §18.36.4: "the server returns the cached result", the bytes sent the first
+                // time, whether or not the session they name has been destroyed since
+                const cached = client.create_reply[0..client.create_reply_len];
+                log("    CREATE_SESSION seq {d} again -> the first result, {d} bytes, session {x}, {s}", .{ seq, cached.len, cached[8..12], if (client.session != null) "which stands" else "which is gone" });
+                try w.fixed(cached);
+                return .ok;
             }
             if (seq != client.create_seq) {
                 log("    CREATE_SESSION seq {d}, expected {d} -> seq_misordered", .{ seq, client.create_seq });
@@ -866,12 +871,17 @@ const Nfs4 = struct {
             client.session = .{ .id = sessionid, .granted = granted };
             client.create_seq = seq + 1;
 
+            const start = w.pos;
             _ = try result(w, .create_session, .ok);
             try w.fixed(&sessionid);
             try w.word(seq);
             try w.word(flags & ~create_session_flag_conn_back_chan & ~@as(u32, 1));
             try granted.write(w);
             try back.write(w);
+            // the slot of §18.36.4 keeps what was just sent
+            const sent = w.buf[start..w.pos];
+            @memcpy(client.create_reply[0..sent.len], sent);
+            client.create_reply_len = @intCast(sent.len);
             return .ok;
         }
 
@@ -2548,4 +2558,57 @@ test "a CLOSE while a READ still uses the open's file leaves the file to that RE
     // The READ finishes: the last reader out closes the file and frees the slot.
     server.releaseOpen(slot);
     try std.testing.expectEqual(null, server.opens[slot]);
+}
+
+test "a CREATE_SESSION retried after its session was destroyed gets the first result again (§18.36.4), until a newer one or a restart replaces it" {
+    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined };
+    server.clients[0] = .{ .verifier = @splat(0), .owner = undefined, .owner_len = 0, .clientid = 5, .create_seq = 1 };
+
+    const Run = struct {
+        /// CREATE_SESSION for client id 5 with this sequence id; returns the status and the bytes sent.
+        fn create(srv: *Nfs4.Server, seq: u32, out: []u8) !struct { Nfs4.Status, []const u8 } {
+            var args_buf: [128]u8 = undefined;
+            var a: Xdr.Writer = .{ .buf = &args_buf };
+            const attrs: Nfs4.ChannelAttrs = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 4, .rdma_ird = null };
+            try a.hyper(5);
+            try a.word(seq);
+            try a.word(0);
+            try attrs.write(&a);
+            try attrs.write(&a);
+            try a.word(0); // cb_program
+            try a.word(0); // no callback security parameters
+            var r: Xdr.Reader = .{ .buf = a.written() };
+            var w: Xdr.Writer = .{ .buf = out };
+            const status = try srv.createSession(&r, &w);
+            return .{ status, w.written() };
+        }
+    };
+
+    var first_buf: [128]u8 = undefined;
+    var again_buf: [128]u8 = undefined;
+    const st1, const first = try Run.create(&server, 1, &first_buf);
+    try std.testing.expectEqual(Nfs4.Status.ok, st1);
+    const old_id = server.clients[0].?.session.?.id;
+
+    // The session goes (what DESTROY_SESSION does to the record); the retry still gets the same bytes.
+    server.clients[0].?.session = null;
+    const st2, const again = try Run.create(&server, 1, &again_buf);
+    try std.testing.expectEqual(Nfs4.Status.ok, st2);
+    try std.testing.expectEqualSlices(u8, first, again);
+    try std.testing.expectEqualSlices(u8, &old_id, again[8..24]);
+    try std.testing.expectEqual(null, server.clients[0].?.session);
+    try std.testing.expectEqual(2, server.clients[0].?.create_seq);
+
+    // A skipped number is misordered; the next one makes a new session and replaces the cached result.
+    var junk: [128]u8 = undefined;
+    try std.testing.expectEqual(Nfs4.Status.seq_misordered, (try Run.create(&server, 4, &junk))[0]);
+    const st3, const second = try Run.create(&server, 2, &junk);
+    try std.testing.expectEqual(Nfs4.Status.ok, st3);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    try std.testing.expectEqual(Nfs4.Status.seq_misordered, (try Run.create(&server, 1, &again_buf))[0]);
+
+    // A restart (EXCHANGE_ID case 5) starts the slot over with nothing to replay.
+    server.clients[0].?.create_seq = 1;
+    server.clients[0].?.create_reply_len = 0;
+    try std.testing.expectEqual(Nfs4.Status.seq_misordered, (try Run.create(&server, 0, &again_buf))[0]);
 }
