@@ -316,6 +316,7 @@ const Nfs4 = struct {
         retry_uncached_rep = 10068,
         too_many_ops = 10070,
         op_not_in_session = 10071,
+        seq_false_retry = 10076,
         wrong_type = 10083,
     };
 
@@ -390,6 +391,9 @@ const Nfs4 = struct {
         /// did not fit (§2.10.6.4).
         const Slot = struct {
             seq: u32 = 0,
+            /// Hash of the arguments of the request that owns `seq`: a retry
+            /// must match it (§2.10.6.1.3.1).
+            hash: u64 = 0,
             state: enum { idle, busy, done } = .idle,
             len: u32 = 0,
             reply: [reply_cache_bytes + 8]u8 = undefined,
@@ -1172,6 +1176,13 @@ const Nfs4 = struct {
                 return result(w, .sequence, .too_many_ops);
             }
             const slot = &s.slots[slotid];
+            // The whole COMPOUND argument; hash, seq and state are read and written under the same lock.
+            const hash = std.hash.Wyhash.hash(0, r.buf);
+            if (slot.state != .idle and sequenceid == slot.seq and hash != slot.hash) {
+                // §2.10.6.1.3.1: same slot, same sequence id, different request: not a retry.
+                log("  SEQUENCE slot {d} seq {d} again with other arguments -> seq_false_retry", .{ slotid, sequenceid });
+                return result(w, .sequence, .seq_false_retry);
+            }
             if (slot.state == .busy) {
                 // §2.10.6.2: the request on this slot is still running; the answer is "ask again"
                 log("  SEQUENCE slot {d} seq {d} while seq {d} is still running -> delay", .{ slotid, sequenceid, slot.seq });
@@ -1189,6 +1200,7 @@ const Nfs4 = struct {
                 return result(w, .sequence, .seq_misordered);
             }
             slot.seq = sequenceid;
+            slot.hash = hash;
             slot.state = .busy;
             slot.len = 0;
             seq.slot = slotid;
@@ -2172,6 +2184,60 @@ test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OP
             try std.testing.expectEqual(0, r.remaining());
         }
     }
+}
+
+test "a retry of a slot's sequence id with other arguments gets NFS4ERR_SEQ_FALSE_RETRY, an identical one gets the cached reply" {
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined, .session = sid };
+    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+
+    const first_seq = server.slots[0].seq +% 1; // the next sequence id on slot 0
+    // (extra ops after PUTROOTFH, expected status of the whole compound, same sequence id as the first)
+    const Case = struct { getfhs: u32, status: Nfs4.Status };
+    var first_reply: [256]u8 = undefined;
+    var first_len: usize = 0;
+    for ([_]Case{
+        .{ .getfhs = 1, .status = .ok }, // the original
+        .{ .getfhs = 1, .status = .ok }, // the same request again: replayed
+        .{ .getfhs = 0, .status = .seq_false_retry }, // other operations
+    }, 0..) |c, i| {
+        var args_buf: [256]u8 = undefined;
+        var a: Xdr.Writer = .{ .buf = &args_buf };
+        try a.bytes("false");
+        try a.word(Nfs4.minor);
+        try a.word(2 + c.getfhs);
+        try a.word(@backingInt(Nfs4.Op.sequence));
+        try a.fixed(&sid);
+        try a.word(first_seq);
+        for ([_]u32{ 0, 0, 1 }) |v| try a.word(v); // slot 0, highest 0, cachethis
+        try a.word(@backingInt(Nfs4.Op.putrootfh));
+        for (0..c.getfhs) |_| try a.word(@backingInt(Nfs4.Op.getfh));
+
+        var out_buf: [256]u8 = undefined;
+        var w: Xdr.Writer = .{ .buf = &out_buf };
+        try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+        var r: Xdr.Reader = .{ .buf = w.written() };
+        if (c.status == .seq_false_retry) {
+            try std.testing.expectEqual(@backingInt(Nfs4.Status.seq_false_retry), try r.word());
+            _ = try r.bytes();
+            try std.testing.expectEqual(1, try r.word());
+            try std.testing.expectEqual(@backingInt(Nfs4.Op.sequence), try r.word());
+            try std.testing.expectEqual(@backingInt(Nfs4.Status.seq_false_retry), try r.word());
+            try std.testing.expectEqual(0, r.remaining());
+            // the slot still holds the original reply
+            try std.testing.expectEqual(first_len, server.slots[0].len);
+            try std.testing.expectEqualSlices(u8, first_reply[0..first_len], server.slots[0].reply[0..first_len]);
+        } else {
+            try std.testing.expectEqual(@backingInt(c.status), try r.word());
+            if (i == 0) {
+                first_len = w.written().len;
+                @memcpy(first_reply[0..first_len], w.written());
+            } else {
+                try std.testing.expectEqualSlices(u8, first_reply[0..first_len], w.written());
+            }
+        }
+    }
+    try std.testing.expectEqual(first_seq, server.slots[0].seq);
 }
 
 test "escapes: absolute targets and too many .. leave the export" {
