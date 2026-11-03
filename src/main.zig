@@ -853,14 +853,17 @@ const Nfs4 = struct {
                         error.NameTooLong => break :entry .nametoolong,
                         error.BadName => continue, // the iterator never returns one
                     };
+                    // NoEnt and NotDir: the entry, or a directory on the way to
+                    // it, is gone since the directory was read.
                     const st = s.export_dir.stat(s.io, child) catch |err| switch (err) {
-                        error.NoEnt => continue, // removed since the directory was read
+                        error.NoEnt, error.NotDir => continue,
                         error.Access => break :entry .access,
                         else => break :entry .serverfault,
                     };
                     const h: Export.Handle = if (requested.has(19)) s.export_dir.handle(child) catch |err| switch (err) {
-                        error.NoEnt => continue,
+                        error.NoEnt, error.NotDir => continue,
                         error.NameTooLong => break :entry .nametoolong,
+                        error.Access => break :entry .access,
                         else => break :entry .serverfault,
                     } else .{};
                     try w.word(1); // another entry follows
@@ -874,11 +877,15 @@ const Nfs4 = struct {
                     // listed with the error in rdattr_error, if the client asked
                     // for that attribute; if not, the whole READDIR fails. Leaving
                     // the entry out would tell the client that the name is not there.
-                    log("    \"{s}\" -> {t}{s}", .{ entry.name, status, if (requested.has(11)) " in rdattr_error" else ", READDIR fails" });
                     if (!requested.has(11)) {
+                        // With an error READDIR may return (§15.2), which
+                        // NAMETOOLONG is not.
+                        const whole: Status = if (status == .nametoolong) .serverfault else status;
+                        log("    \"{s}\" -> {t}, READDIR fails with {t}", .{ entry.name, status, whole });
                         w.pos = start;
-                        return result(w, .readdir, status);
+                        return result(w, .readdir, whole);
                     }
+                    log("    \"{s}\" -> {t} in rdattr_error", .{ entry.name, status });
                     try w.word(1);
                     try w.hyper(position);
                     try w.bytes(entry.name);
@@ -2487,7 +2494,8 @@ test "READDIR lists a name no handle can hold with rdattr_error if asked, and fa
         var r = try compoundAfterSequence(&server, @intCast(seq), 2, o.written(), &out);
         try expectOp(&r, .putfh, .ok);
         if (!with_rdattr_error) {
-            try expectOp(&r, .readdir, .nametoolong);
+            // Not NAMETOOLONG, which RFC 8881 §15.2 does not list for READDIR.
+            try expectOp(&r, .readdir, .serverfault);
             continue;
         }
         try expectOp(&r, .readdir, .ok);
