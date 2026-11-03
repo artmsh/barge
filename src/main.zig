@@ -1413,10 +1413,20 @@ const Connection = struct {
         const pad = (4 - t.count % 4) % 4;
         var mark: [4]u8 = undefined;
         std.mem.writeInt(u32, &mark, 0x8000_0000 | @as(u32, @intCast(body.len + t.count + pad)), .big);
-        try out.writeAll(&mark);
-        try out.writeAll(body);
-        try out.flush();
-        const sent = if (builtin.os.tag == .linux) try c.sendfile(t) else try c.copy(t, room);
+        const sent = if (builtin.os.tag == .linux) blk: {
+            try out.writeAll(&mark);
+            try out.writeAll(body);
+            try out.flush();
+            break :blk try c.sendfile(t);
+        } else if (builtin.os.tag.isDarwin()) blk: {
+            try out.flush();
+            break :blk try c.sendfileDarwin(&mark, body, t);
+        } else blk: {
+            try out.writeAll(&mark);
+            try out.writeAll(body);
+            try out.flush();
+            break :blk try c.copy(t, room);
+        };
         try out.splatByteAll(0, t.count - sent + pad);
         try out.flush();
     }
@@ -1438,6 +1448,48 @@ const Connection = struct {
             }
             if (rc == 0) break;
             sent += rc;
+        }
+        return sent;
+    }
+
+    /// Darwin's sendfile(2): the record mark and the body are the call's
+    /// header vector, so a READ is one system call. `len` goes in as the
+    /// bytes of file wanted and comes back as the bytes sent *including* the
+    /// header, so the header's share is taken off first. A blocking socket
+    /// sends everything unless a signal interrupts it, in which case `len`
+    /// still says how far it got. Returns the file bytes sent.
+    fn sendfileDarwin(c: *Connection, mark: []const u8, body: []const u8, t: Nfs4.Trailer) !usize {
+        const hdr_len = mark.len + body.len;
+        var hdr_done: usize = 0;
+        var sent: usize = 0;
+        while (hdr_done < hdr_len or sent < t.count) {
+            var iov: [2]std.c.iovec_const = undefined;
+            var n: c_int = 0;
+            if (hdr_done < mark.len) {
+                iov[0] = .{ .base = mark.ptr + hdr_done, .len = mark.len - hdr_done };
+                n = 1;
+            }
+            const body_done = hdr_done -| mark.len;
+            if (body_done < body.len) {
+                iov[@intCast(n)] = .{ .base = body.ptr + body_done, .len = body.len - body_done };
+                n += 1;
+            }
+            var hdtr: std.c.sf_hdtr = .{ .headers = &iov, .hdr_cnt = n, .trailers = null, .trl_cnt = 0 };
+            var len: std.c.off_t = @intCast(t.count - sent);
+            const rc = std.c.sendfile(t.file.handle, c.stream.socket.handle, @intCast(t.offset + sent), &len, if (n > 0) &hdtr else null, 0);
+            if (rc != 0) switch (std.posix.errno(rc)) {
+                .INTR, .AGAIN => {},
+                else => |e| {
+                    log("sendfile: {t}", .{e});
+                    return error.SendfileFailed;
+                },
+            };
+            var got: usize = @intCast(len);
+            const h = @min(got, hdr_len - hdr_done);
+            hdr_done += h;
+            got -= h;
+            sent += got;
+            if (rc == 0 and got == 0 and hdr_done == hdr_len) break; // the file ended early
         }
         return sent;
     }
