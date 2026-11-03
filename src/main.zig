@@ -361,6 +361,14 @@ const Nfs4 = struct {
     };
 
     /// What this server will grant on a fore channel, whatever is asked.
+    /// The data of a READ that the connection sends after the reply, straight
+    /// from the file to the socket, instead of through the reply buffer.
+    const Trailer = struct {
+        file: Io.File,
+        offset: u64,
+        count: u32,
+    };
+
     const Limits = struct {
         max_request: u32 = (1 << 20) + 4096,
         max_response: u32 = (1 << 20) + 4096,
@@ -433,9 +441,11 @@ const Nfs4 = struct {
             replayed: bool = false,
             seq_end: usize = 0,
             second_op: ?Op = null,
+            last_op: bool = false,
+            trailer: ?Trailer = null,
         };
 
-        fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer) !void {
+        fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer) !?Trailer {
             var r: Xdr.Reader = .{ .buf = call.args };
             const tag = try r.bytes();
             const minorversion = try r.word();
@@ -448,7 +458,7 @@ const Nfs4 = struct {
 
             if (minorversion != minor) {
                 w.patch(status_at, @backingInt(Status.minor_vers_mismatch));
-                return;
+                return null;
             }
 
             var seq: Sequenced = .{ .body_at = status_at, .count_at = count_at };
@@ -468,8 +478,9 @@ const Nfs4 = struct {
                 }
                 if (done == 1) seq.second_op = op;
                 const op_at = w.pos;
-                status = if (op == .sequence) try s.sequenceOp(&r, w, &seq, done, nops) else try s.operation(op, &r, w, &current, &saved);
-                if (seq.replayed) return;
+                seq.last_op = done + 1 == nops;
+                status = if (op == .sequence) try s.sequenceOp(&r, w, &seq, done, nops) else try s.operation(op, &r, w, &current, &saved, &seq);
+                if (seq.replayed) return null;
                 if (seq.cachethis and w.pos - seq.body_at > reply_cache_bytes) {
                     // §2.10.6.4: a reply the client asked to have cached has to fit the cache.
                     w.pos = op_at;
@@ -480,6 +491,7 @@ const Nfs4 = struct {
             w.patch(status_at, @backingInt(status));
             w.patch(count_at, done);
             if (seq.slot) |slot| try s.remember(slot, &seq, w.written()[seq.body_at..]);
+            return seq.trailer;
         }
 
         fn startsCompound(op: Op) bool {
@@ -500,7 +512,7 @@ const Nfs4 = struct {
             };
         }
 
-        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, saved: *?Export.Fh) !Status {
+        fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, saved: *?Export.Fh, seq: *Sequenced) !Status {
             const guarded = changesState(op);
             if (guarded) s.hold();
             defer if (guarded) s.release();
@@ -581,7 +593,7 @@ const Nfs4 = struct {
                 },
                 .open => return s.open(r, w, current),
                 .close => return s.close(r, w, current.*),
-                .read => return s.read(r, w, current.*),
+                .read => return s.read(r, w, current.*, seq),
                 .readlink => {
                     const fh = current.* orelse return result(w, op, .nofilehandle);
                     const st = s.export_dir.stat(s.io, fh) catch return result(w, op, .noent);
@@ -1029,7 +1041,7 @@ const Nfs4 = struct {
             return .ok;
         }
 
-        fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+        fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
             const sid = try readStateid(r);
             const offset = try r.hyper();
             const asked = try r.word();
@@ -1068,6 +1080,19 @@ const Nfs4 = struct {
                 };
                 break :blk one_shot.?;
             };
+            if (seq.last_op and !seq.cachethis) {
+                // The reply ends with this operation and nobody will ask for it
+                // again, so the bytes need not pass through the buffer at all.
+                const have: u32 = @intCast(@min(count, st.size -| offset));
+                const eof = offset + have >= st.size;
+                _ = try result(w, .read, .ok);
+                try w.word(@intFromBool(eof));
+                try w.word(have);
+                seq.trailer = .{ .file = file, .offset = offset, .count = have };
+                log("  READ \"{s}\" offset {d} count {d} -> {d} bytes from the file, eof={}", .{ fh.path(), offset, asked, have, eof });
+                return .ok;
+            }
+            defer file.close(s.io);
             _ = try result(w, .read, .ok);
             const eof_at = try w.hole();
             const len_at = try w.hole();
@@ -1189,12 +1214,13 @@ fn log(comptime fmt: []const u8, args: anytype) void {
 }
 
 /// Answer one RPC record into `w`: the reply header, then the procedure's result.
-fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer) !void {
+fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer) !?Nfs4.Trailer {
     const call = Rpc.parseCall(record) catch |err| switch (err) {
         error.RpcVersion => {
             const xid = std.mem.readInt(u32, record[0..4], .big);
             log("call {x}: RPC version is not 2 -> denied", .{xid});
-            return Rpc.denied(w, xid, .rpc_mismatch);
+            try Rpc.denied(w, xid, .rpc_mismatch);
+            return null;
         },
         else => return err,
     };
@@ -1215,11 +1241,12 @@ fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer) !void {
         .compound => {
             try Rpc.accepted(w, call.xid, .success);
             const before = w.pos;
-            server.compound(call, w) catch |err| switch (err) {
+            return server.compound(call, w) catch |err| switch (err) {
                 error.Truncated, error.BadLength => {
                     log("  arguments did not decode ({t}) -> garbage_args", .{err});
                     w.pos = before - 4;
                     try w.word(@backingInt(Rpc.AcceptStat.garbage_args));
+                    return null;
                 },
                 else => return err,
             };
@@ -1229,6 +1256,7 @@ fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer) !void {
             try Rpc.accepted(w, call.xid, .proc_unavail);
         },
     }
+    return null;
 }
 
 /// One TCP connection: a reader and a writer, each behind a mutex, and the
@@ -1255,11 +1283,64 @@ const Connection = struct {
             };
             c.read_mutex.unlock(c.io);
             var w: Xdr.Writer = .{ .buf = out_buf };
-            answer(c.server, record, &w) catch |err| return c.fail(err);
+            const trailer = answer(c.server, record, &w) catch |err| return c.fail(err);
+            defer if (trailer) |t| t.file.close(c.io);
             c.write_mutex.lockUncancelable(c.io);
             defer c.write_mutex.unlock(c.io);
-            Rpc.writeRecord(&c.writer.interface, w.written()) catch |err| return c.fail(err);
+            c.send(w.written(), w.room(), trailer) catch |err| return c.fail(err);
         }
+    }
+
+    /// One reply: the record mark counts the body and the trailer, the body
+    /// goes out from the buffer, and the file's bytes go out behind it, by
+    /// sendfile on Linux and through `room` everywhere else. A file that
+    /// shrank since READ measured it still owes the record every byte it
+    /// promised, and gets zeros.
+    fn send(c: *Connection, body: []const u8, room: []u8, trailer: ?Nfs4.Trailer) !void {
+        const out = &c.writer.interface;
+        const t = trailer orelse return Rpc.writeRecord(out, body);
+        const pad = (4 - t.count % 4) % 4;
+        var mark: [4]u8 = undefined;
+        std.mem.writeInt(u32, &mark, 0x8000_0000 | @as(u32, @intCast(body.len + t.count + pad)), .big);
+        try out.writeAll(&mark);
+        try out.writeAll(body);
+        try out.flush();
+        const sent = if (builtin.os.tag == .linux) try c.sendfile(t) else try c.copy(t, room);
+        try out.splatByteAll(0, t.count - sent + pad);
+        try out.flush();
+    }
+
+    /// sendfile(2): the kernel moves the file's pages to the socket itself.
+    /// On 32-bit ARM the syscall is sendfile64, which std picks for us.
+    fn sendfile(c: *Connection, t: Nfs4.Trailer) !usize {
+        var offset: std.os.linux.off_t = @intCast(t.offset);
+        var sent: usize = 0;
+        while (sent < t.count) {
+            const rc = std.os.linux.sendfile(c.stream.socket.handle, t.file.handle, &offset, t.count - sent);
+            switch (std.posix.errno(rc)) {
+                .SUCCESS => {},
+                .INTR => continue,
+                else => |e| {
+                    log("sendfile: {t}", .{e});
+                    return error.SendfileFailed;
+                },
+            }
+            if (rc == 0) break;
+            sent += rc;
+        }
+        return sent;
+    }
+
+    /// Part 4's path, one `room`-sized piece at a time.
+    fn copy(c: *Connection, t: Nfs4.Trailer, room: []u8) !usize {
+        var sent: usize = 0;
+        while (sent < t.count) {
+            const n = try t.file.readPositionalAll(c.io, room[0..@min(room.len, t.count - sent)], t.offset + sent);
+            if (n == 0) break;
+            try c.writer.interface.writeAll(room[0..n]);
+            sent += n;
+        }
+        return sent;
     }
 
     /// End the connection for every worker: shutting the socket down makes
