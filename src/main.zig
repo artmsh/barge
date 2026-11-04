@@ -369,6 +369,8 @@ const Nfs4 = struct {
         file: Io.File,
         offset: u64,
         count: u32,
+        /// The slot the READ ran on, so a reply that cannot be finished can be taken back.
+        slot: ?u32 = null,
     };
 
     const Limits = struct {
@@ -1158,7 +1160,7 @@ const Nfs4 = struct {
                 _ = try result(w, .read, .ok);
                 try w.word(@intFromBool(eof));
                 try w.word(have);
-                seq.trailer = .{ .file = tfile, .offset = offset, .count = have };
+                seq.trailer = .{ .file = tfile, .offset = offset, .count = have, .slot = seq.slot };
                 log("  READ \"{s}\" offset {d} count {d} -> {d} bytes from the file, eof={}", .{ fh.path(), offset, asked, have, eof });
                 return .ok;
             }
@@ -1268,6 +1270,16 @@ const Nfs4 = struct {
             }
             slot.len = @intCast(cw.pos);
             slot.state = .done;
+        }
+
+        /// The reply on `slotid` was never delivered whole and was not cached
+        /// (the READ ended the compound without cachethis), so the same sequence
+        /// id arriving again is a new request, not a replay: READ runs again.
+        fn unanswer(s: *Server, slotid: u32) void {
+            s.hold();
+            defer s.release();
+            const slot = &s.slots[slotid];
+            slot.seq -%= 1;
         }
 
         fn hold(s: *Server) void {
@@ -1404,9 +1416,9 @@ const Connection = struct {
 
     /// One reply: the record mark counts the body and the trailer, the body
     /// goes out from the buffer, and the file's bytes go out behind it, by
-    /// sendfile on Linux and through `room` everywhere else. A file that
-    /// shrank since READ measured it still owes the record every byte it
-    /// promised, and gets zeros.
+    /// sendfile on Linux and Darwin and through `room` everywhere else. A file
+    /// that shrank since READ measured it cannot finish the record it promised:
+    /// the connection ends and the client sends the READ again.
     fn send(c: *Connection, body: []const u8, room: []u8, trailer: ?Nfs4.Trailer) !void {
         const out = &c.writer.interface;
         const t = trailer orelse return Rpc.writeRecord(out, body);
@@ -1427,7 +1439,16 @@ const Connection = struct {
             try out.flush();
             break :blk try c.copy(t, room);
         };
-        try out.splatByteAll(0, t.count - sent + pad);
+        if (sent < t.count) {
+            // The record mark promised t.count bytes and the file shrank under
+            // sendfile. Zeros would be bytes the file never had, and §18.22.4 lets a
+            // READ come back short, but this record cannot. End the connection with
+            // the record unfinished and let the client send the READ again.
+            log("  READ: the file gave {d} of the {d} bytes it promised at offset {d} -> closing the connection", .{ sent, t.count, t.offset });
+            if (t.slot) |slot| c.server.unanswer(slot);
+            return error.FileShrank;
+        }
+        try out.splatByteAll(0, pad);
         try out.flush();
     }
 
@@ -2237,7 +2258,7 @@ test "a SEQUENCE that is not first gets NFS4ERR_SEQUENCE_POS and stops the compo
 
     var out_buf: [256]u8 = undefined;
     var w: Xdr.Writer = .{ .buf = &out_buf };
-    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    _ = try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
 
     var r: Xdr.Reader = .{ .buf = w.written() };
     try std.testing.expectEqual(@backingInt(Nfs4.Status.sequence_pos), try r.word());
@@ -2264,7 +2285,7 @@ test "a first op that does not start a compound gets NFS4ERR_OP_NOT_IN_SESSION a
 
     var out_buf: [64]u8 = undefined;
     var w: Xdr.Writer = .{ .buf = &out_buf };
-    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    _ = try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
 
     var r: Xdr.Reader = .{ .buf = w.written() };
     try std.testing.expectEqual(@backingInt(Nfs4.Status.op_not_in_session), try r.word());
@@ -2312,7 +2333,7 @@ fn readdirStatus(server: *Nfs4.Server, cookie: u64, verf: *const [8]u8) !Nfs4.St
 
     var out_buf: [4096]u8 = undefined;
     var w: Xdr.Writer = .{ .buf = &out_buf };
-    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    _ = try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
     var r: Xdr.Reader = .{ .buf = w.written() };
     return @fromBackingInt(@intCast(try r.word()));
 }
@@ -2338,7 +2359,7 @@ test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OP
 
         var out_buf: [256]u8 = undefined;
         var w: Xdr.Writer = .{ .buf = &out_buf };
-        try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+        _ = try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
 
         var r: Xdr.Reader = .{ .buf = w.written() };
         if (nops <= 3) {
@@ -2456,7 +2477,7 @@ test "READLINK returns the target, LOOKUP refuses to walk through a link" {
             try a.word(@backingInt(last));
             var out_buf: [512]u8 = undefined;
             var w: Xdr.Writer = .{ .buf = &out_buf };
-            try srv.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+            _ = try srv.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
             var r: Xdr.Reader = .{ .buf = w.written() };
             const top: Nfs4.Status = @fromBackingInt(@intCast(try r.word()));
             _ = try r.bytes(); // tag
@@ -2618,7 +2639,7 @@ fn compoundAfterSequence(server: *Nfs4.Server, seq: u32, nops: u32, ops: []const
     for ([_]u32{ seq, 0, 0, 0 }) |v| try a.word(v);
     try a.fixed(ops);
     var w: Xdr.Writer = .{ .buf = out };
-    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    _ = try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
     var r: Xdr.Reader = .{ .buf = w.written() };
     _ = try r.word(); // status of the compound
     _ = try r.bytes(); // tag
@@ -2798,7 +2819,7 @@ test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE rel
             try a.bytes(name);
             var out_buf: [512]u8 = undefined;
             var w: Xdr.Writer = .{ .buf = &out_buf };
-            try srv.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+            _ = try srv.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
             var r: Xdr.Reader = .{ .buf = w.written() };
             try std.testing.expectEqual(0, try r.word());
             _ = try r.bytes();
@@ -2833,7 +2854,7 @@ test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE rel
             try a.fixed(&st.other);
             var out_buf: [512]u8 = undefined;
             var w: Xdr.Writer = .{ .buf = &out_buf };
-            try srv.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+            _ = try srv.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
             var r: Xdr.Reader = .{ .buf = w.written() };
             return try r.word(); // the compound stops at a failing CLOSE, so its status is CLOSE's
         }
@@ -2898,7 +2919,7 @@ test "an open stateid keeps its descriptor: READ sees the file as OPEN did, and 
     try a.word(0); // CLAIM_NULL
     try a.bytes("f");
     var w: Xdr.Writer = .{ .buf = &out_buf };
-    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    _ = try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
     var r: Xdr.Reader = .{ .buf = w.written() };
     try std.testing.expectEqual(@backingInt(Nfs4.Status.ok), try r.word());
     _ = try r.bytes();
@@ -2929,9 +2950,12 @@ test "an open stateid keeps its descriptor: READ sees the file as OPEN did, and 
     try a.hyper(0);
     try a.word(100);
     w = .{ .buf = &out_buf };
-    try server.compound(.{ .xid = 2, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "old bytes") != null);
-    try std.testing.expect(std.mem.indexOf(u8, w.written(), "new bytes") == null);
+    // The READ ends the compound, so its bytes are a trailer, not in the reply.
+    const trailer = (try server.compound(.{ .xid = 2, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w)).?;
+    defer trailer.file.close(io);
+    var got: [16]u8 = undefined;
+    const n = try trailer.file.readPositionalAll(io, got[0..trailer.count], trailer.offset);
+    try std.testing.expectEqualStrings("old bytes", got[0..n]);
 
     // CLOSE frees the slot (and its descriptor); the stateid is then bad.
     a = .{ .buf = &args_buf };
@@ -2948,7 +2972,7 @@ test "an open stateid keeps its descriptor: READ sees the file as OPEN did, and 
     try a.word(0);
     try a.fixed(&stateid);
     w = .{ .buf = &out_buf };
-    try server.compound(.{ .xid = 3, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    _ = try server.compound(.{ .xid = 3, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
     try std.testing.expect(server.opens[0] == null);
 }
 
@@ -2973,7 +2997,7 @@ fn compoundWithStateid(server: *Nfs4.Server, op: Nfs4.Op, boot: u32, slot: u32, 
     }
     var out_buf: [512]u8 = undefined;
     var w: Xdr.Writer = .{ .buf = &out_buf };
-    try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+    _ = try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
     var r: Xdr.Reader = .{ .buf = w.written() };
     return @fromBackingInt(@intCast(try r.word()));
 }
