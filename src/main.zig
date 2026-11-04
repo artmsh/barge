@@ -301,6 +301,7 @@ const Nfs4 = struct {
         resource = 10018,
         nofilehandle = 10020,
         minor_vers_mismatch = 10021,
+        stale_clientid = 10022,
         stale_stateid = 10023,
         bad_stateid = 10025,
         not_same = 10027,
@@ -317,6 +318,7 @@ const Nfs4 = struct {
         too_many_ops = 10070,
         op_not_in_session = 10071,
         seq_false_retry = 10076,
+        clientid_busy = 10074,
         wrong_type = 10083,
     };
 
@@ -371,6 +373,7 @@ const Nfs4 = struct {
         count: u32,
         /// The slot the READ ran on, so a reply that cannot be finished can be taken back.
         slot: ?u32 = null,
+        session: [16]u8 = undefined,
     };
 
     const Limits = struct {
@@ -387,13 +390,38 @@ const Nfs4 = struct {
         io: Io,
         export_dir: Export,
         next_clientid: u64 = 1,
-        clientid: ?u64 = null,
-        session: ?[16]u8 = null,
-        granted: ?ChannelAttrs = null,
+        clients: [max_clients]?Client = @splat(null),
         opens: [max_opens]?Open = @splat(null),
         next_gen: u32 = 1,
         mutex: Io.Mutex = .init,
-        slots: [max_slots]Slot = @splat(.{}),
+
+        /// One client the server knows: the owner it named in EXCHANGE_ID,
+        /// the client id it was given, the sequence number its next
+        /// CREATE_SESSION must carry, and its session, if it has made one.
+        const Client = struct {
+            verifier: [8]u8,
+            owner: [max_owner]u8,
+            owner_len: u8,
+            clientid: u64,
+            create_seq: u32,
+            session: ?Session = null,
+
+            fn ownedBy(c: *const Client, owner: []const u8) bool {
+                return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
+            }
+        };
+        const max_clients = 8;
+        const max_owner = 128;
+
+        /// One session: its id, what CREATE_SESSION granted it, the flags and
+        /// back channel it answered with, kept for a retry, and its slots.
+        const Session = struct {
+            id: [16]u8,
+            granted: ChannelAttrs,
+            csr_flags: u32,
+            back_attrs: ChannelAttrs,
+            slots: [max_slots]Slot = @splat(.{}),
+        };
 
         /// One slot of the session's reply cache: the last sequence id seen on
         /// it, whether that request is still running, and its reply. The reply
@@ -435,7 +463,6 @@ const Nfs4 = struct {
             }
         };
         const max_opens = 64;
-        const max_owner = 128;
 
         /// What a compound carries from its SEQUENCE to its end: the slot it
         /// runs on, whether the client asked for the whole reply to be kept,
@@ -443,6 +470,7 @@ const Nfs4 = struct {
         const Sequenced = struct {
             body_at: usize,
             count_at: usize,
+            sessionid: [16]u8 = undefined,
             slot: ?u32 = null,
             cachethis: bool = false,
             replayed: bool = false,
@@ -497,7 +525,7 @@ const Nfs4 = struct {
             }
             w.patch(status_at, @backingInt(status));
             w.patch(count_at, done);
-            if (seq.slot) |slot| try s.remember(slot, &seq, w.written()[seq.body_at..]);
+            if (seq.slot) |slot| try s.remember(seq.sessionid, slot, &seq, w.written()[seq.body_at..]);
             return seq.trailer;
         }
 
@@ -660,15 +688,33 @@ const Nfs4 = struct {
                 },
                 .destroy_session => {
                     const sid = try r.fixed(16);
-                    log("  DESTROY_SESSION {x}", .{sid[0..4]});
-                    s.session = null;
-                    return result(w, op, .ok);
+                    for (&s.clients) |*entry| {
+                        if (entry.*) |*c| if (c.session) |*session| if (std.mem.eql(u8, &session.id, sid)) {
+                            log("  DESTROY_SESSION {x} of clientid {x}", .{ sid[0..4], c.clientid });
+                            c.session = null;
+                            return result(w, op, .ok);
+                        };
+                    }
+                    log("  DESTROY_SESSION {x}, which no client has -> badsession", .{sid[0..4]});
+                    return result(w, op, .badsession);
                 },
+
                 .destroy_clientid => {
                     const id = try r.hyper();
-                    log("  DESTROY_CLIENTID {x}", .{id});
-                    s.clientid = null;
-                    return result(w, op, .ok);
+                    for (&s.clients) |*entry| {
+                        if (entry.*) |*c| if (c.clientid == id) {
+                            if (c.session != null) {
+                                // §18.50.3: a client with a session is not done yet
+                                log("  DESTROY_CLIENTID {x} with a session -> clientid_busy", .{id});
+                                return result(w, op, .clientid_busy);
+                            }
+                            log("  DESTROY_CLIENTID {x}", .{id});
+                            entry.* = null;
+                            return result(w, op, .ok);
+                        };
+                    }
+                    log("  DESTROY_CLIENTID {x}, unknown -> stale_clientid", .{id});
+                    return result(w, op, .stale_clientid);
                 },
                 _ => {
                     log("  op {d} is not an NFSv4.1 operation -> op_illegal", .{@backingInt(op)});
@@ -685,6 +731,29 @@ const Nfs4 = struct {
             try w.word(@backingInt(op));
             try w.word(@backingInt(status));
             return status;
+        }
+
+        /// The client that named this owner in EXCHANGE_ID, if any.
+        fn findOwner(s: *Server, owner: []const u8) ?*Client {
+            for (&s.clients) |*entry| {
+                if (entry.*) |*c| if (c.ownedBy(owner)) return c;
+            }
+            return null;
+        }
+
+        fn findClient(s: *Server, clientid: u64) ?*Client {
+            for (&s.clients) |*entry| {
+                if (entry.*) |*c| if (c.clientid == clientid) return c;
+            }
+            return null;
+        }
+
+        /// The session with this id, whichever client owns it.
+        fn findSession(s: *Server, sessionid: []const u8) ?*Session {
+            for (&s.clients) |*entry| {
+                if (entry.*) |*c| if (c.session) |*session| if (std.mem.eql(u8, &session.id, sessionid)) return session;
+            }
+            return null;
         }
 
         fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
@@ -706,13 +775,38 @@ const Nfs4 = struct {
             log("  EXCHANGE_ID verifier {x} owner {d} bytes flags 0x{x:0>8}", .{ verifier, ownerid.len, flags });
             log("    client says it is {s} \"{s}\"", .{ domain, std.mem.trimEnd(u8, name, "\x00") });
 
-            const clientid = (s.boot << 32) | s.next_clientid;
-            s.next_clientid += 1;
-            s.clientid = clientid;
+            if (ownerid.len > max_owner) return result(w, .exchange_id, .resource);
+            const client: *Client = if (s.findOwner(ownerid)) |c| c else blk: {
+                // §18.35.4 case 1, a new owner: a record and a client id for it
+                const free = for (&s.clients) |*entry| {
+                    if (entry.* == null) break entry;
+                } else {
+                    log("    all {d} client records in use -> resource", .{max_clients});
+                    return result(w, .exchange_id, .resource);
+                };
+                free.* = .{ .verifier = @splat(0), .owner = undefined, .owner_len = @intCast(ownerid.len), .clientid = 0, .create_seq = 1 };
+                const record = &free.*.?;
+                @memcpy(record.owner[0..ownerid.len], ownerid);
+                break :blk record;
+            };
+            if (std.mem.eql(u8, &client.verifier, verifier)) {
+                // §18.35.4 case 2: the same client asking again gets the same answer
+                log("    known owner, same verifier -> clientid {x} again", .{client.clientid});
+            } else {
+                // §18.35.4 case 5, or the new record above: a fresh client id, and whatever
+                // session the owner had is gone with the instance that made it
+                @memcpy(&client.verifier, verifier);
+                client.clientid = (s.boot << 32) | s.next_clientid;
+                s.next_clientid += 1;
+                client.create_seq = 1;
+                client.session = null;
+                log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
+            }
+            const clientid = client.clientid;
 
             _ = try result(w, .exchange_id, .ok);
             try w.hyper(clientid);
-            try w.word(1); // eir_sequenceid: the first CREATE_SESSION must carry 1
+            try w.word(client.create_seq); // eir_sequenceid: what the next CREATE_SESSION must carry
             try w.word(exchgid_flag_use_non_pnfs);
             try w.word(0); // SP4_NONE
             try w.hyper(0); // so_minor_id
@@ -755,7 +849,27 @@ const Nfs4 = struct {
             log("  CREATE_SESSION clientid {x} seq {d} flags 0x{x} cb_program 0x{x}", .{ clientid, seq, flags, cb_program });
             log("    asked:   request {d} response {d} cached {d} ops {d} slots {d}", .{ fore.maxrequestsize, fore.maxresponsesize, fore.maxresponsesize_cached, fore.maxoperations, fore.maxrequests });
 
-            if (s.clientid != clientid) return error.StaleClientid;
+            const client = s.findClient(clientid) orelse {
+                log("    no client with that id -> stale_clientid", .{});
+                return result(w, .create_session, .stale_clientid);
+            };
+            if (seq +% 1 == client.create_seq) {
+                // §18.36.4: the previous CREATE_SESSION again; the session it made still stands
+                if (client.session) |*session| {
+                    log("    CREATE_SESSION seq {d} again -> session {x} again", .{ seq, session.id[0..4] });
+                    _ = try result(w, .create_session, .ok);
+                    try w.fixed(&session.id);
+                    try w.word(seq);
+                    try w.word(session.csr_flags);
+                    try session.granted.write(w);
+                    try session.back_attrs.write(w);
+                    return .ok;
+                }
+            }
+            if (seq != client.create_seq) {
+                log("    CREATE_SESSION seq {d}, expected {d} -> seq_misordered", .{ seq, client.create_seq });
+                return result(w, .create_session, .seq_misordered);
+            }
 
             const granted: ChannelAttrs = .{
                 .headerpadsize = 0,
@@ -771,9 +885,8 @@ const Nfs4 = struct {
             var sessionid: [16]u8 = undefined;
             std.mem.writeInt(u64, sessionid[0..8], clientid, .big);
             std.mem.writeInt(u64, sessionid[8..16], seq, .big);
-            s.session = sessionid;
-            s.granted = granted;
-            s.slots = @splat(.{});
+            client.session = .{ .id = sessionid, .granted = granted, .csr_flags = flags & ~create_session_flag_conn_back_chan & ~@as(u32, 1), .back_attrs = back };
+            client.create_seq = seq + 1;
 
             _ = try result(w, .create_session, .ok);
             try w.fixed(&sessionid);
@@ -1104,6 +1217,19 @@ const Nfs4 = struct {
             return .ok;
         }
 
+        /// A descriptor the trailer owns: a duplicate of the one the open holds,
+        /// so the bytes are the open's file even if the name has been replaced.
+        fn trailerFile(file: Io.File) !Io.File {
+            if (builtin.os.tag == .linux) {
+                const rc = std.os.linux.dup(file.handle);
+                if (std.posix.errno(rc) != .SUCCESS) return error.DupFailed;
+                return .{ .handle = @intCast(rc), .flags = file.flags };
+            }
+            const fd = std.c.dup(file.handle);
+            if (fd < 0) return error.DupFailed;
+            return .{ .handle = fd, .flags = file.flags };
+        }
+
         fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
             const sid = try readStateid(r);
             const offset = try r.hyper();
@@ -1147,20 +1273,21 @@ const Nfs4 = struct {
                 // The reply ends with this operation and nobody will ask for it
                 // again, so the bytes need not pass through the buffer at all.
                 // The trailer owns its descriptor: the open slot's may be closed
-                // by a CLOSE while the connection is still sending.
+                // by a CLOSE while the connection is still sending, and the
+                // name may by then belong to another file.
                 const have: u32 = @intCast(@min(count, st.size -| offset));
                 const eof = offset + have >= st.size;
                 const tfile = if (one_shot) |f| blk: {
                     one_shot = null;
                     break :blk f;
-                } else s.export_dir.openFile(s.io, fh) catch |err| {
+                } else trailerFile(file) catch |err| {
                     log("  READ \"{s}\" -> {t}", .{ fh.path(), err });
-                    return result(w, .read, if (err == error.Access) .access else .noent);
+                    return result(w, .read, .serverfault);
                 };
                 _ = try result(w, .read, .ok);
                 try w.word(@intFromBool(eof));
                 try w.word(have);
-                seq.trailer = .{ .file = tfile, .offset = offset, .count = have, .slot = seq.slot };
+                seq.trailer = .{ .file = tfile, .offset = offset, .count = have, .slot = seq.slot, .session = seq.sessionid };
                 log("  READ \"{s}\" offset {d} count {d} -> {d} bytes from the file, eof={}", .{ fh.path(), offset, asked, have, eof });
                 return .ok;
             }
@@ -1193,24 +1320,20 @@ const Nfs4 = struct {
             }
             s.hold();
             defer s.release();
-            const ours = s.session orelse {
-                log("  SEQUENCE for session {x} but there is none -> badsession", .{sessionid[0..4]});
+            const session = s.findSession(sessionid) orelse {
+                log("  SEQUENCE for session {x}, which no client has -> badsession", .{sessionid[0..4]});
                 return result(w, .sequence, .badsession);
             };
-            if (!std.mem.eql(u8, sessionid, &ours)) {
-                log("  SEQUENCE for session {x}, ours is {x} -> badsession", .{ sessionid[0..4], ours[0..4] });
-                return result(w, .sequence, .badsession);
-            }
-            const granted = s.granted.?;
+            const granted = session.granted;
             if (slotid >= granted.maxrequests) {
                 log("  SEQUENCE slot {d} of {d} granted -> badslot", .{ slotid, granted.maxrequests });
                 return result(w, .sequence, .badslot);
             }
+            const slot = &session.slots[slotid];
             if (nops > granted.maxoperations) {
                 log("  SEQUENCE: {d} ops, session allows {d} -> too_many_ops", .{ nops, granted.maxoperations });
                 return result(w, .sequence, .too_many_ops);
             }
-            const slot = &s.slots[slotid];
             // The whole COMPOUND argument; hash, seq and state are read and written under the same lock.
             const hash = std.hash.Wyhash.hash(0, r.buf);
             if (slot.state != .idle and sequenceid == slot.seq and hash != slot.hash) {
@@ -1238,6 +1361,7 @@ const Nfs4 = struct {
             slot.hash = hash;
             slot.state = .busy;
             slot.len = 0;
+            @memcpy(&seq.sessionid, sessionid);
             seq.slot = slotid;
             seq.cachethis = cachethis;
             log("  SEQUENCE slot {d}/{d} seq {d} cachethis={}", .{ slotid, highest, sequenceid, cachethis });
@@ -1255,10 +1379,12 @@ const Nfs4 = struct {
         /// The compound is done: keep its reply in the slot, whole if the
         /// client asked for that, otherwise as the SEQUENCE result followed by
         /// the second operation answering NFS4ERR_RETRY_UNCACHED_REP (§2.10.6.1.3).
-        fn remember(s: *Server, slotid: u32, seq: *const Sequenced, body: []const u8) !void {
+        fn remember(s: *Server, sessionid: [16]u8, slotid: u32, seq: *const Sequenced, body: []const u8) !void {
             s.hold();
             defer s.release();
-            const slot = &s.slots[slotid];
+            // The session may have been destroyed while the compound ran; then there is nothing to keep it in.
+            const session = s.findSession(&sessionid) orelse return;
+            const slot = &session.slots[slotid];
             var cw: Xdr.Writer = .{ .buf = &slot.reply };
             if (seq.cachethis or seq.second_op == null) {
                 try cw.fixed(body);
@@ -1275,11 +1401,11 @@ const Nfs4 = struct {
         /// The reply on `slotid` was never delivered whole and was not cached
         /// (the READ ended the compound without cachethis), so the same sequence
         /// id arriving again is a new request, not a replay: READ runs again.
-        fn unanswer(s: *Server, slotid: u32) void {
+        fn unanswer(s: *Server, sessionid: [16]u8, slotid: u32) void {
             s.hold();
             defer s.release();
-            const slot = &s.slots[slotid];
-            slot.seq -%= 1;
+            const session = s.findSession(&sessionid) orelse return;
+            session.slots[slotid].seq -%= 1;
         }
 
         fn hold(s: *Server) void {
@@ -1445,7 +1571,7 @@ const Connection = struct {
             // READ come back short, but this record cannot. End the connection with
             // the record unfinished and let the client send the READ again.
             log("  READ: the file gave {d} of the {d} bytes it promised at offset {d} -> closing the connection", .{ sent, t.count, t.offset });
-            if (t.slot) |slot| c.server.unanswer(slot);
+            if (t.slot) |slot| c.server.unanswer(t.session, slot);
             return error.FileShrank;
         }
         try out.splatByteAll(0, pad);
@@ -2238,10 +2364,16 @@ pub fn main(init: std.process.Init.Minimal) !void {
     }
 }
 
+/// A server with one client that has one session, as CREATE_SESSION leaves it: what the tests below run their compounds on.
+fn testSession(server: *Nfs4.Server, sid: [16]u8, maxops: u32) void {
+    const granted: Nfs4.ChannelAttrs = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = maxops, .maxrequests = 64, .rdma_ird = null };
+    server.clients[0] = .{ .verifier = @splat(0), .owner = undefined, .owner_len = 0, .clientid = 1, .create_seq = 2, .session = .{ .id = sid, .granted = granted, .csr_flags = 0, .back_attrs = granted } };
+}
+
 test "a SEQUENCE that is not first gets NFS4ERR_SEQUENCE_POS and stops the compound" {
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined };
+    testSession(&server, sid, 8);
 
     var args_buf: [256]u8 = undefined;
     var a: Xdr.Writer = .{ .buf = &args_buf };
@@ -2273,7 +2405,8 @@ test "a SEQUENCE that is not first gets NFS4ERR_SEQUENCE_POS and stops the compo
 }
 
 test "a first op that does not start a compound gets NFS4ERR_OP_NOT_IN_SESSION and does not run" {
-    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined, .session = @splat(0xab) };
+    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined };
+    testSession(&server, @splat(0xab), 8);
 
     var args_buf: [64]u8 = undefined;
     var a: Xdr.Writer = .{ .buf = &args_buf };
@@ -2303,8 +2436,8 @@ test "a READDIR continued with the verifier of an older listing gets NFS4ERR_NOT
     for ([_][]const u8{ "a", "b", "c" }) |n| (try tmp.dir.createFile(io, n, .{})).close(io);
 
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." } };
+    testSession(&server, sid, 8);
 
     const verf = Export.verifier(try server.export_dir.stat(io, Export.Fh.root));
     try std.testing.expectEqual(Nfs4.Status.ok, try readdirStatus(&server, 3, &verf));
@@ -2322,8 +2455,8 @@ fn readdirStatus(server: *Nfs4.Server, cookie: u64, verf: *const [8]u8) !Nfs4.St
     try a.word(Nfs4.minor);
     try a.word(3);
     try a.word(@backingInt(Nfs4.Op.sequence));
-    try a.fixed(&server.session.?);
-    try a.word(server.slots[0].seq +% 1); // the next sequence id on slot 0
+    try a.fixed(&server.clients[0].?.session.?.id);
+    try a.word(server.clients[0].?.session.?.slots[0].seq +% 1); // the next sequence id on slot 0
     for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
     try a.word(@backingInt(Nfs4.Op.putrootfh));
     try a.word(@backingInt(Nfs4.Op.readdir));
@@ -2340,8 +2473,8 @@ fn readdirStatus(server: *Nfs4.Server, cookie: u64, verf: *const [8]u8) !Nfs4.St
 
 test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OPS on the SEQUENCE and nothing runs" {
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 3, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined };
+    testSession(&server, sid, 3);
 
     // Three operations fit; four do not.
     for ([_]u32{ 3, 4 }) |nops| {
@@ -2352,7 +2485,7 @@ test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OP
         try a.word(nops);
         try a.word(@backingInt(Nfs4.Op.sequence));
         try a.fixed(&sid);
-        try a.word(server.slots[0].seq +% 1); // the next sequence id on slot 0
+        try a.word(server.clients[0].?.session.?.slots[0].seq +% 1); // the next sequence id on slot 0
         for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
         try a.word(@backingInt(Nfs4.Op.putrootfh));
         for (0..nops - 2) |_| try a.word(@backingInt(Nfs4.Op.getfh));
@@ -2379,10 +2512,10 @@ test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OP
 
 test "a retry of a slot's sequence id with other arguments gets NFS4ERR_SEQ_FALSE_RETRY, an identical one gets the cached reply" {
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 1, .io = std.testing.io, .export_dir = undefined };
+    testSession(&server, sid, 8);
 
-    const first_seq = server.slots[0].seq +% 1; // the next sequence id on slot 0
+    const first_seq = server.clients[0].?.session.?.slots[0].seq +% 1; // the next sequence id on slot 0
     // (extra ops after PUTROOTFH, expected status of the whole compound, same sequence id as the first)
     const Case = struct { getfhs: u32, status: Nfs4.Status };
     var first_reply: [256]u8 = undefined;
@@ -2406,7 +2539,7 @@ test "a retry of a slot's sequence id with other arguments gets NFS4ERR_SEQ_FALS
 
         var out_buf: [256]u8 = undefined;
         var w: Xdr.Writer = .{ .buf = &out_buf };
-        try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
+        _ = try server.compound(.{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = a.written() }, &w);
         var r: Xdr.Reader = .{ .buf = w.written() };
         if (c.status == .seq_false_retry) {
             try std.testing.expectEqual(@backingInt(Nfs4.Status.seq_false_retry), try r.word());
@@ -2416,8 +2549,8 @@ test "a retry of a slot's sequence id with other arguments gets NFS4ERR_SEQ_FALS
             try std.testing.expectEqual(@backingInt(Nfs4.Status.seq_false_retry), try r.word());
             try std.testing.expectEqual(0, r.remaining());
             // the slot still holds the original reply
-            try std.testing.expectEqual(first_len, server.slots[0].len);
-            try std.testing.expectEqualSlices(u8, first_reply[0..first_len], server.slots[0].reply[0..first_len]);
+            try std.testing.expectEqual(first_len, server.clients[0].?.session.?.slots[0].len);
+            try std.testing.expectEqualSlices(u8, first_reply[0..first_len], server.clients[0].?.session.?.slots[0].reply[0..first_len]);
         } else {
             try std.testing.expectEqual(@backingInt(c.status), try r.word());
             if (i == 0) {
@@ -2428,7 +2561,7 @@ test "a retry of a slot's sequence id with other arguments gets NFS4ERR_SEQ_FALS
             }
         }
     }
-    try std.testing.expectEqual(first_seq, server.slots[0].seq);
+    try std.testing.expectEqual(first_seq, server.clients[0].?.session.?.slots[0].seq);
 }
 
 test "escapes: absolute targets and too many .. leave the export" {
@@ -2452,8 +2585,8 @@ test "READLINK returns the target, LOOKUP refuses to walk through a link" {
     try tmp.dir.symLink(io, "/etc", "abs", .{});
 
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." } };
+    testSession(&server, sid, 8);
 
     // PUTROOTFH, LOOKUP <a>, then <last>; returns the last op's status and, for READLINK ok, its text.
     const Run = struct {
@@ -2464,8 +2597,8 @@ test "READLINK returns the target, LOOKUP refuses to walk through a link" {
             try a.word(Nfs4.minor);
             try a.word(if (b_name.len > 0) 5 else 4);
             try a.word(@backingInt(Nfs4.Op.sequence));
-            try a.fixed(&srv.session.?);
-            try a.word(srv.slots[0].seq +% 1); // the next sequence id on slot 0
+            try a.fixed(&srv.clients[0].?.session.?.id);
+            try a.word(srv.clients[0].?.session.?.slots[0].seq +% 1); // the next sequence id on slot 0
             for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
             try a.word(@backingInt(Nfs4.Op.putrootfh));
             try a.word(@backingInt(Nfs4.Op.lookup));
@@ -2635,7 +2768,7 @@ fn compoundAfterSequence(server: *Nfs4.Server, seq: u32, nops: u32, ops: []const
     try a.word(Nfs4.minor);
     try a.word(nops + 1);
     try a.word(@backingInt(Nfs4.Op.sequence));
-    try a.fixed(&server.session.?);
+    try a.fixed(&server.clients[0].?.session.?.id);
     for ([_]u32{ seq, 0, 0, 0 }) |v| try a.word(v);
     try a.fixed(ops);
     var w: Xdr.Writer = .{ .buf = out };
@@ -2665,8 +2798,8 @@ test "LOOKUP and GETFH, PUTFH and GETFH, and READDIR's filehandle attribute agre
     (try tmp.dir.createFile(io, folder ++ "/" ++ inner ++ "/IMG_0002.JPG", .{})).close(io);
 
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." } };
+    testSession(&server, sid, 8);
     var out: [4096]u8 = undefined;
     var ops_buf: [1024]u8 = undefined;
 
@@ -2737,8 +2870,8 @@ test "READDIR lists a name no handle can hold with rdattr_error if asked, and fa
     (try deepest.createFile(io, repeated("b", 30), .{})).close(io);
 
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." } };
+    testSession(&server, sid, 8);
     const dir = try server.export_dir.handle(Export.Fh.fromPath("/" ++ level ++ "/" ++ level ++ "/" ++ level ++ "/" ++ level).?);
 
     var out: [4096]u8 = undefined;
@@ -2792,8 +2925,8 @@ test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE rel
     (try tmp.dir.createFile(io, "g", .{})).close(io);
 
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." } };
+    testSession(&server, sid, 8);
 
     const Run = struct {
         /// PUTROOTFH, OPEN(owner, name); returns the stateid (seqid, other).
@@ -2804,8 +2937,8 @@ test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE rel
             try a.word(Nfs4.minor);
             try a.word(3);
             try a.word(@backingInt(Nfs4.Op.sequence));
-            try a.fixed(&srv.session.?);
-            try a.word(srv.slots[0].seq +% 1); // the next sequence id on slot 0
+            try a.fixed(&srv.clients[0].?.session.?.id);
+            try a.word(srv.clients[0].?.session.?.slots[0].seq +% 1); // the next sequence id on slot 0
             for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
             try a.word(@backingInt(Nfs4.Op.putrootfh));
             try a.word(@backingInt(Nfs4.Op.open));
@@ -2842,8 +2975,8 @@ test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE rel
             try a.word(Nfs4.minor);
             try a.word(4);
             try a.word(@backingInt(Nfs4.Op.sequence));
-            try a.fixed(&srv.session.?);
-            try a.word(srv.slots[0].seq +% 1); // the next sequence id on slot 0
+            try a.fixed(&srv.clients[0].?.session.?.id);
+            try a.word(srv.clients[0].?.session.?.slots[0].seq +% 1); // the next sequence id on slot 0
             for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
             try a.word(@backingInt(Nfs4.Op.putrootfh));
             try a.word(@backingInt(Nfs4.Op.lookup));
@@ -2896,8 +3029,8 @@ test "an open stateid keeps its descriptor: READ sees the file as OPEN did, and 
     try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "old bytes" });
 
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." } };
+    testSession(&server, sid, 8);
 
     var args_buf: [256]u8 = undefined;
     var out_buf: [1024]u8 = undefined;
@@ -2983,8 +3116,8 @@ fn compoundWithStateid(server: *Nfs4.Server, op: Nfs4.Op, boot: u32, slot: u32, 
     try a.word(Nfs4.minor);
     try a.word(3);
     try a.word(@backingInt(Nfs4.Op.sequence));
-    try a.fixed(&server.session.?);
-    try a.word(server.slots[0].seq +% 1); // the next sequence id on slot 0
+    try a.fixed(&server.clients[0].?.session.?.id);
+    try a.word(server.clients[0].?.session.?.slots[0].seq +% 1); // the next sequence id on slot 0
     for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
     try a.word(@backingInt(Nfs4.Op.putfh));
     try a.bytes("/f");
@@ -3008,8 +3141,8 @@ test "a stateid from before a restart is NFS4ERR_STALE_STATEID, one that names n
     defer tmp.cleanup();
     try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789abcdef" });
     const sid: [16]u8 = @splat(0xab);
-    var server: Nfs4.Server = .{ .boot = 7, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." }, .session = sid };
-    server.granted = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 64, .rdma_ird = null };
+    var server: Nfs4.Server = .{ .boot = 7, .io = io, .export_dir = .{ .dir = tmp.dir, .name = "." } };
+    testSession(&server, sid, 8);
 
     const fh = Export.Fh.fromPath("/f").?;
     const file = try server.export_dir.openFile(io, fh);
