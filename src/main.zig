@@ -1299,6 +1299,13 @@ const Nfs4 = struct {
             return result(w, .delegreturn, .ok);
         }
 
+        /// Whether the path in the delegation's handle no longer names the
+        /// inode the delegation is on, so that PUTFH answers NFS4ERR_STALE.
+        fn pathLost(s: *Server, d: Deleg) bool {
+            const st = s.export_dir.stat(s.io, d.fh) catch return true;
+            return st.ino != d.ino;
+        }
+
         /// Milliseconds on the monotonic clock, for timing a recall.
         fn millis(s: *Server) i64 {
             return @intCast(@divTrunc(Io.Clock.Timestamp.now(s.io, .awake).raw.nanoseconds, std.time.ns_per_ms));
@@ -1327,12 +1334,18 @@ const Nfs4 = struct {
             for (&s.delegs, 0..) |*entry, i| {
                 const d = &(entry.* orelse continue);
                 if (d.watch != wd or d.state != .held) continue;
-                d.state = .breaking;
-                d.since = s.millis();
-                d.why = "the file changed";
-                log("\"{s}\" {s}; recalling delegation {d}", .{ d.fh.path(), what, i });
-                s.sendRecalls(d.clientid);
+                s.recallChanged(i, what);
             }
+        }
+
+        /// Recall delegation `i` because its file changed. Called under the lock.
+        fn recallChanged(s: *Server, i: usize, what: []const u8) void {
+            const d = &s.delegs[i].?;
+            d.state = .breaking;
+            d.since = s.millis();
+            d.why = "the file changed";
+            log("\"{s}\" {s}; recalling delegation {d}", .{ d.fh.path(), what, i });
+            s.sendRecalls(d.clientid);
         }
 
         /// Send the next recall this client is owed, if its backchannel slot
@@ -1490,7 +1503,13 @@ const Nfs4 = struct {
                     if (linux.fcntl(d.file.handle, linux.F.GETLEASE, 0) == linux.F.UNLCK) {
                         s.leaseBroken(d.file.handle);
                     } else if (inodeOf(d.file)) |current| {
-                        if (current.ctime.sec != d.ctime.sec or current.ctime.nsec != d.ctime.nsec) s.fileChanged(d.watch, "changed, seen by the sweep");
+                        if (current.ctime.sec != d.ctime.sec or current.ctime.nsec != d.ctime.nsec) {
+                            s.fileChanged(d.watch, "changed, seen by the sweep");
+                        } else if (s.pathLost(d)) {
+                            // an ancestor directory was renamed or replaced: the inode got
+                            // no event and no new ctime, but its handle is stale now
+                            s.recallChanged(i, "no longer has the name the client's handle gives it, seen by the sweep");
+                        }
                     }
                     continue;
                 }
