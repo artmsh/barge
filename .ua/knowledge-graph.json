@@ -1,0 +1,3216 @@
+{
+  "version": "1.0.0",
+  "project": {
+    "name": "barge",
+    "languages": [
+      "json",
+      "markdown",
+      "python",
+      "shell",
+      "zig"
+    ],
+    "frameworks": [],
+    "description": "A minimal NFSv4.1 server written in Zig (XDR codec, ONC RPC framing, sessions/slots, READ/READDIR with sendfile), with Python protocol probes and shell benchmarks used to exercise it.",
+    "analyzedAt": "2026-11-04T16:50:22.275Z",
+    "gitCommitHash": "8332e4ed2253fa11e86ecc2faafd18e9d84dbb98"
+  },
+  "nodes": [
+    {
+      "id": "file:tools/two_sequence.py",
+      "type": "file",
+      "name": "two_sequence.py",
+      "filePath": "tools/two_sequence.py",
+      "summary": "Raw-socket NFSv4.1 probe that sends COMPOUND {SEQUENCE, SEQUENCE} and checks barge answers NFS4ERR_SEQUENCE_POS per RFC 8881 §15.1.6; also the shared mini client library (XDR encoders, Reader, ONC RPC Client, SEQUENCE/channel-attr builders) imported by the other probes.",
+      "tags": [
+        "protocol-probe",
+        "nfsv4",
+        "xdr",
+        "rpc-client",
+        "utility"
+      ],
+      "complexity": "moderate",
+      "languageNotes": "Hand-rolled XDR via struct.pack('>I'/'>Q') with 4-byte opaque padding and ONC RPC record marking (0x80000000 | length)."
+    },
+    {
+      "id": "function:tools/two_sequence.py:word",
+      "type": "function",
+      "name": "word",
+      "filePath": "tools/two_sequence.py",
+      "lineRange": [
+        21,
+        22
+      ],
+      "summary": "Encodes a 32-bit unsigned integer as big-endian XDR.",
+      "tags": [
+        "xdr",
+        "serialization",
+        "utility"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/two_sequence.py:hyper",
+      "type": "function",
+      "name": "hyper",
+      "filePath": "tools/two_sequence.py",
+      "lineRange": [
+        25,
+        26
+      ],
+      "summary": "Encodes a 64-bit unsigned integer as big-endian XDR hyper.",
+      "tags": [
+        "xdr",
+        "serialization",
+        "utility"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/two_sequence.py:opaque",
+      "type": "function",
+      "name": "opaque",
+      "filePath": "tools/two_sequence.py",
+      "lineRange": [
+        29,
+        30
+      ],
+      "summary": "Encodes variable-length XDR opaque data: length word, bytes, zero padding to 4-byte alignment.",
+      "tags": [
+        "xdr",
+        "serialization",
+        "utility"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:tools/two_sequence.py:Reader",
+      "type": "class",
+      "name": "Reader",
+      "filePath": "tools/two_sequence.py",
+      "lineRange": [
+        33,
+        54
+      ],
+      "summary": "Cursor over an XDR reply buffer decoding fixed bytes, 32/64-bit words and padded opaques, raising on truncation.",
+      "tags": [
+        "xdr",
+        "deserialization",
+        "parser"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:tools/two_sequence.py:Client",
+      "type": "class",
+      "name": "Client",
+      "filePath": "tools/two_sequence.py",
+      "lineRange": [
+        57,
+        105
+      ],
+      "summary": "Minimal ONC RPC/NFSv4 COMPOUND client over TCP: builds AUTH_SYS call headers, sends record-marked requests, validates the reply header and returns per-op (opcode, status, Reader) results.",
+      "tags": [
+        "rpc-client",
+        "nfsv4",
+        "networking",
+        "compound"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:tools/two_sequence.py:sequence",
+      "type": "function",
+      "name": "sequence",
+      "filePath": "tools/two_sequence.py",
+      "lineRange": [
+        108,
+        109
+      ],
+      "summary": "Builds a SEQUENCE operation (opcode 53) for a session id and sequence id with slot 0.",
+      "tags": [
+        "nfsv4",
+        "sessions",
+        "builder"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/two_sequence.py:channel_attrs",
+      "type": "function",
+      "name": "channel_attrs",
+      "filePath": "tools/two_sequence.py",
+      "lineRange": [
+        112,
+        113
+      ],
+      "summary": "Encodes channel_attrs4 for CREATE_SESSION, requesting 36864-byte requests/responses and ca_maxoperations 20.",
+      "tags": [
+        "nfsv4",
+        "sessions",
+        "builder"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/two_sequence.py:name",
+      "type": "function",
+      "name": "name",
+      "filePath": "tools/two_sequence.py",
+      "lineRange": [
+        116,
+        117
+      ],
+      "summary": "Formats a numeric code via a lookup table as 'NAME (value)' for diagnostics.",
+      "tags": [
+        "utility",
+        "formatting",
+        "diagnostics"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/two_sequence.py:main",
+      "type": "function",
+      "name": "main",
+      "filePath": "tools/two_sequence.py",
+      "lineRange": [
+        120,
+        145
+      ],
+      "summary": "Runs EXCHANGE_ID and CREATE_SESSION, sends two SEQUENCEs in one COMPOUND, prints results and exits 0 only on NFS4ERR_SEQUENCE_POS for the second.",
+      "tags": [
+        "entry-point",
+        "protocol-probe",
+        "sessions"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:tools/readdir_verifier.py",
+      "type": "file",
+      "name": "readdir_verifier.py",
+      "filePath": "tools/readdir_verifier.py",
+      "summary": "Probe for READDIR cookie verifier semantics (RFC 8881 §18.23.3): lists the export, creates a file, and expects NFS4ERR_NOT_SAME on the stale verifier and OK after a fresh listing; also exports a reusable session() helper.",
+      "tags": [
+        "protocol-probe",
+        "nfsv4",
+        "readdir",
+        "integration-test"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:tools/readdir_verifier.py:session",
+      "type": "function",
+      "name": "session",
+      "filePath": "tools/readdir_verifier.py",
+      "lineRange": [
+        24,
+        33
+      ],
+      "summary": "Performs EXCHANGE_ID and CREATE_SESSION against barge and returns the 16-byte session id; reused by other probes.",
+      "tags": [
+        "nfsv4",
+        "sessions",
+        "setup"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:tools/readdir_verifier.py:Listing",
+      "type": "class",
+      "name": "Listing",
+      "filePath": "tools/readdir_verifier.py",
+      "lineRange": [
+        36,
+        53
+      ],
+      "summary": "Issues SEQUENCE+PUTROOTFH+READDIR compounds with incrementing sequence ids and decodes the verifier, entry cookies/names and eof flag.",
+      "tags": [
+        "nfsv4",
+        "readdir",
+        "parser"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:tools/readdir_verifier.py:main",
+      "type": "function",
+      "name": "main",
+      "filePath": "tools/readdir_verifier.py",
+      "lineRange": [
+        56,
+        87
+      ],
+      "summary": "Drives the stale-verifier scenario: initial partial listing, mutate the directory, continue with old cookie/verifier, relist, and report RFC compliance via exit code.",
+      "tags": [
+        "entry-point",
+        "protocol-probe",
+        "readdir"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:tools/hardlink_fh.py",
+      "type": "file",
+      "name": "hardlink_fh.py",
+      "filePath": "tools/hardlink_fh.py",
+      "summary": "Probe checking whether two hard-linked names yield the same filehandle (RFC 8881 4.2.1) by sending PUTROOTFH LOOKUP GETFH per name and printing handles as hex.",
+      "tags": [
+        "protocol-probe",
+        "nfsv4",
+        "filehandle",
+        "hardlink"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/hardlink_fh.py:main",
+      "type": "function",
+      "name": "main",
+      "filePath": "tools/hardlink_fh.py",
+      "lineRange": [
+        20,
+        33
+      ],
+      "summary": "Opens a session, LOOKUPs each named entry from the root and prints/compares returned filehandles.",
+      "tags": [
+        "entry-point",
+        "protocol-probe",
+        "filehandle"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:tools/readlink.py",
+      "type": "file",
+      "name": "readlink.py",
+      "filePath": "tools/readlink.py",
+      "summary": "Probe for READLINK and symlink-traversal safety: reads link targets for given names, then forges path handles ('/etc/hosts', '/etc') to verify barge refuses GETATTR/LOOKUP through a symlink escaping the export.",
+      "tags": [
+        "protocol-probe",
+        "nfsv4",
+        "symlink",
+        "security"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/readlink.py:main",
+      "type": "function",
+      "name": "main",
+      "filePath": "tools/readlink.py",
+      "lineRange": [
+        23,
+        43
+      ],
+      "summary": "Sends PUTFH+READLINK per name, then forged-handle GETATTR and PUTFH+LOOKUP, printing statuses to show symlinks are not followed.",
+      "tags": [
+        "entry-point",
+        "protocol-probe",
+        "security"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:tools/too_many_ops.py",
+      "type": "file",
+      "name": "too_many_ops.py",
+      "filePath": "tools/too_many_ops.py",
+      "summary": "Probe verifying ca_maxoperations enforcement: COMPOUNDs of SEQUENCE plus PUTROOTFH xN must pass at 20 ops and fail with NFS4ERR_TOO_MANY_OPS at 21 (RFC 8881 §18.36.3).",
+      "tags": [
+        "protocol-probe",
+        "nfsv4",
+        "sessions",
+        "limits"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/too_many_ops.py:session",
+      "type": "function",
+      "name": "session",
+      "filePath": "tools/too_many_ops.py",
+      "lineRange": [
+        21,
+        30
+      ],
+      "summary": "Creates a client id and session with the 20-operation channel limit and returns the session id.",
+      "tags": [
+        "nfsv4",
+        "sessions",
+        "setup"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/too_many_ops.py:attempt",
+      "type": "function",
+      "name": "attempt",
+      "filePath": "tools/too_many_ops.py",
+      "lineRange": [
+        33,
+        39
+      ],
+      "summary": "Sends one COMPOUND with SEQUENCE plus n-1 PUTROOTFH ops and returns the overall and per-op statuses.",
+      "tags": [
+        "nfsv4",
+        "compound",
+        "limits"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/too_many_ops.py:main",
+      "type": "function",
+      "name": "main",
+      "filePath": "tools/too_many_ops.py",
+      "lineRange": [
+        42,
+        52
+      ],
+      "summary": "Runs the 20-op and 21-op attempts and exits 0 only when they yield OK and TOO_MANY_OPS respectively.",
+      "tags": [
+        "entry-point",
+        "protocol-probe",
+        "limits"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "document:README.md",
+      "type": "document",
+      "name": "README.md",
+      "filePath": "README.md",
+      "summary": "Placeholder project README containing only the 'barge' title heading; no usage or build documentation yet.",
+      "tags": [
+        "documentation",
+        "entry-point",
+        "placeholder"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:bench-two.sh",
+      "type": "file",
+      "name": "bench-two.sh",
+      "filePath": "bench-two.sh",
+      "summary": "Zsh benchmark that drops NAS page caches, starts a barge binary (default barge5) on the NAS, and has two clients (pc and laptop-mbp) concurrently cold-read separate 256 MiB files over NFSv4.1, then reports per-client MB/s plus server user/sys CPU, box busy/irq/iowait share, VmHWM, READ, CREATE_SESSION and badsession counts. With BIN=v3 it runs the same concurrent read against the NAS's stock NFSv3 export as a baseline.",
+      "tags": [
+        "benchmark",
+        "nfs",
+        "concurrency",
+        "performance-measurement",
+        "ssh-orchestration"
+      ],
+      "complexity": "moderate",
+      "languageNotes": "Remote commands are built as nested ssh strings with heavy escaping; /proc/stat deltas taken before and after are parsed by an inline Python heredoc to compute CPU shares."
+    },
+    {
+      "id": "file:bench.sh",
+      "type": "file",
+      "name": "bench.sh",
+      "filePath": "bench.sh",
+      "summary": "Bash benchmark that launches barge-ex45 on the NAS with given WORKERS and SLOTS, times a cold NFSv4.1 read of big256.bin from one wired Linux client, and prints total process CPU, VmHWM, READ count, a per-thread user/sys breakdown (accept, connection, worker threads) from /proc/PID/task/*/stat, and READs per worker id from the server log. Unmounts before killing the server so umount does not hang.",
+      "tags": [
+        "benchmark",
+        "nfs",
+        "thread-profiling",
+        "performance-measurement",
+        "ssh-orchestration"
+      ],
+      "complexity": "moderate",
+      "languageNotes": "Per-thread stats are sampled before unmount because connection threads exit with the connection; the comm field is stripped with sed before awk field indexing so names with spaces do not shift fields."
+    },
+    {
+      "id": "config:.claude/settings.json",
+      "type": "config",
+      "name": "settings.json",
+      "filePath": ".claude/settings.json",
+      "summary": "Project-level Claude Code settings registering the Egonex-AI/Understand-Anything GitHub marketplace and enabling its understand-anything plugin.",
+      "tags": [
+        "configuration",
+        "claude-code",
+        "plugins",
+        "tooling"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:build.zig",
+      "type": "file",
+      "name": "build.zig",
+      "filePath": "build.zig",
+      "summary": "Zig build script that compiles src/main.zig into the `barge` executable, with `run` (passthrough args) and `test` steps over the same root module.",
+      "tags": [
+        "build-system",
+        "zig",
+        "entry-point",
+        "configuration"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:build.zig:build",
+      "type": "function",
+      "name": "build",
+      "filePath": "build.zig",
+      "lineRange": [
+        3,
+        23
+      ],
+      "summary": "Declares the barge executable, installs it, and wires the run and test build steps.",
+      "tags": [
+        "build-system",
+        "zig",
+        "entry-point"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:replay.py",
+      "type": "file",
+      "name": "replay.py",
+      "filePath": "replay.py",
+      "summary": "Deliberately misbehaving NFSv4.1 client probe that exercises barge's slot reply cache: cached and uncached retries, seq_misordered, badslot, oversize cached READ, and an optional --false-retry check.",
+      "tags": [
+        "test",
+        "protocol-probe",
+        "nfs",
+        "reply-cache",
+        "script"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:sessions.py",
+      "type": "file",
+      "name": "sessions.py",
+      "filePath": "sessions.py",
+      "summary": "Two-client NFSv4.1 probe of barge's client record table and sessions: distinct client ids, CREATE_SESSION replay and misordering, DESTROY_CLIENTID with a live session, and client restart via a new verifier. Shares a hand-rolled XDR/ONC RPC client (word/hyper/opaque encoders, record-marked rpc, reply_body/results decoders, class R reader) with replay.py.",
+      "tags": [
+        "test",
+        "protocol-probe",
+        "nfs",
+        "sessions",
+        "script"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "class:replay.py:R",
+      "type": "class",
+      "name": "R",
+      "filePath": "replay.py",
+      "lineRange": [
+        33,
+        42
+      ],
+      "summary": "Minimal XDR reply reader with word/hyper/fixed/opaque decoding.",
+      "tags": [
+        "xdr",
+        "parser",
+        "utility"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:replay.py:results",
+      "type": "function",
+      "name": "results",
+      "filePath": "replay.py",
+      "lineRange": [
+        52,
+        67
+      ],
+      "summary": "Decodes a COMPOUND reply into overall status and per-op (op, status) pairs.",
+      "tags": [
+        "xdr",
+        "parser",
+        "nfs"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:sessions.py:R",
+      "type": "class",
+      "name": "R",
+      "filePath": "sessions.py",
+      "lineRange": [
+        33,
+        42
+      ],
+      "summary": "Minimal XDR reply reader with word/hyper/fixed/opaque decoding.",
+      "tags": [
+        "xdr",
+        "parser",
+        "utility"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:sessions.py:results",
+      "type": "function",
+      "name": "results",
+      "filePath": "sessions.py",
+      "lineRange": [
+        52,
+        67
+      ],
+      "summary": "Decodes a COMPOUND reply into overall status and per-op (op, status) pairs.",
+      "tags": [
+        "xdr",
+        "parser",
+        "nfs"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:sessions.py:exchange",
+      "type": "function",
+      "name": "exchange",
+      "filePath": "sessions.py",
+      "lineRange": [
+        77,
+        82
+      ],
+      "summary": "Sends EXCHANGE_ID with a verifier and owner, returning status, client id and next sequence.",
+      "tags": [
+        "nfs",
+        "sessions",
+        "client"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:sessions.py:create",
+      "type": "function",
+      "name": "create",
+      "filePath": "sessions.py",
+      "lineRange": [
+        84,
+        88
+      ],
+      "summary": "Sends CREATE_SESSION for a client id and sequence, returning status and session id.",
+      "tags": [
+        "nfs",
+        "sessions",
+        "client"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:src/main.zig",
+      "type": "file",
+      "name": "main.zig",
+      "filePath": "src/main.zig",
+      "summary": "The entire barge NFSv4.1 server: XDR codec, ONC RPC record framing, the NFSv4.1 COMPOUND engine with client records, sessions, per-session slot reply cache and open stateids, the read-only export with path/inode filehandles and attributes, and the threaded daemon that answers READ data via sendfile; ends with in-file tests.",
+      "tags": [
+        "entry-point",
+        "nfs",
+        "server",
+        "protocol",
+        "xdr"
+      ],
+      "complexity": "complex",
+      "languageNotes": "Single-file Zig program organised by namespace structs (Xdr, Rpc, Nfs4, Export, Attrs) with nested types and methods; fixed-size arrays of optionals act as client/open tables, and `test` blocks live next to the code."
+    },
+    {
+      "id": "class:src/main.zig:Xdr",
+      "type": "class",
+      "name": "Xdr",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        7,
+        108
+      ],
+      "summary": "XDR (RFC 4506) codec namespace: error set, padding helper, and the Reader/Writer over byte buffers.",
+      "tags": [
+        "serialization",
+        "xdr",
+        "codec"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "class:src/main.zig:Xdr.Reader",
+      "type": "class",
+      "name": "Xdr.Reader",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        10,
+        45
+      ],
+      "summary": "Bounds-checked XDR decoder over a byte slice: fixed, word, hyper, boolean and length-prefixed padded opaque.",
+      "tags": [
+        "serialization",
+        "xdr",
+        "parser"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Xdr.Writer",
+      "type": "class",
+      "name": "Xdr.Writer",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        47,
+        103
+      ],
+      "summary": "XDR encoder into a caller-owned buffer, with room/advance for in-place payloads and hole/patch for back-filling counts and lengths.",
+      "tags": [
+        "serialization",
+        "xdr",
+        "encoder"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Rpc",
+      "type": "class",
+      "name": "Rpc",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        112,
+        213
+      ],
+      "summary": "ONC RPC v2 (RFC 5531) namespace: message/accept/reject enums, credentials, call parsing, record marking and reply headers.",
+      "tags": [
+        "rpc",
+        "protocol",
+        "framing"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:Rpc.readRecord",
+      "type": "function",
+      "name": "Rpc.readRecord",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        143,
+        156
+      ],
+      "summary": "Reads one record-marked RPC record (concatenating fragments) into a buffer, rejecting records too big for it.",
+      "tags": [
+        "rpc",
+        "framing",
+        "io"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Rpc.parseCall",
+      "type": "function",
+      "name": "Rpc.parseCall",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        166,
+        178
+      ],
+      "summary": "Decodes an RPC call header (xid, rpcvers, program/version/procedure, credential and verifier) from a record.",
+      "tags": [
+        "rpc",
+        "parser",
+        "validation"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Rpc.parseCred",
+      "type": "function",
+      "name": "Rpc.parseCred",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        180,
+        191
+      ],
+      "summary": "Decodes an RPC credential, extracting AUTH_SYS uid/gid when present.",
+      "tags": [
+        "rpc",
+        "auth",
+        "parser"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Rpc.denied",
+      "type": "function",
+      "name": "Rpc.denied",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        203,
+        212
+      ],
+      "summary": "Writes an MSG_DENIED reply header (RPC version mismatch or auth error).",
+      "tags": [
+        "rpc",
+        "encoder",
+        "error-handling"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4",
+      "type": "class",
+      "name": "Nfs4",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        217,
+        1418
+      ],
+      "summary": "NFSv4.1 namespace: program constants, operation and status enums, channel attributes, server limits, the READ Trailer, and the Server state machine.",
+      "tags": [
+        "nfs",
+        "protocol",
+        "namespace"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4.ChannelAttrs",
+      "type": "class",
+      "name": "Nfs4.ChannelAttrs",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        330,
+        365
+      ],
+      "summary": "CREATE_SESSION channel attributes with XDR read/write.",
+      "tags": [
+        "nfs",
+        "sessions",
+        "data-model"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4.Trailer",
+      "type": "class",
+      "name": "Nfs4.Trailer",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        370,
+        377
+      ],
+      "summary": "READ payload sent after the reply straight from file to socket (sendfile), carrying the file, offset, count and the slot/session so an unfinished reply can be withdrawn.",
+      "tags": [
+        "nfs",
+        "sendfile",
+        "data-model"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4.Limits",
+      "type": "class",
+      "name": "Nfs4.Limits",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        379,
+        385
+      ],
+      "summary": "Fore-channel limits the server grants regardless of request: max request/response size, cached reply size, max ops and slot count.",
+      "tags": [
+        "nfs",
+        "config",
+        "limits"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4.Server",
+      "type": "class",
+      "name": "Nfs4.Server",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        387,
+        1418
+      ],
+      "summary": "NFSv4.1 server state and COMPOUND engine: client record table, sessions with per-slot reply cache, open stateid table, and handlers for EXCHANGE_ID, CREATE_SESSION, SEQUENCE, GETATTR, ACCESS, READDIR, OPEN, CLOSE and READ, guarded by one mutex.",
+      "tags": [
+        "nfs",
+        "service",
+        "state-machine",
+        "sessions"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4.Server.Client",
+      "type": "class",
+      "name": "Nfs4.Server.Client",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        401,
+        412
+      ],
+      "summary": "Client record from EXCHANGE_ID: owner, client id, verifier, next CREATE_SESSION sequence and its session.",
+      "tags": [
+        "nfs",
+        "client-record",
+        "data-model"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4.Server.Session",
+      "type": "class",
+      "name": "Nfs4.Server.Session",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        418,
+        424
+      ],
+      "summary": "A client session: session id, granted fore-channel attributes and its slot table.",
+      "tags": [
+        "nfs",
+        "sessions",
+        "data-model"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4.Server.Slot",
+      "type": "class",
+      "name": "Nfs4.Server.Slot",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        430,
+        438
+      ],
+      "summary": "Per-session slot: last sequence id, request hash for false-retry detection, and cached reply bytes.",
+      "tags": [
+        "nfs",
+        "slots",
+        "reply-cache"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4.Server.Open",
+      "type": "class",
+      "name": "Nfs4.Server.Open",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        443,
+        464
+      ],
+      "summary": "Open-state entry: filehandle, access, dup'd file descriptor, owner, stateid generation and reference count.",
+      "tags": [
+        "nfs",
+        "stateid",
+        "data-model"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Nfs4.Server.Sequenced",
+      "type": "class",
+      "name": "Nfs4.Server.Sequenced",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        470,
+        481
+      ],
+      "summary": "Per-compound SEQUENCE context: session/slot in use and whether to cache the reply.",
+      "tags": [
+        "nfs",
+        "sessions",
+        "context"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.compound",
+      "type": "function",
+      "name": "Nfs4.Server.compound",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        483,
+        530
+      ],
+      "summary": "Runs one COMPOUND: decodes tag and minorversion, dispatches each op, enforces SEQUENCE position/max ops, patches result count, and caches the reply in the slot.",
+      "tags": [
+        "nfs",
+        "dispatcher",
+        "compound"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.operation",
+      "type": "function",
+      "name": "Nfs4.Server.operation",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        550,
+        728
+      ],
+      "summary": "Big dispatch over NFSv4.1 ops: PUTROOTFH/PUTFH/GETFH/LOOKUP/LOOKUPP/SAVEFH/RESTOREFH/READLINK inline, delegating stateful ops to dedicated handlers.",
+      "tags": [
+        "nfs",
+        "dispatcher",
+        "api-handler"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.exchangeId",
+      "type": "function",
+      "name": "Nfs4.Server.exchangeId",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        759,
+        821
+      ],
+      "summary": "EXCHANGE_ID handler: finds or creates the client record by owner/verifier and returns client id and next CREATE_SESSION sequence.",
+      "tags": [
+        "nfs",
+        "api-handler",
+        "client-record"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.createSession",
+      "type": "function",
+      "name": "Nfs4.Server.createSession",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        823,
+        898
+      ],
+      "summary": "CREATE_SESSION handler: checks the client sequence, replays a duplicate, clamps channel attributes to limits and allocates the session and slots.",
+      "tags": [
+        "nfs",
+        "api-handler",
+        "sessions"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.getattr",
+      "type": "function",
+      "name": "Nfs4.Server.getattr",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        900,
+        919
+      ],
+      "summary": "GETATTR handler: stats the current filehandle and encodes the requested attributes.",
+      "tags": [
+        "nfs",
+        "api-handler",
+        "attributes"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.accessOp",
+      "type": "function",
+      "name": "Nfs4.Server.accessOp",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        921,
+        936
+      ],
+      "summary": "ACCESS handler reporting read-only access rights for the current object.",
+      "tags": [
+        "nfs",
+        "api-handler",
+        "access"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.readdir",
+      "type": "function",
+      "name": "Nfs4.Server.readdir",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        938,
+        1040
+      ],
+      "summary": "READDIR handler: cookie/verifier validation, directory iteration, per-entry attributes with rdattr_error, bounded by dircount/maxcount.",
+      "tags": [
+        "nfs",
+        "api-handler",
+        "readdir"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.lookupOpen",
+      "type": "function",
+      "name": "Nfs4.Server.lookupOpen",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1066,
+        1076
+      ],
+      "summary": "Resolves a stateid to an open slot, distinguishing stale (prior boot) from bad stateids.",
+      "tags": [
+        "nfs",
+        "stateid",
+        "validation"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.open",
+      "type": "function",
+      "name": "Nfs4.Server.open",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1085,
+        1154
+      ],
+      "summary": "OPEN handler (CLAIM_NULL, read-only): looks up the file, shares or allocates an open slot per owner, bumps seqid and returns the stateid.",
+      "tags": [
+        "nfs",
+        "api-handler",
+        "stateid"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.findOpen",
+      "type": "function",
+      "name": "Nfs4.Server.findOpen",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1157,
+        1167
+      ],
+      "summary": "Finds an existing open by filehandle, client id and owner.",
+      "tags": [
+        "nfs",
+        "stateid",
+        "lookup"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.allocOpen",
+      "type": "function",
+      "name": "Nfs4.Server.allocOpen",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1169,
+        1182
+      ],
+      "summary": "Allocates an open slot holding the file descriptor and a new generation.",
+      "tags": [
+        "nfs",
+        "stateid",
+        "allocation"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.close",
+      "type": "function",
+      "name": "Nfs4.Server.close",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1200,
+        1218
+      ],
+      "summary": "CLOSE handler releasing an open stateid reference.",
+      "tags": [
+        "nfs",
+        "api-handler",
+        "stateid"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.trailerFile",
+      "type": "function",
+      "name": "Nfs4.Server.trailerFile",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1222,
+        1231
+      ],
+      "summary": "Dups the open's descriptor so a READ trailer owns its own file independent of a concurrent CLOSE.",
+      "tags": [
+        "nfs",
+        "sendfile",
+        "file-descriptor"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.read",
+      "type": "function",
+      "name": "Nfs4.Server.read",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1233,
+        1306
+      ],
+      "summary": "READ handler: validates the stateid, then either copies data into the reply or returns a Trailer for sendfile, setting eof.",
+      "tags": [
+        "nfs",
+        "api-handler",
+        "read",
+        "sendfile"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.sequenceOp",
+      "type": "function",
+      "name": "Nfs4.Server.sequenceOp",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1311,
+        1377
+      ],
+      "summary": "SEQUENCE handler: session/slot lookup, seqid ordering, replay of cached replies, false-retry detection by request hash, and badslot/misordered errors.",
+      "tags": [
+        "nfs",
+        "sessions",
+        "slots",
+        "reply-cache"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:Nfs4.Server.remember",
+      "type": "function",
+      "name": "Nfs4.Server.remember",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1382,
+        1399
+      ],
+      "summary": "Stores a compound reply in its slot's reply cache (or marks it uncached when too big).",
+      "tags": [
+        "nfs",
+        "reply-cache",
+        "slots"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:answer",
+      "type": "function",
+      "name": "answer",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1432,
+        1475
+      ],
+      "summary": "Answers one RPC record: parses the call, writes accepted/denied headers, and routes NULL and COMPOUND to the NFSv4.1 server.",
+      "tags": [
+        "rpc",
+        "dispatcher",
+        "api-handler"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "class:src/main.zig:Pool",
+      "type": "class",
+      "name": "Pool",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1479,
+        1493
+      ],
+      "summary": "Shared queue of request/response buffers sized from server limits; workers borrow one per request.",
+      "tags": [
+        "buffer-pool",
+        "concurrency",
+        "memory"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Connection",
+      "type": "class",
+      "name": "Connection",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1498,
+        1662
+      ],
+      "summary": "One TCP connection with mutex-guarded reader/writer and several workers that read records, answer them, and send replies plus sendfile trailers.",
+      "tags": [
+        "networking",
+        "concurrency",
+        "service"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:Connection.worker",
+      "type": "function",
+      "name": "Connection.worker",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1510,
+        1541
+      ],
+      "summary": "Worker loop: takes a pool buffer, reads the next record under the read lock, answers it and sends the reply.",
+      "tags": [
+        "concurrency",
+        "event-loop",
+        "networking"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Connection.send",
+      "type": "function",
+      "name": "Connection.send",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1548,
+        1579
+      ],
+      "summary": "Sends a record-marked reply under the write lock, appending a READ trailer via sendfile or copy and withdrawing the slot reply on short files.",
+      "tags": [
+        "networking",
+        "sendfile",
+        "framing"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Connection.sendfile",
+      "type": "function",
+      "name": "Connection.sendfile",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1583,
+        1600
+      ],
+      "summary": "Linux sendfile loop for a trailer, detecting a file that shrank underneath.",
+      "tags": [
+        "sendfile",
+        "zero-copy",
+        "linux"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Connection.sendfileDarwin",
+      "type": "function",
+      "name": "Connection.sendfileDarwin",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1608,
+        1642
+      ],
+      "summary": "Darwin sendfile with header iovecs (record mark and reply body) followed by file data.",
+      "tags": [
+        "sendfile",
+        "zero-copy",
+        "darwin"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Connection.copy",
+      "type": "function",
+      "name": "Connection.copy",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1645,
+        1654
+      ],
+      "summary": "Fallback that preads trailer data into the buffer and writes it.",
+      "tags": [
+        "io",
+        "fallback",
+        "networking"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:connection",
+      "type": "function",
+      "name": "connection",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1664,
+        1679
+      ],
+      "summary": "Per-connection task: builds the Connection and runs its workers concurrently until the stream closes.",
+      "tags": [
+        "networking",
+        "concurrency",
+        "entry-point"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Export",
+      "type": "class",
+      "name": "Export",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1681,
+        2135
+      ],
+      "summary": "Read-only exported directory: filehandle model (path or inode-varint handles), handle encode/resolve, symlink-escape checks, lstat/statfs and file/dir opening.",
+      "tags": [
+        "filesystem",
+        "filehandle",
+        "security"
+      ],
+      "complexity": "complex"
+    },
+    {
+      "id": "class:src/main.zig:Export.Fh",
+      "type": "class",
+      "name": "Export.Fh",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1693,
+        1762
+      ],
+      "summary": "Filehandle as a validated path below the export with child/parent/push helpers.",
+      "tags": [
+        "filehandle",
+        "path",
+        "data-model"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Export.Stat",
+      "type": "class",
+      "name": "Export.Stat",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1926,
+        1949
+      ],
+      "summary": "File attributes snapshot (type, mode, size, ids, times, change counter) taken from lstat.",
+      "tags": [
+        "filesystem",
+        "attributes",
+        "data-model"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Export.handle",
+      "type": "function",
+      "name": "Export.handle",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1788,
+        1822
+      ],
+      "summary": "Encodes a filehandle as the path when it fits, otherwise path prefix plus varint inode numbers.",
+      "tags": [
+        "filehandle",
+        "encoding"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Export.resolve",
+      "type": "function",
+      "name": "Export.resolve",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1830,
+        1851
+      ],
+      "summary": "Decodes a wire handle back to a path, re-walking inode components and rejecting stale or bad handles.",
+      "tags": [
+        "filehandle",
+        "decoding",
+        "validation"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Export.readlink",
+      "type": "function",
+      "name": "Export.readlink",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1886,
+        1910
+      ],
+      "summary": "Reads a symlink target relative to the export.",
+      "tags": [
+        "filesystem",
+        "symlink"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Export.escapes",
+      "type": "function",
+      "name": "Export.escapes",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        1914,
+        1924
+      ],
+      "summary": "Reports whether a symlink target (absolute or too many ..) would leave the export.",
+      "tags": [
+        "security",
+        "symlink",
+        "validation"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Export.lstat",
+      "type": "function",
+      "name": "Export.lstat",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2005,
+        2041
+      ],
+      "summary": "lstat of a path under the export without following symlinks, mapped into Stat.",
+      "tags": [
+        "filesystem",
+        "attributes"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Export.statfs",
+      "type": "function",
+      "name": "Export.statfs",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2117,
+        2134
+      ],
+      "summary": "Filesystem-wide space and file counts for space/files attributes.",
+      "tags": [
+        "filesystem",
+        "attributes"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "class:src/main.zig:Attrs",
+      "type": "class",
+      "name": "Attrs",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2138,
+        2292
+      ],
+      "summary": "NFSv4.1 attribute encoding (RFC 8881 §5.6/5.7): supported bitmap, bitmap read/write, and per-attribute value encoding.",
+      "tags": [
+        "attributes",
+        "serialization",
+        "nfs"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:Attrs.write",
+      "type": "function",
+      "name": "Attrs.write",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2187,
+        2201
+      ],
+      "summary": "Encodes the requested-and-supported attribute bitmap and values, returning the answered mask.",
+      "tags": [
+        "attributes",
+        "encoder"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:Attrs.value",
+      "type": "function",
+      "name": "Attrs.value",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2213,
+        2277
+      ],
+      "summary": "Encodes a single attribute value by its number.",
+      "tags": [
+        "attributes",
+        "encoder"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:main",
+      "type": "function",
+      "name": "main",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2323,
+        2365
+      ],
+      "summary": "Daemon entry: parses port, export path, workers, slots and pool size; opens the export, builds the server and buffer pool, and accepts connections concurrently.",
+      "tags": [
+        "entry-point",
+        "daemon",
+        "cli"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "function:src/main.zig:compoundAfterSequence",
+      "type": "function",
+      "name": "compoundAfterSequence",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2764,
+        2784
+      ],
+      "summary": "Test helper running a compound after a SEQUENCE and returning a reader at the first op result.",
+      "tags": [
+        "test",
+        "helper",
+        "nfs"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:readdirStatus",
+      "type": "function",
+      "name": "readdirStatus",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2451,
+        2472
+      ],
+      "summary": "Test helper returning READDIR status for a given cookie and verifier.",
+      "tags": [
+        "test",
+        "helper",
+        "readdir"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:compoundWithStateid",
+      "type": "function",
+      "name": "compoundWithStateid",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        3112,
+        3136
+      ],
+      "summary": "Test helper issuing an op with a constructed stateid and returning its status.",
+      "tags": [
+        "test",
+        "helper",
+        "stateid"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_sequence_pos",
+      "type": "function",
+      "name": "test_sequence_pos",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2373,
+        2405
+      ],
+      "summary": "Zig test block: SEQUENCE not first gets NFS4ERR_SEQUENCE_POS.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_op_not_in_session",
+      "type": "function",
+      "name": "test_op_not_in_session",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2407,
+        2430
+      ],
+      "summary": "Zig test block: First op not starting a compound gets NFS4ERR_OP_NOT_IN_SESSION.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_readdir_not_same",
+      "type": "function",
+      "name": "test_readdir_not_same",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2432,
+        2449
+      ],
+      "summary": "Zig test block: READDIR with an older verifier gets NFS4ERR_NOT_SAME.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_too_many_ops",
+      "type": "function",
+      "name": "test_too_many_ops",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2474,
+        2511
+      ],
+      "summary": "Zig test block: Too many ops gets NFS4ERR_TOO_MANY_OPS on SEQUENCE.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_seq_false_retry",
+      "type": "function",
+      "name": "test_seq_false_retry",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2513,
+        2565
+      ],
+      "summary": "Zig test block: Slot retry with other arguments gets NFS4ERR_SEQ_FALSE_RETRY; identical retry replays cached reply.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_readlink_lookup",
+      "type": "function",
+      "name": "test_readlink_lookup",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2578,
+        2649
+      ],
+      "summary": "Zig test block: READLINK returns target, LOOKUP refuses to walk through a link.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_long_path_handle",
+      "type": "function",
+      "name": "test_long_path_handle",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2673,
+        2710
+      ],
+      "summary": "Zig test block: Too-long path handle falls back to inodes and resolves back.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_handle_consistency",
+      "type": "function",
+      "name": "test_handle_consistency",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2791,
+        2858
+      ],
+      "summary": "Zig test block: LOOKUP/GETFH, PUTFH/GETFH and READDIR filehandle agree for long paths.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_open_close_share",
+      "type": "function",
+      "name": "test_open_close_share",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        2920,
+        3023
+      ],
+      "summary": "Zig test block: Second OPEN by same owner shares slot and bumps seqid; CLOSE releases once.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_open_keeps_descriptor",
+      "type": "function",
+      "name": "test_open_keeps_descriptor",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        3025,
+        3110
+      ],
+      "summary": "Zig test block: Open stateid keeps its descriptor for READ; CLOSE frees the slot.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_stale_stateid",
+      "type": "function",
+      "name": "test_stale_stateid",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        3138,
+        3165
+      ],
+      "summary": "Zig test block: Pre-restart stateid is STALE_STATEID, unknown is BAD_STATEID.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:src/main.zig:test_close_during_read",
+      "type": "function",
+      "name": "test_close_during_read",
+      "filePath": "src/main.zig",
+      "lineRange": [
+        3167,
+        3208
+      ],
+      "summary": "Zig test block: CLOSE during a READ leaves the file to the READ, which frees the slot.",
+      "tags": [
+        "test",
+        "nfs",
+        "regression"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:tools/sfprobe.py",
+      "type": "file",
+      "name": "sfprobe.py",
+      "filePath": "tools/sfprobe.py",
+      "summary": "Linux NAS microbenchmark streaming a file to a TCP peer via os.sendfile or pread+sendall, reporting throughput, CPU, and mvneta NIC hard IRQs, NET_TX/NET_RX softirqs and TX packets per MiB.",
+      "tags": [
+        "benchmark",
+        "sendfile",
+        "performance",
+        "linux",
+        "script"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "function:tools/sfprobe.py:irqs",
+      "type": "function",
+      "name": "irqs",
+      "filePath": "tools/sfprobe.py",
+      "lineRange": [
+        10,
+        16
+      ],
+      "summary": "Sums /proc/interrupts counts for lines belonging to the mvneta NIC.",
+      "tags": [
+        "monitoring",
+        "linux",
+        "utility"
+      ],
+      "complexity": "simple"
+    },
+    {
+      "id": "file:tools/bench_streams.sh",
+      "type": "file",
+      "name": "bench_streams.sh",
+      "filePath": "tools/bench_streams.sh",
+      "summary": "zsh benchmark: starts barge-ex55 on the NAS with cold page cache, mounts NFSv4.1 from a client, cats one or two files concurrently, and reports per-file wall time, MB/s, barge CPU, box busy/iowait, HWM and READ counts.",
+      "tags": [
+        "benchmark",
+        "nfs",
+        "performance",
+        "script",
+        "remote"
+      ],
+      "complexity": "moderate"
+    },
+    {
+      "id": "file:tools/read_counts.sh",
+      "type": "file",
+      "name": "read_counts.sh",
+      "filePath": "tools/read_counts.sh",
+      "summary": "macOS experiment script: starts barge, mounts with given rsize/wsize, reads files, and compares measured READ counts from the server log against the prediction from nfs_buf_read_rpc biosize rules.",
+      "tags": [
+        "test",
+        "nfs",
+        "macos",
+        "script",
+        "measurement"
+      ],
+      "complexity": "moderate"
+    }
+  ],
+  "edges": [
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:word",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:word",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:hyper",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:hyper",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:opaque",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:opaque",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "class:tools/two_sequence.py:Reader",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "class:tools/two_sequence.py:Reader",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "class:tools/two_sequence.py:Client",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "class:tools/two_sequence.py:Client",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:sequence",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:sequence",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:channel_attrs",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:channel_attrs",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:name",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:name",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/two_sequence.py",
+      "target": "function:tools/two_sequence.py:main",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/readdir_verifier.py",
+      "target": "function:tools/readdir_verifier.py:session",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/readdir_verifier.py",
+      "target": "function:tools/readdir_verifier.py:session",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/readdir_verifier.py",
+      "target": "class:tools/readdir_verifier.py:Listing",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/readdir_verifier.py",
+      "target": "class:tools/readdir_verifier.py:Listing",
+      "type": "exports",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:tools/readdir_verifier.py",
+      "target": "function:tools/readdir_verifier.py:main",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/hardlink_fh.py",
+      "target": "function:tools/hardlink_fh.py:main",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/readlink.py",
+      "target": "function:tools/readlink.py:main",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/too_many_ops.py",
+      "target": "function:tools/too_many_ops.py:session",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/too_many_ops.py",
+      "target": "function:tools/too_many_ops.py:attempt",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/too_many_ops.py",
+      "target": "function:tools/too_many_ops.py:main",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/hardlink_fh.py",
+      "target": "file:tools/readdir_verifier.py",
+      "type": "imports",
+      "direction": "forward",
+      "weight": 0.7
+    },
+    {
+      "source": "file:tools/hardlink_fh.py",
+      "target": "file:tools/two_sequence.py",
+      "type": "imports",
+      "direction": "forward",
+      "weight": 0.7
+    },
+    {
+      "source": "file:tools/readdir_verifier.py",
+      "target": "file:tools/two_sequence.py",
+      "type": "imports",
+      "direction": "forward",
+      "weight": 0.7
+    },
+    {
+      "source": "file:tools/readlink.py",
+      "target": "file:tools/readdir_verifier.py",
+      "type": "imports",
+      "direction": "forward",
+      "weight": 0.7
+    },
+    {
+      "source": "file:tools/readlink.py",
+      "target": "file:tools/two_sequence.py",
+      "type": "imports",
+      "direction": "forward",
+      "weight": 0.7
+    },
+    {
+      "source": "file:tools/too_many_ops.py",
+      "target": "file:tools/two_sequence.py",
+      "type": "imports",
+      "direction": "forward",
+      "weight": 0.7
+    },
+    {
+      "source": "function:tools/hardlink_fh.py:main",
+      "target": "class:tools/two_sequence.py:Client",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:tools/readlink.py:main",
+      "target": "class:tools/two_sequence.py:Client",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:tools/too_many_ops.py:main",
+      "target": "class:tools/two_sequence.py:Client",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "class:tools/readdir_verifier.py:Listing",
+      "target": "class:tools/two_sequence.py:Client",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:tools/hardlink_fh.py:main",
+      "target": "function:tools/readdir_verifier.py:session",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:tools/readlink.py:main",
+      "target": "function:tools/readdir_verifier.py:session",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:tools/readdir_verifier.py:session",
+      "target": "function:tools/two_sequence.py:channel_attrs",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:tools/too_many_ops.py:session",
+      "target": "function:tools/two_sequence.py:channel_attrs",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "class:tools/readdir_verifier.py:Listing",
+      "target": "function:tools/two_sequence.py:sequence",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:tools/too_many_ops.py:attempt",
+      "target": "function:tools/two_sequence.py:sequence",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:tools/hardlink_fh.py:main",
+      "target": "function:tools/two_sequence.py:sequence",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:tools/readlink.py:main",
+      "target": "function:tools/two_sequence.py:sequence",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "file:bench-two.sh",
+      "target": "file:src/main.zig",
+      "type": "depends_on",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "file:bench.sh",
+      "target": "file:src/main.zig",
+      "type": "depends_on",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "file:bench-two.sh",
+      "target": "file:bench.sh",
+      "type": "related",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:bench.sh",
+      "target": "file:tools/bench_streams.sh",
+      "type": "related",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "document:README.md",
+      "target": "file:src/main.zig",
+      "type": "documents",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:build.zig",
+      "target": "file:src/main.zig",
+      "type": "depends_on",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "file:build.zig",
+      "target": "function:build.zig:build",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "function:build.zig:build",
+      "target": "file:src/main.zig",
+      "type": "depends_on",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "file:replay.py",
+      "target": "class:replay.py:R",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:replay.py",
+      "target": "function:replay.py:results",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:replay.py",
+      "target": "file:src/main.zig",
+      "type": "related",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:sessions.py",
+      "target": "class:sessions.py:R",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:sessions.py",
+      "target": "function:sessions.py:results",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:sessions.py",
+      "target": "file:src/main.zig",
+      "type": "related",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:sessions.py",
+      "target": "function:sessions.py:exchange",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:sessions.py",
+      "target": "function:sessions.py:create",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:sessions.py",
+      "target": "file:replay.py",
+      "type": "related",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:replay.py",
+      "target": "function:src/main.zig:Nfs4.Server.sequenceOp",
+      "type": "related",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:sessions.py",
+      "target": "function:src/main.zig:Nfs4.Server.exchangeId",
+      "type": "related",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:sessions.py",
+      "target": "function:src/main.zig:Nfs4.Server.createSession",
+      "type": "related",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "class:src/main.zig:Xdr",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Xdr",
+      "target": "class:src/main.zig:Xdr.Reader",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Xdr",
+      "target": "class:src/main.zig:Xdr.Writer",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "class:src/main.zig:Rpc",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Rpc",
+      "target": "function:src/main.zig:Rpc.readRecord",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Rpc",
+      "target": "function:src/main.zig:Rpc.parseCall",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Rpc",
+      "target": "function:src/main.zig:Rpc.parseCred",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Rpc",
+      "target": "function:src/main.zig:Rpc.denied",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "class:src/main.zig:Nfs4",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4",
+      "target": "class:src/main.zig:Nfs4.ChannelAttrs",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4",
+      "target": "class:src/main.zig:Nfs4.Trailer",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4",
+      "target": "class:src/main.zig:Nfs4.Limits",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4",
+      "target": "class:src/main.zig:Nfs4.Server",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "class:src/main.zig:Nfs4.Server.Client",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "class:src/main.zig:Nfs4.Server.Session",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "class:src/main.zig:Nfs4.Server.Slot",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "class:src/main.zig:Nfs4.Server.Open",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "class:src/main.zig:Nfs4.Server.Sequenced",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.compound",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.operation",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.exchangeId",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.createSession",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.getattr",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.accessOp",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.readdir",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.lookupOpen",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.open",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.findOpen",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.allocOpen",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.close",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.trailerFile",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.read",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.sequenceOp",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Nfs4.Server",
+      "target": "function:src/main.zig:Nfs4.Server.remember",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:answer",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "class:src/main.zig:Pool",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "class:src/main.zig:Connection",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Connection",
+      "target": "function:src/main.zig:Connection.worker",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Connection",
+      "target": "function:src/main.zig:Connection.send",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Connection",
+      "target": "function:src/main.zig:Connection.sendfile",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Connection",
+      "target": "function:src/main.zig:Connection.sendfileDarwin",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Connection",
+      "target": "function:src/main.zig:Connection.copy",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:connection",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "class:src/main.zig:Export",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Export",
+      "target": "class:src/main.zig:Export.Fh",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Export",
+      "target": "class:src/main.zig:Export.Stat",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Export",
+      "target": "function:src/main.zig:Export.handle",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Export",
+      "target": "function:src/main.zig:Export.resolve",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Export",
+      "target": "function:src/main.zig:Export.readlink",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Export",
+      "target": "function:src/main.zig:Export.escapes",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Export",
+      "target": "function:src/main.zig:Export.lstat",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Export",
+      "target": "function:src/main.zig:Export.statfs",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "class:src/main.zig:Attrs",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Attrs",
+      "target": "function:src/main.zig:Attrs.write",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "class:src/main.zig:Attrs",
+      "target": "function:src/main.zig:Attrs.value",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:main",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:compoundAfterSequence",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:readdirStatus",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:compoundWithStateid",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_sequence_pos",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_op_not_in_session",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_readdir_not_same",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_too_many_ops",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_seq_false_retry",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_readlink_lookup",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_long_path_handle",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_handle_consistency",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_open_close_share",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_open_keeps_descriptor",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_stale_stateid",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:src/main.zig",
+      "target": "function:src/main.zig:test_close_during_read",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "function:src/main.zig:answer",
+      "target": "function:src/main.zig:Rpc.parseCall",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:answer",
+      "target": "function:src/main.zig:Rpc.denied",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:answer",
+      "target": "function:src/main.zig:Nfs4.Server.compound",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.compound",
+      "target": "function:src/main.zig:Nfs4.Server.operation",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.compound",
+      "target": "function:src/main.zig:Nfs4.Server.sequenceOp",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.compound",
+      "target": "function:src/main.zig:Nfs4.Server.remember",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Connection.worker",
+      "target": "function:src/main.zig:answer",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Connection.worker",
+      "target": "function:src/main.zig:Rpc.readRecord",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Connection.worker",
+      "target": "function:src/main.zig:Connection.send",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Connection.send",
+      "target": "function:src/main.zig:Connection.sendfile",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Connection.send",
+      "target": "function:src/main.zig:Connection.sendfileDarwin",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Connection.send",
+      "target": "function:src/main.zig:Connection.copy",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.read",
+      "target": "function:src/main.zig:Nfs4.Server.lookupOpen",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.read",
+      "target": "function:src/main.zig:Nfs4.Server.trailerFile",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.open",
+      "target": "function:src/main.zig:Nfs4.Server.findOpen",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.open",
+      "target": "function:src/main.zig:Nfs4.Server.allocOpen",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:main",
+      "target": "function:src/main.zig:connection",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.getattr",
+      "target": "function:src/main.zig:Attrs.write",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Rpc.parseCall",
+      "target": "function:src/main.zig:Rpc.parseCred",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.operation",
+      "target": "function:src/main.zig:Nfs4.Server.exchangeId",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.operation",
+      "target": "function:src/main.zig:Nfs4.Server.createSession",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.operation",
+      "target": "function:src/main.zig:Nfs4.Server.getattr",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.operation",
+      "target": "function:src/main.zig:Nfs4.Server.accessOp",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.operation",
+      "target": "function:src/main.zig:Nfs4.Server.readdir",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.operation",
+      "target": "function:src/main.zig:Nfs4.Server.open",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.operation",
+      "target": "function:src/main.zig:Nfs4.Server.close",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:Nfs4.Server.operation",
+      "target": "function:src/main.zig:Nfs4.Server.read",
+      "type": "calls",
+      "direction": "forward",
+      "weight": 0.8
+    },
+    {
+      "source": "function:src/main.zig:main",
+      "target": "class:src/main.zig:Pool",
+      "type": "depends_on",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "function:src/main.zig:connection",
+      "target": "class:src/main.zig:Connection",
+      "type": "depends_on",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "file:tools/sfprobe.py",
+      "target": "function:tools/sfprobe.py:irqs",
+      "type": "contains",
+      "direction": "forward",
+      "weight": 1
+    },
+    {
+      "source": "file:tools/sfprobe.py",
+      "target": "function:src/main.zig:Connection.sendfile",
+      "type": "related",
+      "direction": "forward",
+      "weight": 0.5
+    },
+    {
+      "source": "file:tools/bench_streams.sh",
+      "target": "file:src/main.zig",
+      "type": "depends_on",
+      "direction": "forward",
+      "weight": 0.6
+    },
+    {
+      "source": "file:tools/read_counts.sh",
+      "target": "file:src/main.zig",
+      "type": "depends_on",
+      "direction": "forward",
+      "weight": 0.6
+    }
+  ],
+  "layers": [
+    {
+      "id": "layer:server",
+      "name": "NFSv4.1 Server",
+      "description": "The Zig server: XDR codec, ONC RPC framing, COMPOUND engine with client records, sessions and slot reply cache, read-only export, threaded daemon with sendfile READs, in-file tests.",
+      "nodeIds": [
+        "file:src/main.zig"
+      ]
+    },
+    {
+      "id": "layer:build-config",
+      "name": "Build & Project Config",
+      "description": "Zig build script and project-level tooling configuration.",
+      "nodeIds": [
+        "file:build.zig",
+        "config:.claude/settings.json",
+        "document:README.md"
+      ]
+    },
+    {
+      "id": "layer:protocol-probes",
+      "name": "Protocol Conformance Probes",
+      "description": "Hand-rolled raw-socket NFSv4.1 Python clients that exercise RFC 8881 edge cases against the server (sequence position, slot replay, sessions, READDIR verifiers, filehandles, symlink escapes, op limits).",
+      "nodeIds": [
+        "file:tools/two_sequence.py",
+        "file:tools/readdir_verifier.py",
+        "file:tools/hardlink_fh.py",
+        "file:tools/readlink.py",
+        "file:tools/too_many_ops.py",
+        "file:replay.py",
+        "file:sessions.py"
+      ]
+    },
+    {
+      "id": "layer:benchmarks",
+      "name": "Benchmarks & Measurement",
+      "description": "Shell and Python harnesses that run the server on the NAS and measure throughput, CPU, IRQ/softirq cost, memory and READ counts.",
+      "nodeIds": [
+        "file:bench.sh",
+        "file:bench-two.sh",
+        "file:tools/bench_streams.sh",
+        "file:tools/read_counts.sh",
+        "file:tools/sfprobe.py"
+      ]
+    }
+  ],
+  "tour": [
+    {
+      "order": 1,
+      "title": "What barge is",
+      "description": "barge is a minimal NFSv4.1 server in a single Zig file; the README is only a title, so start with the build script that turns src/main.zig into the barge executable with run and test steps.",
+      "nodeIds": [
+        "document:README.md",
+        "file:build.zig"
+      ]
+    },
+    {
+      "order": 2,
+      "title": "Wire format: XDR and ONC RPC",
+      "description": "The bottom of main.zig: Xdr.Reader/Writer encode big-endian words, hypers and padded opaques; Rpc handles record marking, call/credential parsing and denied replies.",
+      "nodeIds": [
+        "file:src/main.zig",
+        "class:src/main.zig:Xdr",
+        "class:src/main.zig:Xdr.Reader",
+        "class:src/main.zig:Xdr.Writer",
+        "class:src/main.zig:Rpc"
+      ]
+    },
+    {
+      "order": 3,
+      "title": "The COMPOUND engine",
+      "description": "Nfs4.Server dispatches each COMPOUND op by op; Limits and ChannelAttrs bound what a session may negotiate.",
+      "nodeIds": [
+        "class:src/main.zig:Nfs4",
+        "class:src/main.zig:Nfs4.Server",
+        "class:src/main.zig:Nfs4.Limits",
+        "class:src/main.zig:Nfs4.ChannelAttrs"
+      ]
+    },
+    {
+      "order": 4,
+      "title": "Clients, sessions and slots",
+      "description": "The client record table, sessions and per-session slots implement EXCHANGE_ID, CREATE_SESSION and SEQUENCE with an exactly-once reply cache; Open tracks open stateids.",
+      "nodeIds": [
+        "class:src/main.zig:Nfs4.Server.Client",
+        "class:src/main.zig:Nfs4.Server.Session",
+        "class:src/main.zig:Nfs4.Server.Slot",
+        "class:src/main.zig:Nfs4.Server.Sequenced",
+        "class:src/main.zig:Nfs4.Server.Open"
+      ]
+    },
+    {
+      "order": 5,
+      "title": "The export and attributes",
+      "description": "Export maps filehandles to paths/inodes, refuses symlink escapes, and Attrs encodes GETATTR/READDIR attribute bitmaps.",
+      "nodeIds": [
+        "class:src/main.zig:Export",
+        "class:src/main.zig:Export.Fh",
+        "class:src/main.zig:Export.Stat",
+        "class:src/main.zig:Attrs"
+      ]
+    },
+    {
+      "order": 6,
+      "title": "The daemon and sendfile",
+      "description": "Pool and Connection run accept, per-connection and worker threads; READ payloads leave as a Trailer sent with sendfile (Linux and Darwin variants) or a copy fallback.",
+      "nodeIds": [
+        "class:src/main.zig:Pool",
+        "class:src/main.zig:Connection",
+        "class:src/main.zig:Nfs4.Trailer"
+      ]
+    },
+    {
+      "order": 7,
+      "title": "The probe client library",
+      "description": "two_sequence.py is both a SEQUENCE-position probe and the shared mini client (XDR encoders, Reader, RPC Client) imported by the other tools.",
+      "nodeIds": [
+        "file:tools/two_sequence.py",
+        "file:tools/readdir_verifier.py"
+      ]
+    },
+    {
+      "order": 8,
+      "title": "Conformance probes",
+      "description": "Each probe pokes one RFC 8881 edge case: slot replay, client/session lifecycle, hard-link filehandles, symlink escapes, and ca_maxoperations.",
+      "nodeIds": [
+        "file:replay.py",
+        "file:sessions.py",
+        "file:tools/hardlink_fh.py",
+        "file:tools/readlink.py",
+        "file:tools/too_many_ops.py"
+      ]
+    },
+    {
+      "order": 9,
+      "title": "Benchmarks on the NAS",
+      "description": "The bench scripts run barge builds on the NAS against cold caches and report throughput, per-thread CPU, IRQ cost and READ counts; sfprobe.py isolates sendfile versus pread cost.",
+      "nodeIds": [
+        "file:bench.sh",
+        "file:bench-two.sh",
+        "file:tools/bench_streams.sh",
+        "file:tools/read_counts.sh",
+        "file:tools/sfprobe.py"
+      ]
+    }
+  ]
+}
