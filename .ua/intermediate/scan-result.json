@@ -1,0 +1,141 @@
+{
+  "name": "barge",
+  "description": "A minimal NFSv4.1 server written in Zig (XDR codec, ONC RPC framing, sessions/slots, READ/READDIR with sendfile), with Python protocol probes and shell benchmarks used to exercise it.",
+  "languages": [
+    "json",
+    "markdown",
+    "python",
+    "shell",
+    "zig"
+  ],
+  "frameworks": [],
+  "files": [
+    {
+      "path": ".claude/settings.json",
+      "language": "json",
+      "sizeLines": 13,
+      "fileCategory": "config"
+    },
+    {
+      "path": "README.md",
+      "language": "markdown",
+      "sizeLines": 3,
+      "fileCategory": "docs"
+    },
+    {
+      "path": "bench-two.sh",
+      "language": "shell",
+      "sizeLines": 24,
+      "fileCategory": "script"
+    },
+    {
+      "path": "bench.sh",
+      "language": "shell",
+      "sizeLines": 24,
+      "fileCategory": "script"
+    },
+    {
+      "path": "build.zig",
+      "language": "zig",
+      "sizeLines": 23,
+      "fileCategory": "code"
+    },
+    {
+      "path": "replay.py",
+      "language": "python",
+      "sizeLines": 114,
+      "fileCategory": "code"
+    },
+    {
+      "path": "sessions.py",
+      "language": "python",
+      "sizeLines": 114,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/main.zig",
+      "language": "zig",
+      "sizeLines": 3208,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/bench_streams.sh",
+      "language": "shell",
+      "sizeLines": 26,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/hardlink_fh.py",
+      "language": "python",
+      "sizeLines": 37,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/read_counts.sh",
+      "language": "shell",
+      "sizeLines": 36,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/readdir_verifier.py",
+      "language": "python",
+      "sizeLines": 91,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/readlink.py",
+      "language": "python",
+      "sizeLines": 47,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/sfprobe.py",
+      "language": "python",
+      "sizeLines": 43,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/too_many_ops.py",
+      "language": "python",
+      "sizeLines": 56,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/two_sequence.py",
+      "language": "python",
+      "sizeLines": 149,
+      "fileCategory": "code"
+    }
+  ],
+  "totalFiles": 16,
+  "filteredByIgnore": 4,
+  "estimatedComplexity": "small",
+  "importMap": {
+    ".claude/settings.json": [],
+    "README.md": [],
+    "bench-two.sh": [],
+    "bench.sh": [],
+    "build.zig": [],
+    "replay.py": [],
+    "sessions.py": [],
+    "src/main.zig": [],
+    "tools/bench_streams.sh": [],
+    "tools/hardlink_fh.py": [
+      "tools/readdir_verifier.py",
+      "tools/two_sequence.py"
+    ],
+    "tools/read_counts.sh": [],
+    "tools/readdir_verifier.py": [
+      "tools/two_sequence.py"
+    ],
+    "tools/readlink.py": [
+      "tools/readdir_verifier.py",
+      "tools/two_sequence.py"
+    ],
+    "tools/sfprobe.py": [],
+    "tools/too_many_ops.py": [
+      "tools/two_sequence.py"
+    ],
+    "tools/two_sequence.py": []
+  }
+}

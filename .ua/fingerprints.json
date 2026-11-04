@@ -1,0 +1,864 @@
+{
+  "version": "1.0.0",
+  "gitCommitHash": "8332e4ed2253fa11e86ecc2faafd18e9d84dbb98",
+  "generatedAt": "2026-11-04T16:50:34.021Z",
+  "files": {
+    ".claude/settings.json": {
+      "filePath": ".claude/settings.json",
+      "contentHash": "e7e3abc0f64487aac81245e6a8ac311dacac2b0ed37a2daab32984aff49d8f84",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 14,
+      "hasStructuralAnalysis": false
+    },
+    "README.md": {
+      "filePath": "README.md",
+      "contentHash": "5c1d91d7e6d5b91d5a5b47d23a5b4f8475bdd678db7e7d2faa5b060bac1ddcd6",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 4,
+      "hasStructuralAnalysis": false
+    },
+    "bench-two.sh": {
+      "filePath": "bench-two.sh",
+      "contentHash": "d21da1fa37c6810c699eaab3e9f3cbc085d6453a70f838a4ab14da1ea53806b3",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 25,
+      "hasStructuralAnalysis": false
+    },
+    "bench.sh": {
+      "filePath": "bench.sh",
+      "contentHash": "0da6c11914e756a591d38790f58c4a6157943e528a7050c2928ced200a433f4c",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 25,
+      "hasStructuralAnalysis": false
+    },
+    "build.zig": {
+      "filePath": "build.zig",
+      "contentHash": "27fda8149475327c343f0364f7b0315689217c7c1b3cfe2cdca4dc2fe4773fc1",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 24,
+      "hasStructuralAnalysis": false
+    },
+    "replay.py": {
+      "filePath": "replay.py",
+      "contentHash": "42b1a4500fff11374a16351319ea26a649d36a1a31cc8156ee89d443e8bd22be",
+      "functions": [
+        {
+          "name": "word",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "hyper",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "opaque",
+          "params": [
+            "b"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "call",
+          "params": [
+            "args",
+            "proc"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "compound",
+          "params": [
+            "ops",
+            "tag"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "rpc",
+          "params": [
+            "sock",
+            "msg"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "recvn",
+          "params": [
+            "sock",
+            "n"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "reply_body",
+          "params": [
+            "raw"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "results",
+          "params": [
+            "body"
+          ],
+          "exported": true,
+          "lineCount": 16
+        },
+        {
+          "name": "seq",
+          "params": [
+            "sid",
+            "seqid",
+            "slot",
+            "high",
+            "cachethis"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "getattr_",
+          "params": [
+            "mask"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "show",
+          "params": [
+            "label",
+            "body"
+          ],
+          "exported": true,
+          "lineCount": 4
+        }
+      ],
+      "classes": [
+        {
+          "name": "R",
+          "methods": [
+            "__init__",
+            "word",
+            "hyper",
+            "fixed",
+            "opaque"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 10
+        }
+      ],
+      "imports": [
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "struct",
+          "specifiers": [
+            "struct"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        }
+      ],
+      "exports": [
+        "word",
+        "hyper",
+        "opaque",
+        "call",
+        "compound",
+        "rpc",
+        "recvn",
+        "R",
+        "reply_body",
+        "results",
+        "seq",
+        "getattr_",
+        "show"
+      ],
+      "totalLines": 115,
+      "hasStructuralAnalysis": true
+    },
+    "sessions.py": {
+      "filePath": "sessions.py",
+      "contentHash": "bc483dad1edff55b58d24c3276fe7c27ab5ec597186d2d3db0f130d36ad95c1b",
+      "functions": [
+        {
+          "name": "word",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "hyper",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "opaque",
+          "params": [
+            "b"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "call",
+          "params": [
+            "args",
+            "proc"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "compound",
+          "params": [
+            "ops",
+            "tag"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "rpc",
+          "params": [
+            "sock",
+            "msg"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "recvn",
+          "params": [
+            "sock",
+            "n"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "reply_body",
+          "params": [
+            "raw"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "results",
+          "params": [
+            "body"
+          ],
+          "exported": true,
+          "lineCount": 16
+        },
+        {
+          "name": "seq",
+          "params": [
+            "sid",
+            "seqid",
+            "slot",
+            "high",
+            "cachethis"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "getattr_",
+          "params": [
+            "mask"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "exchange",
+          "params": [
+            "sock",
+            "verifier",
+            "owner"
+          ],
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "create",
+          "params": [
+            "sock",
+            "clientid",
+            "seq"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "ping",
+          "params": [
+            "sock",
+            "sid",
+            "seqid",
+            "slot"
+          ],
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "destroy_clientid",
+          "params": [
+            "sock",
+            "clientid"
+          ],
+          "exported": true,
+          "lineCount": 3
+        }
+      ],
+      "classes": [
+        {
+          "name": "R",
+          "methods": [
+            "__init__",
+            "word",
+            "hyper",
+            "fixed",
+            "opaque"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 10
+        }
+      ],
+      "imports": [
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "struct",
+          "specifiers": [
+            "struct"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        }
+      ],
+      "exports": [
+        "word",
+        "hyper",
+        "opaque",
+        "call",
+        "compound",
+        "rpc",
+        "recvn",
+        "R",
+        "reply_body",
+        "results",
+        "seq",
+        "getattr_",
+        "exchange",
+        "create",
+        "ping",
+        "destroy_clientid"
+      ],
+      "totalLines": 115,
+      "hasStructuralAnalysis": true
+    },
+    "src/main.zig": {
+      "filePath": "src/main.zig",
+      "contentHash": "5d8c14e25a7812eb20717d67619b7de6c879b42df094aba12216c158edf0cf2c",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 3209,
+      "hasStructuralAnalysis": false
+    },
+    "tools/bench_streams.sh": {
+      "filePath": "tools/bench_streams.sh",
+      "contentHash": "21f462bf072e359193dbf4ab179fa462c98c4541b701f2e8c4525eb03208cb8d",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 27,
+      "hasStructuralAnalysis": false
+    },
+    "tools/hardlink_fh.py": {
+      "filePath": "tools/hardlink_fh.py",
+      "contentHash": "154ccd267bf532a9d0db882ae614105e5ae7e190fcc4b53fb139f092fac6274d",
+      "functions": [
+        {
+          "name": "main",
+          "params": [],
+          "exported": true,
+          "lineCount": 14
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "readdir_verifier",
+          "specifiers": [
+            "session"
+          ]
+        },
+        {
+          "source": "two_sequence",
+          "specifiers": [
+            "Client",
+            "name",
+            "opaque",
+            "sequence"
+          ]
+        }
+      ],
+      "exports": [
+        "main"
+      ],
+      "totalLines": 38,
+      "hasStructuralAnalysis": true
+    },
+    "tools/read_counts.sh": {
+      "filePath": "tools/read_counts.sh",
+      "contentHash": "f8dc7cdbfb7dfe261d35fad8d43151579ea334d93f6504b8218396cf249547bc",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 37,
+      "hasStructuralAnalysis": false
+    },
+    "tools/readdir_verifier.py": {
+      "filePath": "tools/readdir_verifier.py",
+      "contentHash": "d6784953869b214ba87a8d3d8174f23f6d44f682f7909d518736d04d4e07a82e",
+      "functions": [
+        {
+          "name": "session",
+          "params": [
+            "c"
+          ],
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "main",
+          "params": [],
+          "exported": true,
+          "lineCount": 32
+        }
+      ],
+      "classes": [
+        {
+          "name": "Listing",
+          "methods": [
+            "__init__",
+            "readdir"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 18
+        }
+      ],
+      "imports": [
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "time",
+          "specifiers": [
+            "time"
+          ]
+        },
+        {
+          "source": "two_sequence",
+          "specifiers": [
+            "Client",
+            "channel_attrs",
+            "hyper",
+            "name",
+            "opaque",
+            "sequence",
+            "word"
+          ]
+        }
+      ],
+      "exports": [
+        "session",
+        "Listing",
+        "main"
+      ],
+      "totalLines": 92,
+      "hasStructuralAnalysis": true
+    },
+    "tools/readlink.py": {
+      "filePath": "tools/readlink.py",
+      "contentHash": "fa78ab6d5c1df0bbb2c5e219a89d3e1525e7da34252bded1e46c75dac481faee",
+      "functions": [
+        {
+          "name": "main",
+          "params": [],
+          "exported": true,
+          "lineCount": 21
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "readdir_verifier",
+          "specifiers": [
+            "session"
+          ]
+        },
+        {
+          "source": "two_sequence",
+          "specifiers": [
+            "Client",
+            "name",
+            "opaque",
+            "sequence",
+            "word"
+          ]
+        }
+      ],
+      "exports": [
+        "main"
+      ],
+      "totalLines": 48,
+      "hasStructuralAnalysis": true
+    },
+    "tools/sfprobe.py": {
+      "filePath": "tools/sfprobe.py",
+      "contentHash": "70929071baa8e2c965da7eabe86c916c99721df3230e2996bde3390ffac9011b",
+      "functions": [
+        {
+          "name": "stat",
+          "params": [],
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "irqs",
+          "params": [],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "softirqs",
+          "params": [],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "txpkts",
+          "params": [],
+          "exported": true,
+          "lineCount": 5
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        },
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "time",
+          "specifiers": [
+            "time"
+          ]
+        },
+        {
+          "source": "resource",
+          "specifiers": [
+            "resource"
+          ]
+        }
+      ],
+      "exports": [
+        "stat",
+        "irqs",
+        "softirqs",
+        "txpkts"
+      ],
+      "totalLines": 44,
+      "hasStructuralAnalysis": true
+    },
+    "tools/too_many_ops.py": {
+      "filePath": "tools/too_many_ops.py",
+      "contentHash": "e469601a0c4778bb78146dd98a4cab0c226f79cc7653cf85c5e45ba56ccf91e6",
+      "functions": [
+        {
+          "name": "session",
+          "params": [
+            "c"
+          ],
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "attempt",
+          "params": [
+            "c",
+            "sessionid",
+            "seq",
+            "nops"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "main",
+          "params": [],
+          "exported": true,
+          "lineCount": 11
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "two_sequence",
+          "specifiers": [
+            "Client",
+            "STATUS",
+            "OP",
+            "channel_attrs",
+            "hyper",
+            "name",
+            "opaque",
+            "sequence",
+            "word"
+          ]
+        }
+      ],
+      "exports": [
+        "session",
+        "attempt",
+        "main"
+      ],
+      "totalLines": 57,
+      "hasStructuralAnalysis": true
+    },
+    "tools/two_sequence.py": {
+      "filePath": "tools/two_sequence.py",
+      "contentHash": "5640943b84bd3e0c932a780d2cc89868cdb8e9f6f225cd3bcbb41405020b8a1e",
+      "functions": [
+        {
+          "name": "word",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "hyper",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "opaque",
+          "params": [
+            "b"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "sequence",
+          "params": [
+            "sessionid",
+            "seq"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "channel_attrs",
+          "params": [],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "name",
+          "params": [
+            "table",
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "main",
+          "params": [],
+          "exported": true,
+          "lineCount": 26
+        }
+      ],
+      "classes": [
+        {
+          "name": "Reader",
+          "methods": [
+            "__init__",
+            "fixed",
+            "word",
+            "hyper",
+            "bytes"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 22
+        },
+        {
+          "name": "Client",
+          "methods": [
+            "__init__",
+            "recv_exact",
+            "compound"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 49
+        }
+      ],
+      "imports": [
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "struct",
+          "specifiers": [
+            "struct"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        }
+      ],
+      "exports": [
+        "word",
+        "hyper",
+        "opaque",
+        "Reader",
+        "Client",
+        "sequence",
+        "channel_attrs",
+        "name",
+        "main"
+      ],
+      "totalLines": 150,
+      "hasStructuralAnalysis": true
+    }
+  }
+}
