@@ -1,13 +1,13 @@
 {
-  "extraKnownMarketplaces": {
-    "understand-anything": {
-      "source": {
-        "source": "github",
-        "repo": "Egonex-AI/Understand-Anything"
+  "enabledPlugins" : {
+    "understand-anything@understand-anything" : true
+  },
+  "extraKnownMarketplaces" : {
+    "understand-anything" : {
+      "source" : {
+        "source" : "github",
+        "repo" : "artmsh/Understand-Anything"
       }
     }
-  },
-  "enabledPlugins": {
-    "understand-anything@understand-anything": true
   }
 }

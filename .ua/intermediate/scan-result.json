@@ -108,7 +108,7 @@
     }
   ],
   "totalFiles": 16,
-  "filteredByIgnore": 4,
+  "filteredByIgnore": 5,
   "estimatedComplexity": "small",
   "importMap": {
     ".claude/settings.json": [],
