@@ -274,6 +274,21 @@ const Nfs4 = struct {
         want_delegation = 56,
         destroy_clientid = 57,
         reclaim_complete = 58,
+        // NFSv4.2 (RFC 7862 §15): barge implements copy; the rest are named
+        // so a minor-version-2 compound gets NFS4ERR_NOTSUPP, not OP_ILLEGAL.
+        allocate = 59,
+        copy = 60,
+        copy_notify = 61,
+        deallocate = 62,
+        io_advise = 63,
+        layouterror = 64,
+        layoutstats = 65,
+        offload_cancel = 66,
+        offload_status = 67,
+        read_plus = 68,
+        seek = 69,
+        write_same = 70,
+        clone = 71,
         illegal = 10044,
         _,
     };
@@ -281,6 +296,7 @@ const Nfs4 = struct {
         ok = 0,
         noent = 2,
         access = 13,
+        exist = 17,
         notdir = 20,
         isdir = 21,
         inval = 22,
@@ -301,6 +317,7 @@ const Nfs4 = struct {
         stale_clientid = 10022,
         old_stateid = 10024,
         bad_stateid = 10025,
+        openmode = 10038,
         symlink = 10029,
         restorefh = 10030,
         no_grace = 10033,
@@ -313,9 +330,11 @@ const Nfs4 = struct {
         complete_already = 10054,
         seq_misordered = 10063,
         sequence_pos = 10064,
+        rep_too_big = 10066,
         rep_too_big_to_cache = 10067,
         retry_uncached_rep = 10068,
         op_not_in_session = 10071,
+        too_many_ops = 10070,
         clientid_busy = 10074,
         wrong_type = 10083,
     };
@@ -385,7 +404,8 @@ const Nfs4 = struct {
         max_request: u32 = (1 << 20) + 4096,
         max_response: u32 = (1 << 20) + 4096,
         max_cached: u32 = reply_cache_bytes,
-        max_ops: u32 = 32,
+        /// vNFS packs up to 256 operations into one compound (Chen et al., FAST '17, §4).
+        max_ops: u32 = 256,
         slots: u32 = 64,
         /// The lease_time attribute, and how long a client may be silent
         /// before its record, session and opens are released (§8.3).
@@ -397,6 +417,10 @@ const Nfs4 = struct {
         boot: u64,
         io: Io,
         export_dir: Export,
+        /// Writes (OPEN with create, WRITE, COPY) are refused unless this is on,
+        /// set by the last positional argument. Default off: barge is a
+        /// read-only server until a run asks for writes.
+        writable: bool = false,
         next_clientid: u64 = 1,
         clients: [max_clients]?Client = @splat(null),
         opens: [max_opens]?Open = @splat(null),
@@ -539,7 +563,25 @@ const Nfs4 = struct {
             second_op: ?Op = null,
             last_op: bool = false,
             trailer: ?Trailer = null,
+            /// §16.2.3.1.2: the stateid the last operation returned, which a
+            /// later one in the same compound may name with the special value
+            /// (seqid 1, other all zeros), and the copy SAVEFH keeps of it.
+            current_sid: ?Stateid = null,
+            saved_sid: ?Stateid = null,
+            /// The compound's minor version, 1 or 2. The 4.2 operations run
+            /// only when it is 2; under 1 each is NFS4ERR_OP_ILLEGAL, as nfsd's
+            /// decoder rejects an opnum past LAST_NFS41_OP (58).
+            minor: u32 = 1,
         };
+        /// The special stateid that means "the current one" (§8.2.3).
+        fn isCurrent(sid: Stateid) bool {
+            return sid.seqid == 1 and std.mem.allEqual(u8, &sid.other, 0);
+        }
+        /// The stateid an operation was given, with the special value replaced by
+        /// the current stateid; null when the compound has none to put there.
+        fn resolve(sid: Stateid, seq: *const Sequenced) ?Stateid {
+            return if (isCurrent(sid)) seq.current_sid else sid;
+        }
 
         fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !?Trailer {
             var r: Xdr.Reader = .{ .buf = call.args };
@@ -552,12 +594,14 @@ const Nfs4 = struct {
             try w.bytes(tag);
             const count_at = try w.hole();
 
-            if (minorversion != minor) {
+            if (minorversion != 1 and minorversion != 2) {
+                // barge serves NFSv4.1 and, from this part, NFSv4.2 (RFC 7862
+                // §1.2: 4.2 is a superset of 4.1). nfsd serves 0, 1 and 2.
                 w.patch(status_at, @intFromEnum(Status.minor_vers_mismatch));
                 return null;
             }
 
-            var seq: Sequenced = .{ .body_at = status_at, .count_at = count_at, .conn = conn };
+            var seq: Sequenced = .{ .body_at = status_at, .count_at = count_at, .conn = conn, .minor = minorversion };
             errdefer if (seq.slot) |slot| s.forgetSlot(seq.sessionid, slot);
             var done: u32 = 0;
             var status: Status = .ok;
@@ -576,7 +620,16 @@ const Nfs4 = struct {
                 if (done == 1) seq.second_op = op;
                 const op_at = w.pos;
                 seq.last_op = done + 1 == nops;
-                status = if (op == .sequence) try s.sequenceOp(&r, w, &seq, done) else try s.operation(op, &r, w, &current, &saved, &seq);
+                status = (if (op == .sequence) s.sequenceOp(&r, w, &seq, done, nops) else s.operation(op, &r, w, &current, &saved, &seq)) catch |err| switch (err) {
+                    error.NoSpace => blk: {
+                        // §2.10.6.4: the reply has outgrown ca_maxresponsesize at this operation
+                        w.pos = op_at;
+                        const st: Status = if (seq.cachethis) .rep_too_big_to_cache else .rep_too_big;
+                        log("  {t} reply would not fit the {d}-byte response -> {t}", .{ op, s.limits.max_response, st });
+                        break :blk try result(w, op, st);
+                    },
+                    else => return err,
+                };
                 if (seq.replayed) return null;
                 if (seq.cachethis and w.pos - seq.body_at > reply_cache_bytes) {
                     // §2.10.6.4: a reply the client asked to have cached has to fit the cache.
@@ -610,18 +663,29 @@ const Nfs4 = struct {
             const guarded = changesState(op);
             if (guarded) s.hold();
             defer if (guarded) s.release();
+            const num = @intFromEnum(op);
+            if (num >= 59 and num <= 71 and seq.minor < 2) {
+                // an NFSv4.2 operation in a minor-version-1 compound
+                log("  {t} is a minor-version-2 operation under minor version 1 -> op_illegal", .{op});
+                return result(w, .illegal, .op_illegal);
+            }
             switch (op) {
+                .write => return s.writeOp(r, w, current.*, seq),
+                .commit => return s.commitOp(r, w, current.*),
+                .copy => return s.copyOp(r, w, current.*, saved.*, seq),
                 .exchange_id => return s.exchangeId(r, w),
                 .create_session => return s.createSession(r, w, seq.conn),
                 .savefh => {
                     const fh = current.* orelse return result(w, op, .nofilehandle);
                     saved.* = fh;
+                    seq.saved_sid = seq.current_sid; // §18.28.3: the stateid is saved with the filehandle
                     log("  SAVEFH \"{s}\"", .{fh.label()});
                     return result(w, op, .ok);
                 },
                 .restorefh => {
                     const fh = saved.* orelse return result(w, op, .restorefh);
                     current.* = fh;
+                    if (seq.saved_sid) |sid| seq.current_sid = sid; // and restored with it, when one was saved
                     log("  RESTOREFH \"{s}\"", .{fh.label()});
                     return result(w, op, .ok);
                 },
@@ -631,6 +695,7 @@ const Nfs4 = struct {
                 .read => return s.read(r, w, current.*, seq),
                 .putrootfh => {
                     current.* = s.export_dir.root;
+                    seq.current_sid = null;
                     log("  PUTROOTFH", .{});
                     return result(w, op, .ok);
                 },
@@ -655,6 +720,7 @@ const Nfs4 = struct {
                     };
                     log("  PUTFH \"{s}\"", .{fh.label()});
                     current.* = fh;
+                    seq.current_sid = null;
                     return result(w, op, .ok);
                 },
                 .getfh => {
@@ -686,6 +752,7 @@ const Nfs4 = struct {
                     };
                     log("  LOOKUP \"{s}\" -> \"{s}\"", .{ name, child.label() });
                     current.* = child;
+                    seq.current_sid = null;
                     return result(w, op, .ok);
                 },
                 .lookupp => {
@@ -699,6 +766,7 @@ const Nfs4 = struct {
                     };
                     log("  LOOKUPP -> \"{s}\"", .{parent.label()});
                     current.* = parent;
+                    seq.current_sid = null;
                     return result(w, op, .ok);
                 },
                 .getattr => return s.getattr(r, w, current.*),
@@ -1303,11 +1371,18 @@ const Nfs4 = struct {
         /// A stateid's "other" field is ours to define: the server's boot
         /// time, the slot in `opens`, and that slot's generation, so a
         /// stateid from a previous run or a closed open is recognised as such.
+        fn stateidOf(s: *Server, slot: usize) Stateid {
+            var sid: Stateid = .{ .seqid = s.opens[slot].?.seqid, .other = undefined };
+            std.mem.writeInt(u32, sid.other[0..4], @truncate(s.boot), .big);
+            std.mem.writeInt(u32, sid.other[4..8], @intCast(slot), .big);
+            std.mem.writeInt(u32, sid.other[8..12], s.opens[slot].?.gen, .big);
+            return sid;
+        }
+
         fn writeStateid(s: *Server, w: *Xdr.Writer, slot: usize) !void {
-            try w.word(s.opens[slot].?.seqid);
-            try w.word(@truncate(s.boot));
-            try w.word(@intCast(slot));
-            try w.word(s.opens[slot].?.gen);
+            const sid = s.stateidOf(slot);
+            try w.word(sid.seqid);
+            try w.fixed(&sid.other);
         }
 
         fn writeDelegStateid(s: *Server, w: *Xdr.Writer, i: usize) !void {
@@ -1362,9 +1437,35 @@ const Nfs4 = struct {
             if (owner.len > max_owner) return result(w, .open, .resource);
             const opentype = try r.word();
             const start = current.* orelse return result(w, .open, .nofilehandle);
-            if (opentype != 0) { // OPEN4_CREATE
-                log("  OPEN with create -> rofs", .{});
-                return result(w, .open, .rofs);
+            const creating = opentype != 0; // OPEN4_CREATE
+            var exclusive = false;
+            if (creating) {
+                if (!s.writable) {
+                    log("  OPEN with create on a read-only export -> rofs", .{});
+                    return result(w, .open, .rofs);
+                }
+                const mode = try r.word(); // createmode4
+                switch (mode) {
+                    0, 1 => { // UNCHECKED4 / GUARDED4: a fattr4 of create attributes
+                        const nbits = try r.word();
+                        var i: u32 = 0;
+                        while (i < nbits) : (i += 1) _ = try r.word();
+                        _ = try r.bytes(); // attrlist, ignored: barge creates 0644 files
+                    },
+                    2 => _ = try r.fixed(8), // EXCLUSIVE4: an 8-byte create verifier, ignored
+                    3 => { // EXCLUSIVE4_1: a verifier then a fattr4 -- what O_EXCL sends on 4.1 and 4.2
+                        _ = try r.fixed(8); // createverf4, ignored: barge keeps no verifier
+                        const nbits = try r.word();
+                        var i: u32 = 0;
+                        while (i < nbits) : (i += 1) _ = try r.word();
+                        _ = try r.bytes(); // attrlist, ignored
+                    },
+                    else => {
+                        log("  OPEN createmode {d} -> notsupp", .{mode});
+                        return result(w, .open, .notsupp);
+                    },
+                }
+                exclusive = mode != 0; // GUARDED, EXCLUSIVE and EXCLUSIVE4_1 forbid an existing file
             }
             if (share_deny > 3) return result(w, .open, .inval); // §18.16.3
             const client = s.findClient(seq.clientid) orelse return result(w, .open, .stale_clientid);
@@ -1374,6 +1475,15 @@ const Nfs4 = struct {
                 0 => blk: { // CLAIM_NULL: a name in the current directory
                     const name = try r.bytes();
                     if (name.len == 0) return result(w, .open, .inval);
+                    const pst = s.export_dir.stat(s.io, start) catch return result(w, .open, .noent);
+                    if (pst.kind != .directory) return result(w, .open, .notdir); // nfsd: fh_verify(..., S_IFDIR, ...)
+                    if (creating) break :blk s.export_dir.createChild(start, name, exclusive) catch |err| return result(w, .open, switch (err) {
+                        error.NameTooLong => .nametoolong,
+                        error.BadName => .inval,
+                        error.Access => .access,
+                        error.Exist => .exist,
+                        else => .serverfault,
+                    });
                     break :blk s.export_dir.child(start, name) catch |err|
                         return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
                 },
@@ -1423,8 +1533,8 @@ const Nfs4 = struct {
                 }
             }
             const want = share_access & 0xff00; // §18.16.3: OPEN4_SHARE_ACCESS_WANT_*
-            if (share_access & 0x2 != 0) { // OPEN4_SHARE_ACCESS_WRITE
-                log("  OPEN \"{s}\" for write -> rofs", .{fh.label()});
+            if (share_access & 0x2 != 0 and !s.writable) { // OPEN4_SHARE_ACCESS_WRITE
+                log("  OPEN \"{s}\" for write on a read-only export -> rofs", .{fh.label()});
                 return result(w, .open, .rofs);
             }
             const st = s.export_dir.stat(s.io, fh) catch return result(w, .open, .noent);
@@ -1462,10 +1572,13 @@ const Nfs4 = struct {
             const deleg = switch (claim) {
                 1 => if (reclaim_deleg == 1) s.grantRecalled(fh, seq) else null,
                 2, 5 => null,
-                else => s.grant(fh, want, seq),
+                // a client that opened for write gets no read delegation: it would
+                // only have to be recalled by that same client's first WRITE or COPY
+                else => if (share_access & 0x2 != 0) null else s.grant(fh, want, seq),
             };
             _ = try result(w, .open, .ok);
             try s.writeStateid(w, slot);
+            seq.current_sid = s.stateidOf(slot); // §16.2.3.1.2: an operation that returns a stateid sets the current one
             try w.word(1); // change_info4.atomic
             try w.hyper(dir_change); // before
             try w.hyper(dir_change); // after: a read-only directory did not change
@@ -1601,8 +1714,8 @@ const Nfs4 = struct {
         }
 
         fn delegreturn(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
-            const sid = try readStateid(r);
             const fh = current orelse return result(w, .delegreturn, .nofilehandle);
+            const sid = resolve(try readStateid(r), seq) orelse return result(w, .delegreturn, .bad_stateid);
             const i = s.lookupDeleg(sid, fh, seq.clientid) orelse {
                 log("  DELEGRETURN \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
                 return result(w, .delegreturn, .bad_stateid);
@@ -1831,8 +1944,11 @@ const Nfs4 = struct {
 
         fn close(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
             _ = try r.word(); // seqid, ignored like OPEN's
-            const sid = try readStateid(r);
             const fh = current orelse return result(w, .close, .nofilehandle);
+            const sid = resolve(try readStateid(r), seq) orelse {
+                log("  CLOSE \"{s}\" with the current stateid, when nothing in this compound returned one -> bad_stateid", .{fh.label()});
+                return result(w, .close, .bad_stateid);
+            };
             const slot = s.lookupOpen(sid, fh, seq.clientid) orelse {
                 log("  CLOSE \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
                 return result(w, .close, .bad_stateid);
@@ -1849,14 +1965,19 @@ const Nfs4 = struct {
             // hand back the invalid special stateid so any use of it fails.
             try w.word(0xffff_ffff);
             try w.fixed(&[12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+            seq.current_sid = .{ .seqid = 0xffff_ffff, .other = @splat(0) }; // nfsd does the same: the next use of it fails
             return .ok;
         }
 
         fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
-            const sid = try readStateid(r);
+            const given = try readStateid(r);
             const offset = try r.hyper();
             const asked = try r.word();
             const fh = current orelse return result(w, .read, .nofilehandle);
+            const sid = resolve(given, seq) orelse {
+                log("  READ \"{s}\" with the current stateid, when nothing in this compound returned one -> bad_stateid", .{fh.label()});
+                return result(w, .read, .bad_stateid);
+            };
             const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
             const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
             s.hold();
@@ -1918,8 +2039,201 @@ const Nfs4 = struct {
             log("  READ \"{s}\" offset {d} count {d} -> {d} bytes, eof={}", .{ fh.label(), offset, asked, n, eof });
             return .ok;
         }
+        /// §8.2.1: eight bytes that change when the server reboots, so a client
+        /// can tell an UNSTABLE write survived a restart. barge's boot second.
+        fn writeVerf(s: *Server) [8]u8 {
+            var v: [8]u8 = undefined;
+            std.mem.writeInt(u64, &v, s.boot, .big);
+            return v;
+        }
 
-        fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, position: u32) !Status {
+        /// WRITE (§18.32): the bytes a client sends land in the file the dst
+        /// stateid opened for write. barge needs it for the baseline copy
+        /// (vcopy) that moves data through the client, against COPY, which does
+        /// not. Refused unless the export is writable.
+        fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
+            const given = try readStateid(r);
+            const offset = try r.hyper();
+            const stable = try r.word(); // stable_how4: UNSTABLE 0, DATA_SYNC 1, FILE_SYNC 2
+            const data = try r.bytes();
+            const fh = current orelse return result(w, .write, .nofilehandle);
+            if (!s.writable) {
+                log("  WRITE \"{s}\" on a read-only export -> rofs", .{fh.label()});
+                return result(w, .write, .rofs);
+            }
+            const sid = resolve(given, seq) orelse return result(w, .write, .bad_stateid);
+            s.hold();
+            const slot = s.lookupOpen(sid, fh, seq.clientid);
+            const may_write = if (slot) |sl| (s.opens[sl].?.access & 0x2 != 0) else false;
+            s.release();
+            if (slot == null) return result(w, .write, .bad_stateid);
+            if (!may_write) {
+                // §8.2.5: a valid stateid whose open did not ask for write
+                log("  WRITE \"{s}\" with a stateid not open for write -> openmode", .{fh.label()});
+                return result(w, .write, .openmode);
+            }
+            var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, .write, switch (err) {
+                error.WouldBlock => .delay,
+                error.Access => .access,
+                error.Stale => .stale,
+                else => .serverfault,
+            });
+            defer file.close(s.io);
+            file.writePositionalAll(s.io, data, offset) catch return result(w, .write, .serverfault);
+            if (stable != 0) _ = std.posix.system.fsync(file.handle);
+            _ = try result(w, .write, .ok);
+            try w.word(@intCast(data.len)); // count written
+            try w.word(if (stable != 0) 2 else 0); // committed: FILE_SYNC4 or UNSTABLE4
+            try w.fixed(&s.writeVerf());
+            log("  WRITE \"{s}\" offset {d} -> {d} bytes, {s}", .{ fh.label(), offset, data.len, if (stable != 0) "synced" else "unstable" });
+            return .ok;
+        }
+
+        /// COMMIT (§18.3): flush a write-behind range to stable storage. A
+        /// client that sent UNSTABLE WRITEs, or a synchronous COPY (whose reply
+        /// is UNSTABLE, as nfsd's is), commits before it trusts the data: the
+        /// Linux client puts a COMMIT in the same compound as every sync COPY
+        /// (nfs4_xdr_enc_copy). It compares the returned verifier with the one
+        /// the writes gave to tell a server restart from a quiet success. An
+        /// offset and count of 0 mean "the whole file".
+        fn commitOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+            _ = try r.hyper(); // offset
+            _ = try r.word(); // count: 0 means to the end of the file
+            const fh = current orelse return result(w, .commit, .nofilehandle);
+            if (!s.writable) return result(w, .commit, .rofs);
+            var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, .commit, switch (err) {
+                error.WouldBlock => .delay,
+                error.Access => .access,
+                error.Stale => .stale,
+                else => .serverfault,
+            });
+            defer file.close(s.io);
+            _ = std.posix.system.fsync(file.handle);
+            _ = try result(w, .commit, .ok);
+            try w.fixed(&s.writeVerf()); // the same verifier WRITE returns
+            log("  COMMIT \"{s}\" -> synced", .{fh.label()});
+            return .ok;
+        }
+
+        /// COPY (RFC 7862 §15.2), intra-server only: the server copies a range
+        /// of SAVED_FH (the source) into CURRENT_FH (the destination), so the
+        /// bytes never cross the network. nfsd's [OP_COPY] has no
+        /// op_get_currentstateid, so COPY takes both stateids literally, not
+        /// the compound's current one; barge matches that. The source stateid
+        /// may be the anonymous value (§8.2.3), which a READ also accepts.
+        fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh, seq: *Sequenced) !Status {
+            const src_sid = try readStateid(r);
+            const dst_sid = try readStateid(r);
+            const src_off = try r.hyper();
+            const dst_off = try r.hyper();
+            const count = try r.hyper();
+            _ = try r.word(); // ca_consecutive
+            _ = try r.word(); // ca_synchronous: barge always copies synchronously
+            const servers = try r.word(); // ca_source_server<>: empty for intra-server
+            const dst = current orelse return result(w, .copy, .nofilehandle);
+            const src = saved orelse return result(w, .copy, .nofilehandle);
+            if (servers != 0) {
+                // a source server was named: this is an inter-server copy, which
+                // barge does not do (nfsd refuses it too unless a module option is on)
+                log("  COPY with {d} source server(s): inter-server copy -> notsupp", .{servers});
+                return result(w, .copy, .notsupp);
+            }
+            if (!s.writable) return result(w, .copy, .rofs);
+            if (src.eql(&dst)) return result(w, .copy, .inval); // §15.2.3: same file
+            // the destination stateid must be a write-capable open of CURRENT_FH
+            const dsid = resolve(dst_sid, seq) orelse return result(w, .copy, .bad_stateid);
+            s.hold();
+            const dslot = s.lookupOpen(dsid, dst, seq.clientid);
+            const may_write = if (dslot) |sl| (s.opens[sl].?.access & 0x2 != 0) else false;
+            s.release();
+            if (dslot == null) return result(w, .copy, .bad_stateid);
+            if (!may_write) return result(w, .copy, .openmode);
+            // the source stateid must be valid for a READ of SAVED_FH: the
+            // anonymous value, the bypass value, or one of this client's opens
+            const ssid = resolve(src_sid, seq) orelse return result(w, .copy, .bad_stateid);
+            const anon = ssid.seqid == 0 and std.mem.allEqual(u8, &ssid.other, 0);
+            const bypass = ssid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &ssid.other, 0xff);
+            if (!anon and !bypass) {
+                s.hold();
+                const known = s.lookupOpen(ssid, src, seq.clientid) != null or s.lookupDeleg(ssid, src, seq.clientid) != null;
+                s.release();
+                if (!known) return result(w, .copy, .bad_stateid);
+            }
+            var in = s.export_dir.openFile(s.io, src) catch |err| return result(w, .copy, switch (err) {
+                error.Access => .access,
+                error.Stale => .stale,
+                else => .noent,
+            });
+            defer in.close(s.io);
+            var out = s.export_dir.openWrite(s.io, dst) catch |err| return result(w, .copy, switch (err) {
+                error.WouldBlock => .delay, // a delegation is being recalled on the destination
+                error.Access => .access,
+                error.Stale => .stale,
+                else => .serverfault,
+            });
+            defer out.close(s.io);
+            const n = s.copyRange(in, out, src_off, dst_off, count) catch return result(w, .copy, .serverfault);
+            _ = try result(w, .copy, .ok);
+            // write_response4: no callback id (count 0) means the copy finished in
+            // this request; the bytes copied; UNSTABLE4, because a synchronous COPY
+            // does not commit (nfsd4_init_copy_res) -- the COMMIT the client sends
+            // in the same compound does; then the write verifier
+            try w.word(0); // wr_callback_id<1>: absent
+            try w.hyper(n); // wr_count
+            try w.word(0); // wr_committed = UNSTABLE4
+            try w.fixed(&s.writeVerf());
+            // copy_requirements4: consecutive and synchronous, both true
+            try w.word(1);
+            try w.word(1);
+            log("  COPY \"{s}\" -> \"{s}\", {d} bytes, unstable", .{ src.label(), dst.label(), n });
+            return .ok;
+        }
+
+        /// Move up to `count` bytes (0, or more than 4 MiB, means copy the 4 MiB
+        /// cap) from `in` at `src_off`
+        /// to `out` at `dst_off`. copy_file_range(2) on Linux keeps the bytes
+        /// in the kernel; everywhere else (the Mac that runs `check`) a
+        /// pread/pwrite loop stands in. Returns the bytes copied.
+        fn copyRange(s: *Server, in: Io.File, out: Io.File, src_off: u64, dst_off: u64, count: u64) !u64 {
+            const cap: u64 = 1 << 22; // nfsd caps one synchronous COPY at 4 MiB (fs/nfsd/vfs.c); the client re-issues COPY for the rest
+            var remaining: u64 = if (count == 0 or count > cap) cap else count;
+            var so: i64 = @intCast(src_off);
+            var doo: i64 = @intCast(dst_off);
+            var total: u64 = 0;
+            if (builtin.os.tag == .linux) {
+                while (remaining > 0) {
+                    const want: usize = @intCast(@min(remaining, @as(u64, 1) << 30));
+                    const rc = std.os.linux.copy_file_range(in.handle, &so, out.handle, &doo, want, 0);
+                    switch (std.posix.errno(rc)) {
+                        .SUCCESS => {},
+                        .INTR => continue,
+                        else => |e| {
+                            log("  copy_file_range: {t}", .{e});
+                            return error.CopyFailed;
+                        },
+                    }
+                    if (rc == 0) break; // end of source
+                    total += rc;
+                    remaining -= rc;
+                }
+                return total;
+            }
+            var buf: [1 << 16]u8 = undefined;
+            while (remaining > 0) {
+                const want: usize = @intCast(@min(remaining, buf.len));
+                const got = try in.readPositionalAll(s.io, buf[0..want], @intCast(so));
+                if (got == 0) break;
+                try out.writePositionalAll(s.io, buf[0..got], @intCast(doo));
+                so += @intCast(got);
+                doo += @intCast(got);
+                total += got;
+                remaining -= got;
+                if (got < want) break; // short read: end of source
+            }
+            return total;
+        }
+
+        fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, position: u32, nops: u32) !Status {
             const sessionid = try r.fixed(16);
             const sequenceid = try r.word();
             const slotid = try r.word();
@@ -1938,6 +2252,11 @@ const Nfs4 = struct {
             const session = &client.session.?;
             seq.clientid = client.clientid;
             const granted = session.granted;
+            if (nops > granted.maxoperations) {
+                // §18.36.3: more operations than the session was granted; nfsd checks this before the slot
+                log("  SEQUENCE in a compound of {d} ops, {d} granted -> too_many_ops", .{ nops, granted.maxoperations });
+                return result(w, .sequence, .too_many_ops);
+            }
             if (slotid >= granted.maxrequests) {
                 log("  SEQUENCE slot {d} of {d} granted -> badslot", .{ slotid, granted.maxrequests });
                 return result(w, .sequence, .badslot);
@@ -2127,6 +2446,8 @@ const Export = struct {
             .NOENT => error.NoEnt,
             .NOTDIR => error.NotDir,
             .ACCES, .PERM => error.Access,
+            .AGAIN => error.WouldBlock,
+            .EXIST => error.Exist,
             .STALE => error.Stale,
             .LOOP => error.Symlink,
             .OVERFLOW => error.HandleTooBig,
@@ -2156,7 +2477,7 @@ const Export = struct {
 
     extern "c" fn fsgetpath(buf: [*]u8, size: usize, fsid: *const [2]i32, obj_id: u64) isize;
 
-    const How = enum { look, read, list };
+    const How = enum { look, read, write, list };
 
     /// A descriptor on the file `fh` names, found by its handle and not by
     /// a path. On Linux that is open_by_handle_at against the export's
@@ -2171,6 +2492,7 @@ const Export = struct {
             const flags: linux.O = switch (how) {
                 .look => .{ .PATH = true, .CLOEXEC = true },
                 .read => .{ .CLOEXEC = true },
+                .write => .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true },
                 .list => .{ .DIRECTORY = true, .CLOEXEC = true },
             };
             const rc = linux.syscall3(.open_by_handle_at, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&h), @as(u32, @bitCast(flags)));
@@ -2185,6 +2507,7 @@ const Export = struct {
         const flags: std.c.O = switch (how) {
             .look => .{ .SYMLINK = true, .CLOEXEC = true },
             .read => .{ .NOFOLLOW = true, .CLOEXEC = true },
+            .write => .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true },
             .list => .{ .DIRECTORY = true, .CLOEXEC = true },
         };
         const fd = std.c.open(@ptrCast(&path), flags);
@@ -2398,6 +2721,41 @@ const Export = struct {
     fn openFile(e: *const Export, io: Io, fh: Fh) !Io.File {
         _ = io;
         return .{ .handle = try e.resolve(&fh, .read), .flags = .{ .nonblocking = false } };
+    }
+
+    /// A descriptor on `fh` open for writing. O_NONBLOCK so that opening an
+    /// inode barge has delegated fails with EWOULDBLOCK rather than blocking
+    /// on the lease break; the caller maps that to NFS4ERR_DELAY.
+    fn openWrite(e: *const Export, io: Io, fh: Fh) !Io.File {
+        _ = io;
+        return .{ .handle = try e.resolve(&fh, .write), .flags = .{ .nonblocking = false } };
+    }
+
+    /// Create `name` in directory `dir` (O_CREAT, 0644) and return its handle,
+    /// openat from the directory's descriptor. `exclusive` adds O_EXCL, so a
+    /// name already there is EEXIST (error.Exist -> NFS4ERR_EXIST), which the
+    /// GUARDED and EXCLUSIVE create modes want; UNCHECKED (exclusive false)
+    /// opens an existing name instead.
+    fn createChild(e: *const Export, dir: Fh, name: []const u8, exclusive: bool) !Fh {
+        if (!validName(name)) return error.BadName;
+        var z: [256]u8 = undefined;
+        if (name.len >= z.len) return error.NameTooLong;
+        @memcpy(z[0..name.len], name);
+        z[name.len] = 0;
+        const dirfd = try e.resolve(&dir, .list);
+        defer close(dirfd);
+        if (builtin.os.tag == .linux) {
+            const rc = std.os.linux.openat(dirfd, @ptrCast(&z), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = exclusive, .CLOEXEC = true }, 0o644);
+            try check(std.os.linux.errno(rc));
+            close(@intCast(rc));
+        } else {
+            const rc = std.c.openat(dirfd, @ptrCast(&z), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = exclusive, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
+            if (rc < 0) try check(std.posix.errno(rc));
+            close(rc);
+        }
+        var fh = try e.handleAt(dirfd, @ptrCast(&z));
+        fh.setLabel(dir.label(), name);
+        return fh;
     }
 
     fn open(e: *const Export, io: Io, fh: Fh) !Io.Dir {
@@ -2814,7 +3172,13 @@ fn connection(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, workers: u32)
     var c: Connection = .{ .io = io, .server = server, .stream = stream, .reader = undefined, .writer = undefined };
     c.reader = stream.reader(io, &c.read_buf);
     c.writer = stream.writer(io, &c.write_buf);
-    const each = server.limits.max_request + server.limits.max_response;
+    // Without this, a reply whose data goes out in a second write behind its
+    // header waits for the client's acknowledgement of the first, which Linux
+    // delays by up to 40 ms; nfsd's svc_tcp_init sets it on every socket.
+    const one: c_int = 1;
+    _ = std.posix.system.setsockopt(stream.socket.handle, std.posix.IPPROTO.TCP, std.posix.TCP.NODELAY, std.mem.asBytes(&one), @sizeOf(c_int));
+    // 16 spare bytes: the result that replaces an operation whose reply did not fit (nfsd's COMPOUND_ERR_SLACK_SPACE)
+    const each = server.limits.max_request + server.limits.max_response + 16;
     const bufs = std.heap.page_allocator.alloc(u8, workers * each) catch |err| {
         log("connection error: {t}", .{err});
         stream.close(io);
@@ -2882,6 +3246,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var export_path: []const u8 = ".";
     var workers: u32 = 4;
     var limits: Nfs4.Limits = .{};
+    var writable = false;
     var args = init.args.iterate();
     _ = args.next();
     if (args.next()) |arg| port = try std.fmt.parseInt(u16, arg, 10);
@@ -2889,6 +3254,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (args.next()) |arg| workers = @max(1, try std.fmt.parseInt(u32, arg, 10));
     if (args.next()) |arg| limits.slots = @min(@max(1, try std.fmt.parseInt(u32, arg, 10)), Nfs4.Server.max_slots);
     if (args.next()) |arg| limits.lease = @max(1, try std.fmt.parseInt(u32, arg, 10));
+    if (args.next()) |arg| writable = !std.mem.eql(u8, arg, "0");
 
     const now = Io.Clock.Timestamp.now(io, .real);
     const seconds: u64 = @intCast(@divTrunc(now.raw.nanoseconds, std.time.ns_per_s));
@@ -2899,6 +3265,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .boot = seconds & 0xffff_ffff,
         .io = io,
         .export_dir = try Export.init(export_dir, export_path, key),
+        .writable = writable,
     };
     if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC));
     const recorded = try denyRecorded(io);
@@ -2912,7 +3279,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try listen(addr);
     defer listener.deinit(io);
-    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} s lease, read delegations {s}", .{ addr, export_path, limits.max_request, limits.slots, workers, limits.lease, if (Nfs4.delegations) "on" else "off" });
+    log("barge: NFSv4.1 and 4.2 on {f}, exporting \"{s}\" {s}, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} s lease, read delegations {s}", .{ addr, export_path, if (writable) "read-write" else "read-only", limits.max_request, limits.slots, workers, limits.lease, if (Nfs4.delegations) "on" else "off" });
     if (server.reclaimers == 0)
         log("no client from the last instance to wait for: no grace period", .{})
     else
