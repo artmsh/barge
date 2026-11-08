@@ -44,6 +44,13 @@ pub fn readSettable(r: *Xdr.Reader) !Settable {
         if (!bits.has(bit)) continue;
         switch (bit) {
             4 => out.size = try v.hyper(),
+            // hidden: barge answers false for every file, and the macOS client
+            // sends that back in every create; false is no change, true is one
+            // barge cannot make
+            25 => if (try v.word() != 0) {
+                @import("../log.zig").log("  settable attribute hidden = true -> attrnotsupp", .{});
+                return error.AttrNotSupp;
+            },
             33 => out.mode = try v.word() & 0o7777,
             36 => out.uid = std.fmt.parseInt(u32, try v.bytes(), 10) catch return error.BadOwner,
             37 => out.gid = std.fmt.parseInt(u32, try v.bytes(), 10) catch return error.BadOwner,
@@ -51,7 +58,10 @@ pub fn readSettable(r: *Xdr.Reader) !Settable {
                 const t: Export.SetTime = if (try v.word() == 1) .{ .at = .{ .sec = @bitCast(try v.hyper()), .nsec = try v.word() } } else .now;
                 if (bit == 48) out.atime = t else out.mtime = t;
             },
-            else => return error.AttrNotSupp,
+            else => {
+                @import("../log.zig").log("  settable attribute {d} is not one barge sets -> attrnotsupp", .{bit});
+                return error.AttrNotSupp;
+            },
         }
     }
     return out;
