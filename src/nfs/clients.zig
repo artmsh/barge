@@ -51,8 +51,10 @@ pub fn inGrace(s: *Server) bool {
     return s.now() < s.grace_end;
 }
 
-/// Release the open slots a client holds. Returns how many.
+/// Release the open slots a client holds, and its locks. Returns how
+/// many opens.
 pub fn dropOpens(s: *Server, clientid: u64) u32 {
+    s.dropLocks(clientid);
     var n: u32 = 0;
     for (&s.opens) |*o| {
         if (o.*) |held| if (held.clientid == clientid) {

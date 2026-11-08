@@ -19,6 +19,17 @@ prefix: [1024]u8 = undefined,
 prefix_len: usize = 0,
 /// macOS: the filesystem the export is on, for fsgetpath.
 fsid: [2]i32 = .{ 0, 0 },
+/// all_squash: every client is this uid and gid. Whatever changes the
+/// export (creates, removes, renames, links) runs with this thread's
+/// filesystem ids set to these (Linux), so the kernel checks permissions
+/// against them and new files belong to them. Null: barge's own ids.
+squash: ?Ids = null,
+/// The supplementary groups barge started with, put back after a
+/// squashed call (setgroups is per thread at the system-call level).
+groups: [32]u32 = undefined,
+groups_len: u32 = 0,
+
+pub const Ids = struct { uid: u32, gid: u32 };
 
 pub const Fh = struct {
     buf: [max_len]u8 = undefined,
@@ -112,8 +123,58 @@ pub fn check(errno: std.posix.E) !void {
         .STALE => error.Stale,
         .LOOP => error.Symlink,
         .OVERFLOW => error.HandleTooBig,
+        .NOTEMPTY => error.NotEmpty,
+        .XDEV => error.CrossDevice,
+        .ISDIR => error.IsDir,
+        .NAMETOOLONG => error.NameTooLong,
+        .NOSPC => error.NoSpace,
+        .DQUOT => error.Quota,
+        .ROFS => error.ReadOnly,
+        .MLINK => error.TooManyLinks,
+        .INVAL => error.Invalid,
+        .BUSY => error.Busy,
+        .FBIG => error.FileTooBig,
         else => |other| std.posix.unexpectedErrno(other),
     };
+}
+
+/// Run as the squashed client from here to `leave`: fsuid, fsgid and
+/// the supplementary groups of this thread only. open_by_handle_at needs
+/// CAP_DAC_READ_SEARCH, which a non-zero fsuid drops, so every handle a
+/// call needs is resolved before this. Returns whether anything changed.
+pub fn enter(e: *const Export) bool {
+    if (builtin.os.tag != .linux) return false;
+    const ids = e.squash orelse return false;
+    const linux = std.os.linux;
+    const one = [1]u32{ids.gid};
+    _ = linux.setgroups(1, &one);
+    _ = linux.syscall1(.setfsgid32, ids.gid);
+    _ = linux.syscall1(.setfsuid32, ids.uid);
+    return true;
+}
+
+/// Back to barge's own ids. An fsuid of 0 again brings back the
+/// filesystem capabilities `enter` dropped.
+pub fn leave(e: *const Export, entered: bool) void {
+    if (builtin.os.tag != .linux or !entered) return;
+    const linux = std.os.linux;
+    _ = linux.syscall1(.setfsuid32, linux.getuid());
+    _ = linux.syscall1(.setfsgid32, linux.getgid());
+    _ = linux.setgroups(e.groups_len, &e.groups);
+}
+
+/// The filehandle check every create, remove, rename and link makes of
+/// a name: one component, no NUL, and room for the NUL barge adds.
+fn nameZ(name: []const u8, z: *[256]u8) ![*:0]const u8 {
+    if (!validName(name)) return error.BadName;
+    if (name.len >= z.len) return error.NameTooLong;
+    @memcpy(z[0..name.len], name);
+    z[name.len] = 0;
+    return @ptrCast(z);
+}
+
+fn rcCheck(rc: anytype) !void {
+    try check(std.posix.errno(rc));
 }
 
 /// The handle for `name` in the directory `dirfd`, or for `dirfd`
@@ -329,6 +390,8 @@ pub const Stat = struct {
     uid: u32,
     gid: u32,
     size: u64,
+    /// Bytes the file occupies on disk: st_blocks of 512 bytes.
+    used: u64 = 0,
     atime: Time,
     mtime: Time,
     ctime: Time,
@@ -404,6 +467,7 @@ pub fn statAt(dirfd: i32, name: [*:0]const u8) !Stat {
         .uid = @intCast(st.uid),
         .gid = @intCast(st.gid),
         .size = @intCast(st.size),
+        .used = @as(u64, @intCast(st.blocks)) * 512,
         .atime = if (builtin.os.tag == .linux) .{ .sec = st.atime, .nsec = st.atime_nsec } else time(st.atime()),
         .mtime = if (builtin.os.tag == .linux) .{ .sec = st.mtime, .nsec = st.mtime_nsec } else time(st.mtime()),
         .ctime = if (builtin.os.tag == .linux) .{ .sec = st.ctime, .nsec = st.ctime_nsec } else time(st.ctime()),
@@ -427,31 +491,230 @@ pub fn openWrite(e: *const Export, io: Io, fh: Fh) !Io.File {
     return .{ .handle = try e.resolve(&fh, .write), .flags = .{ .nonblocking = false } };
 }
 
-/// Create `name` in directory `dir` (O_CREAT, 0644) and return its handle,
-/// openat from the directory's descriptor. `exclusive` adds O_EXCL, so a
-/// name already there is EEXIST (error.Exist -> NFS4ERR_EXIST), which the
-/// GUARDED and EXCLUSIVE create modes want; UNCHECKED (exclusive false)
-/// opens an existing name instead.
-pub fn createChild(e: *const Export, dir: Fh, name: []const u8, exclusive: bool) !Fh {
-    if (!validName(name)) return error.BadName;
+pub const Created = struct { fh: Fh, existed: bool };
+
+/// OPEN with create (§18.16.3): `name` in directory `dir`, created with
+/// `mode` if it is not there. `exclusive` (GUARDED, EXCLUSIVE4_1) makes a
+/// name already there NFS4ERR_EXIST; UNCHECKED opens it instead, cut to
+/// zero bytes when the create attributes set size 0 (what O_CREAT|O_TRUNC
+/// sends). The create runs as the squashed client, so permission is the
+/// directory's and the file is the client's.
+pub fn createChild(e: *const Export, dir: Fh, name: []const u8, exclusive: bool, mode: u32, truncate: bool) !Created {
     var z: [256]u8 = undefined;
-    if (name.len >= z.len) return error.NameTooLong;
-    @memcpy(z[0..name.len], name);
-    z[name.len] = 0;
-    const dirfd = try e.resolve(&dir, .list);
+    const path = try nameZ(name, &z);
+    const dirfd = try e.resolve(&dir, .look);
     defer close(dirfd);
-    if (builtin.os.tag == .linux) {
-        const rc = std.os.linux.openat(dirfd, @ptrCast(&z), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = exclusive, .CLOEXEC = true }, 0o644);
-        try check(std.os.linux.errno(rc));
-        close(@intCast(rc));
-    } else {
-        const rc = std.c.openat(dirfd, @ptrCast(&z), .{ .ACCMODE = .WRONLY, .CREAT = true, .EXCL = exclusive, .CLOEXEC = true }, @as(std.c.mode_t, 0o644));
-        if (rc < 0) try check(std.posix.errno(rc));
-        close(rc);
+    var existed = false;
+    {
+        const as = e.enter();
+        defer e.leave(as);
+        const created = openAt(dirfd, path, .create, mode);
+        if (created) |fd| close(fd) else |err| {
+            if (err != error.Exist or exclusive) return err;
+            existed = true;
+            if (truncate) close(try openAt(dirfd, path, .truncate, 0));
+        }
     }
-    var fh = try e.handleAt(dirfd, @ptrCast(&z));
+    var fh = try e.handleAt(dirfd, path);
+    fh.setLabel(dir.label(), name);
+    return .{ .fh = fh, .existed = existed };
+}
+
+const OpenHow = enum { create, truncate };
+
+fn openAt(dirfd: i32, path: [*:0]const u8, how: OpenHow, mode: u32) !i32 {
+    if (builtin.os.tag == .linux) {
+        const flags: std.os.linux.O = switch (how) {
+            .create => .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+            // O_NONBLOCK: a delegated file is EWOULDBLOCK, not a wait on the lease break
+            .truncate => .{ .ACCMODE = .WRONLY, .TRUNC = true, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true },
+        };
+        const rc = std.os.linux.openat(dirfd, path, flags, mode);
+        try rcCheck(rc);
+        return @intCast(rc);
+    }
+    const flags: std.c.O = switch (how) {
+        .create => .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+        .truncate => .{ .ACCMODE = .WRONLY, .TRUNC = true, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true },
+    };
+    const rc = std.c.openat(dirfd, path, flags, @as(std.c.mode_t, @intCast(mode)));
+    try rcCheck(rc);
+    return rc;
+}
+
+/// CREATE (§18.4) of a directory: mkdirat as the squashed client.
+pub fn mkdirChild(e: *const Export, dir: Fh, name: []const u8, mode: u32) !Fh {
+    var z: [256]u8 = undefined;
+    const path = try nameZ(name, &z);
+    const dirfd = try e.resolve(&dir, .look);
+    defer close(dirfd);
+    {
+        const as = e.enter();
+        defer e.leave(as);
+        if (builtin.os.tag == .linux)
+            try rcCheck(std.os.linux.mkdirat(dirfd, path, mode))
+        else
+            try rcCheck(std.c.mkdirat(dirfd, path, @intCast(mode)));
+    }
+    var fh = try e.handleAt(dirfd, path);
     fh.setLabel(dir.label(), name);
     return fh;
+}
+
+/// CREATE of a symlink: symlinkat as the squashed client. The target is
+/// the client's text, stored as given (§18.4.3).
+pub fn symlinkChild(e: *const Export, dir: Fh, name: []const u8, target: []const u8) !Fh {
+    var z: [256]u8 = undefined;
+    const path = try nameZ(name, &z);
+    if (target.len == 0 or std.mem.indexOfScalar(u8, target, 0) != null) return error.Invalid;
+    var t: [link_max + 1]u8 = undefined;
+    if (target.len >= t.len) return error.NameTooLong;
+    @memcpy(t[0..target.len], target);
+    t[target.len] = 0;
+    const dirfd = try e.resolve(&dir, .look);
+    defer close(dirfd);
+    {
+        const as = e.enter();
+        defer e.leave(as);
+        if (builtin.os.tag == .linux)
+            try rcCheck(std.os.linux.symlinkat(@ptrCast(&t), dirfd, path))
+        else
+            try rcCheck(std.c.symlinkat(@ptrCast(&t), dirfd, path));
+    }
+    var fh = try e.handleAt(dirfd, path);
+    fh.setLabel(dir.label(), name);
+    return fh;
+}
+
+/// REMOVE (§18.25): unlinkat, with AT_REMOVEDIR when the name is a
+/// directory, as the squashed client.
+pub fn removeChild(e: *const Export, dir: Fh, name: []const u8) !void {
+    var z: [256]u8 = undefined;
+    const path = try nameZ(name, &z);
+    const dirfd = try e.resolve(&dir, .look);
+    defer close(dirfd);
+    const st = try statAt(dirfd, path);
+    // AT_REMOVEDIR: 0x200 on Linux, 0x80 on macOS
+    const flags: u32 = if (st.kind != .directory) 0 else if (builtin.os.tag == .linux) 0x200 else 0x80;
+    const as = e.enter();
+    defer e.leave(as);
+    if (builtin.os.tag == .linux)
+        try rcCheck(std.os.linux.unlinkat(dirfd, path, flags))
+    else
+        try rcCheck(std.c.unlinkat(dirfd, path, flags));
+}
+
+/// RENAME (§18.26): renameat from one directory to another, as the
+/// squashed client.
+pub fn renameChild(e: *const Export, src: Fh, old: []const u8, dst: Fh, new: []const u8) !void {
+    var zo: [256]u8 = undefined;
+    var zn: [256]u8 = undefined;
+    const from = try nameZ(old, &zo);
+    const to = try nameZ(new, &zn);
+    const sfd = try e.resolve(&src, .look);
+    defer close(sfd);
+    const dfd = try e.resolve(&dst, .look);
+    defer close(dfd);
+    const as = e.enter();
+    defer e.leave(as);
+    if (builtin.os.tag == .linux)
+        try rcCheck(std.os.linux.renameat(sfd, from, dfd, to))
+    else
+        try rcCheck(std.c.renameat(sfd, from, dfd, to));
+}
+
+/// LINK (§18.9): a new name in `dir` for the file `fh` names. linkat
+/// with AT_EMPTY_PATH needs CAP_DAC_READ_SEARCH, which the squashed
+/// thread has dropped, so the link is made through the descriptor's
+/// /proc/self/fd entry with AT_SYMLINK_FOLLOW (Linux), or the path the
+/// kernel has for it (macOS).
+pub fn linkChild(e: *const Export, fh: Fh, dir: Fh, name: []const u8) !Fh {
+    var z: [256]u8 = undefined;
+    const path = try nameZ(name, &z);
+    const fd = try e.resolve(&fh, .look);
+    defer close(fd);
+    const dirfd = try e.resolve(&dir, .look);
+    defer close(dirfd);
+    var src: [1025]u8 = undefined;
+    if (builtin.os.tag == .linux) {
+        _ = std.fmt.bufPrintSentinel(&src, "/proc/self/fd/{d}", .{fd}, 0) catch return error.NameTooLong;
+    } else {
+        var buf: [1024]u8 = undefined;
+        const p = pathOf(fd, &buf) orelse return error.Stale;
+        @memcpy(src[0..p.len], p);
+        src[p.len] = 0;
+    }
+    {
+        const as = e.enter();
+        defer e.leave(as);
+        if (builtin.os.tag == .linux)
+            try rcCheck(std.os.linux.linkat(std.os.linux.AT.FDCWD, @ptrCast(&src), dirfd, path, std.os.linux.AT.SYMLINK_FOLLOW))
+        else
+            try rcCheck(std.c.linkat(std.c.AT.FDCWD, @ptrCast(&src), dirfd, path, 0));
+    }
+    var out = try e.handleAt(dirfd, path);
+    out.setLabel(dir.label(), name);
+    return out;
+}
+
+/// What the squashed client may do to a file of this mode and owner, by
+/// the mode bits of its class: owner, group, or other. With no squash,
+/// barge's own ids decide, and root may do anything a mode bit allows
+/// someone. Returns the r, w and x bits (4, 2, 1).
+pub fn rights(e: *const Export, st: Stat) u32 {
+    const ids = e.squash orelse return @as(u32, if (st.mode & 0o444 != 0) 4 else 0) | 2 | @as(u32, if (st.mode & 0o111 != 0) 1 else 0);
+    if (st.uid == ids.uid) return (st.mode >> 6) & 7;
+    if (st.gid == ids.gid) return (st.mode >> 3) & 7;
+    return st.mode & 7;
+}
+
+pub const StatFs = struct {
+    space_avail: u64 = 0,
+    space_free: u64 = 0,
+    space_total: u64 = 0,
+    files_free: u64 = 0,
+    files_total: u64 = 0,
+};
+
+/// The ARM EABI `struct statfs64`, packed to 84 bytes, from fstatfs64 for
+/// the same reason `stat` uses fstatat64.
+const RawStatFs = extern struct {
+    type: u32,
+    bsize: u32,
+    blocks: u64 align(4),
+    bfree: u64 align(4),
+    bavail: u64 align(4),
+    files: u64 align(4),
+    ffree: u64 align(4),
+    fsid: [2]i32,
+    namelen: u32,
+    frsize: u32, // the unit of blocks; bsize is the preferred I/O size
+    flags: u32,
+    spare: [4]u32,
+};
+
+/// The export's filesystem: space and inodes, for df.
+pub fn statfs(e: *const Export) !StatFs {
+    if (builtin.os.tag == .linux) {
+        var raw: RawStatFs = undefined;
+        try rcCheck(std.os.linux.syscall3(.fstatfs64, @as(usize, @bitCast(@as(isize, e.dir.handle))), @sizeOf(RawStatFs), @intFromPtr(&raw)));
+        return .{
+            .space_avail = raw.bavail * raw.frsize,
+            .space_free = raw.bfree * raw.frsize,
+            .space_total = raw.blocks * raw.frsize,
+            .files_free = raw.ffree,
+            .files_total = raw.files,
+        };
+    }
+    var fs: Statfs = undefined;
+    if (fstatfs(e.dir.handle, &fs) != 0) return error.NoFsid;
+    return .{
+        .space_avail = fs.bavail * fs.bsize,
+        .space_free = fs.bfree * fs.bsize,
+        .space_total = fs.blocks * fs.bsize,
+        .files_free = fs.ffree,
+        .files_total = fs.files,
+    };
 }
 
 pub fn open(e: *const Export, io: Io, fh: Fh) !Io.Dir {
