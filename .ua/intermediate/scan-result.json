@@ -1,6 +1,6 @@
 {
   "name": "barge",
-  "description": "A minimal NFSv4.1 server written in Zig (XDR codec, ONC RPC framing, sessions/slots, READ/READDIR with sendfile), with Python protocol probes and shell benchmarks used to exercise it.",
+  "description": "barge: a small Zig project (single src/main.zig built via build.zig) with Python and shell tooling for benchmarking, replaying sessions and verifying protocol behavior (READDIR, readlink, file handles, sendfile).",
   "languages": [
     "json",
     "markdown",
@@ -108,7 +108,7 @@
     }
   ],
   "totalFiles": 16,
-  "filteredByIgnore": 5,
+  "filteredByIgnore": 0,
   "estimatedComplexity": "small",
   "importMap": {
     ".claude/settings.json": [],
@@ -137,5 +137,6 @@
       "tools/two_sequence.py"
     ],
     "tools/two_sequence.py": []
-  }
+  },
+  "contentDigest": "7ef76c9d276a73e2c85685415127df6b6e820ca597890f0004217be284bf6080"
 }
