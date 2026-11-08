@@ -1,7 +1,7 @@
 {
   "version": "1.0.0",
-  "gitCommitHash": "3fc7645dbc4ac02a14a385bac0fd49ba26fb096c",
-  "generatedAt": "2026-11-08T14:29:00.159Z",
+  "gitCommitHash": "0ef82fa3853295745a4cd02e82d2db35435085b6",
+  "generatedAt": "2026-11-08T17:44:34.607Z",
   "files": {
     ".claude/settings.json": {
       "filePath": ".claude/settings.json",
@@ -15,72 +15,12 @@
     },
     "README.md": {
       "filePath": "README.md",
-      "contentHash": "82878081a214a6022ecdfaf096c03c31d132ff4f5676f0bf24ab97127b0cea26",
+      "contentHash": "05b1bb1ab2801ac93314aca49a72f960bf22e6d1be58f7c3944b1c601d97a720",
       "functions": [],
       "classes": [],
       "imports": [],
       "exports": [],
-      "totalLines": 54,
-      "hasStructuralAnalysis": false
-    },
-    "bench-opens.sh": {
-      "filePath": "bench-opens.sh",
-      "contentHash": "66968b38f424d7d411410377f4a2cda3be8378e85fb2c2a3237d933e1f637d49",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 15,
-      "hasStructuralAnalysis": false
-    },
-    "bench-pause.sh": {
-      "filePath": "bench-pause.sh",
-      "contentHash": "2cfba2fed00f7a5fe201824c10988ca5932cc7f7280c9ea3f1b8886ca7f4bce5",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 11,
-      "hasStructuralAnalysis": false
-    },
-    "bench-recall.sh": {
-      "filePath": "bench-recall.sh",
-      "contentHash": "e925d4593385b212c02823e49185f057e64c627d438b2a209e708673287f3463",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 16,
-      "hasStructuralAnalysis": false
-    },
-    "bench-replace.sh": {
-      "filePath": "bench-replace.sh",
-      "contentHash": "c6213ea8c92d32b8fd03b4e8df96cfe3f6f541b20969d27ad7f89e2a982cebaf",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 26,
-      "hasStructuralAnalysis": false
-    },
-    "bench-two.sh": {
-      "filePath": "bench-two.sh",
-      "contentHash": "94b39d80f7e5c955d7b6cd6228c52fce21a107ce90b515402ffd9428f485e65e",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 25,
-      "hasStructuralAnalysis": false
-    },
-    "bench.sh": {
-      "filePath": "bench.sh",
-      "contentHash": "78d22acf1c5ffd3e8e360030458bba7d874e416f0c26e4124b0f994ef5f2b40a",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 25,
+      "totalLines": 72,
       "hasStructuralAnalysis": false
     },
     "build.zig": {
@@ -113,9 +53,3746 @@
       "totalLines": 24,
       "hasStructuralAnalysis": true
     },
-    "deny.sh": {
-      "filePath": "deny.sh",
-      "contentHash": "1c40f5923b84a1d9d9dd53c73790ff00b9fa11f669e7cdac19a12100fbd98e7e",
+    "src/export.zig": {
+      "filePath": "src/export.zig",
+      "contentHash": "a2ac5e8c154666dea2b48fdf1313935ab82d4793bb3d6ea44bee20fe800410da",
+      "functions": [
+        {
+          "name": "wire",
+          "owner": "Fh",
+          "params": [
+            "fh"
+          ],
+          "returnType": "[]const u8",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "label",
+          "owner": "Fh",
+          "params": [
+            "fh"
+          ],
+          "returnType": "[]const u8",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "eql",
+          "owner": "Fh",
+          "params": [
+            "a",
+            "b"
+          ],
+          "returnType": "bool",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "setLabel",
+          "owner": "Fh",
+          "params": [
+            "fh",
+            "dir",
+            "name"
+          ],
+          "returnType": "void",
+          "exported": false,
+          "lineCount": 10
+        },
+        {
+          "name": "validName",
+          "owner": "",
+          "params": [
+            "name"
+          ],
+          "returnType": "bool",
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "sign",
+          "owner": "",
+          "params": [
+            "e",
+            "kind",
+            "fid"
+          ],
+          "returnType": "Fh",
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "decode",
+          "owner": "",
+          "params": [
+            "e",
+            "raw"
+          ],
+          "returnType": "error{ BadHandle, Forged }!Fh",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "check",
+          "owner": "",
+          "params": [
+            "errno"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 14
+        },
+        {
+          "name": "handleAt",
+          "owner": "",
+          "params": [
+            "e",
+            "dirfd",
+            "name"
+          ],
+          "returnType": "!Fh",
+          "exported": true,
+          "lineCount": 17
+        },
+        {
+          "name": "fsgetpath",
+          "owner": "",
+          "params": [
+            "buf",
+            "size",
+            "fsid",
+            "obj_id"
+          ],
+          "returnType": "isize",
+          "exported": false,
+          "lineCount": 1
+        },
+        {
+          "name": "resolve",
+          "owner": "",
+          "params": [
+            "e",
+            "fh",
+            "how"
+          ],
+          "returnType": "!i32",
+          "exported": true,
+          "lineCount": 30
+        },
+        {
+          "name": "close",
+          "owner": "",
+          "params": [
+            "fd"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "readlink",
+          "owner": "",
+          "params": [
+            "e",
+            "fh",
+            "buf"
+          ],
+          "returnType": "error{ NameTooLong, NoEnt, Access, Inval, Io, Stale }![]const u8",
+          "exported": true,
+          "lineCount": 28
+        },
+        {
+          "name": "pathOf",
+          "owner": "",
+          "params": [
+            "fd",
+            "buf"
+          ],
+          "returnType": "?[]const u8",
+          "exported": true,
+          "lineCount": 11
+        },
+        {
+          "name": "below",
+          "owner": "",
+          "params": [
+            "e",
+            "path"
+          ],
+          "returnType": "?[]const u8",
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "describe",
+          "owner": "",
+          "params": [
+            "e",
+            "fh",
+            "fd",
+            "ino"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "init",
+          "owner": "",
+          "params": [
+            "dir",
+            "name",
+            "key"
+          ],
+          "returnType": "!Export",
+          "exported": true,
+          "lineCount": 15
+        },
+        {
+          "name": "fstatfs",
+          "owner": "",
+          "params": [
+            "fd",
+            "buf"
+          ],
+          "returnType": "c_int",
+          "exported": false,
+          "lineCount": 1
+        },
+        {
+          "name": "child",
+          "owner": "",
+          "params": [
+            "e",
+            "dir",
+            "name"
+          ],
+          "returnType": "!Fh",
+          "exported": true,
+          "lineCount": 12
+        },
+        {
+          "name": "parent",
+          "owner": "",
+          "params": [
+            "e",
+            "fh"
+          ],
+          "returnType": "!?Fh",
+          "exported": true,
+          "lineCount": 20
+        },
+        {
+          "name": "find",
+          "owner": "",
+          "params": [
+            "e",
+            "fh"
+          ],
+          "returnType": "!Stat",
+          "exported": true,
+          "lineCount": 8
+        },
+        {
+          "name": "change",
+          "owner": "Stat",
+          "params": [
+            "st"
+          ],
+          "returnType": "u64",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "stat",
+          "owner": "",
+          "params": [
+            "e",
+            "io",
+            "fh"
+          ],
+          "returnType": "!Stat",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "statAt",
+          "owner": "",
+          "params": [
+            "dirfd",
+            "name"
+          ],
+          "returnType": "!Stat",
+          "exported": true,
+          "lineCount": 28
+        },
+        {
+          "name": "time",
+          "owner": "",
+          "params": [
+            "ts"
+          ],
+          "returnType": "Stat.Time",
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "openFile",
+          "owner": "",
+          "params": [
+            "e",
+            "io",
+            "fh"
+          ],
+          "returnType": "!Io.File",
+          "exported": true,
+          "lineCount": 4
+        },
+        {
+          "name": "openWrite",
+          "owner": "",
+          "params": [
+            "e",
+            "io",
+            "fh"
+          ],
+          "returnType": "!Io.File",
+          "exported": true,
+          "lineCount": 4
+        },
+        {
+          "name": "createChild",
+          "owner": "",
+          "params": [
+            "e",
+            "dir",
+            "name",
+            "exclusive"
+          ],
+          "returnType": "!Fh",
+          "exported": true,
+          "lineCount": 21
+        },
+        {
+          "name": "open",
+          "owner": "",
+          "params": [
+            "e",
+            "io",
+            "fh"
+          ],
+          "returnType": "!Io.Dir",
+          "exported": true,
+          "lineCount": 4
+        }
+      ],
+      "classes": [
+        {
+          "name": "Fh",
+          "methods": [
+            "wire",
+            "label",
+            "eql",
+            "setLabel"
+          ],
+          "properties": [
+            "buf",
+            "len",
+            "text",
+            "text_len"
+          ],
+          "exported": true,
+          "lineCount": 40
+        },
+        {
+          "name": "KernelHandle",
+          "methods": [],
+          "properties": [
+            "bytes",
+            "kind",
+            "fid"
+          ],
+          "exported": false,
+          "lineCount": 5
+        },
+        {
+          "name": "How",
+          "methods": [],
+          "properties": [
+            "look",
+            "read",
+            "write",
+            "list"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "Statfs",
+          "methods": [],
+          "properties": [
+            "bsize",
+            "iosize",
+            "blocks",
+            "bfree",
+            "bavail",
+            "files",
+            "ffree",
+            "fsid",
+            "rest"
+          ],
+          "exported": false,
+          "lineCount": 1
+        },
+        {
+          "name": "Stat",
+          "methods": [
+            "change"
+          ],
+          "properties": [
+            "kind",
+            "ino",
+            "mode",
+            "nlink",
+            "uid",
+            "gid",
+            "size",
+            "atime",
+            "mtime",
+            "ctime"
+          ],
+          "exported": true,
+          "lineCount": 20
+        },
+        {
+          "name": "Stat.Time",
+          "methods": [],
+          "properties": [
+            "sec",
+            "nsec"
+          ],
+          "exported": false,
+          "lineCount": 1
+        }
+      ],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "builtin",
+          "specifiers": [
+            "builtin"
+          ]
+        }
+      ],
+      "exports": [
+        "Fh",
+        "validName",
+        "sign",
+        "decode",
+        "check",
+        "handleAt",
+        "How",
+        "resolve",
+        "close",
+        "link_max",
+        "readlink",
+        "pathOf",
+        "below",
+        "describe",
+        "init",
+        "child",
+        "parent",
+        "find",
+        "Stat",
+        "Raw",
+        "stat",
+        "statAt",
+        "time",
+        "openFile",
+        "openWrite",
+        "createChild",
+        "open"
+      ],
+      "totalLines": 461,
+      "hasStructuralAnalysis": true
+    },
+    "src/log.zig": {
+      "filePath": "src/log.zig",
+      "contentHash": "06a2ebe8904a7463d25de7abe2e434503f6baf3458851d018aa6a6a4b9694828",
+      "functions": [
+        {
+          "name": "log",
+          "owner": "",
+          "params": [
+            "fmt",
+            "args"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 3
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        }
+      ],
+      "exports": [
+        "worker_id",
+        "log"
+      ],
+      "totalLines": 10,
+      "hasStructuralAnalysis": true
+    },
+    "src/main.zig": {
+      "filePath": "src/main.zig",
+      "contentHash": "829f5f34c78bd1f1bc0727e0c1afa921e9dc5ee3d1c854ae0c3c64c871c57532",
+      "functions": [
+        {
+          "name": "main",
+          "owner": "",
+          "params": [
+            "init"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 70
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "nfs/protocol.zig",
+          "specifiers": [
+            "Nfs4"
+          ]
+        },
+        {
+          "source": "export.zig",
+          "specifiers": [
+            "Export"
+          ]
+        },
+        {
+          "source": "transport.zig",
+          "specifiers": [
+            "transport"
+          ]
+        },
+        {
+          "source": "nfs/background.zig",
+          "specifiers": [
+            "background"
+          ]
+        },
+        {
+          "source": "nfs/recovery.zig",
+          "specifiers": [
+            "recovery"
+          ]
+        },
+        {
+          "source": "log.zig",
+          "specifiers": [
+            "log"
+          ]
+        }
+      ],
+      "exports": [
+        "main"
+      ],
+      "totalLines": 92,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/attributes.zig": {
+      "filePath": "src/nfs/attributes.zig",
+      "contentHash": "ab4989db61288a9db6c025a53f9eb421fd902537a1bd28442f7a1228ee138a3d",
+      "functions": [
+        {
+          "name": "has",
+          "owner": "Bitmap",
+          "params": [
+            "b",
+            "bit"
+          ],
+          "returnType": "bool",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "set",
+          "owner": "Bitmap",
+          "params": [
+            "b",
+            "bit"
+          ],
+          "returnType": "void",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "count",
+          "owner": "Bitmap",
+          "params": [
+            "b"
+          ],
+          "returnType": "u32",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "write",
+          "owner": "Bitmap",
+          "params": [
+            "b",
+            "w"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 4
+        },
+        {
+          "name": "readBitmap",
+          "owner": "",
+          "params": [
+            "r"
+          ],
+          "returnType": "!Bitmap",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "write",
+          "owner": "",
+          "params": [
+            "w",
+            "requested",
+            "fh",
+            "st",
+            "limits"
+          ],
+          "returnType": "!u32",
+          "exported": true,
+          "lineCount": 15
+        },
+        {
+          "name": "writeError",
+          "owner": "",
+          "params": [
+            "w",
+            "status"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 8
+        },
+        {
+          "name": "value",
+          "owner": "",
+          "params": [
+            "v",
+            "bit",
+            "fh",
+            "st",
+            "limits"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 52
+        },
+        {
+          "name": "nfstime",
+          "owner": "",
+          "params": [
+            "v",
+            "t"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 4
+        },
+        {
+          "name": "numeric",
+          "owner": "",
+          "params": [
+            "id"
+          ],
+          "returnType": "![]const u8",
+          "exported": true,
+          "lineCount": 3
+        }
+      ],
+      "classes": [
+        {
+          "name": "Bitmap",
+          "methods": [
+            "has",
+            "set",
+            "count",
+            "write"
+          ],
+          "properties": [
+            "w"
+          ],
+          "exported": true,
+          "lineCount": 20
+        }
+      ],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "../export.zig",
+          "specifiers": [
+            "Export"
+          ]
+        },
+        {
+          "source": "../xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        },
+        {
+          "source": "protocol.zig",
+          "specifiers": [
+            "Nfs4"
+          ]
+        }
+      ],
+      "exports": [
+        "supported",
+        "words",
+        "access_read",
+        "access_lookup",
+        "access_execute",
+        "access_all",
+        "Bitmap",
+        "supported_bitmap",
+        "readBitmap",
+        "write",
+        "writeError",
+        "value",
+        "nfstime",
+        "numeric"
+      ],
+      "totalLines": 146,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/background.zig": {
+      "filePath": "src/nfs/background.zig",
+      "contentHash": "979eb57fd8bd6e5cd1a1baab73c1fb8656a1c075573558fd4e671cebaef94abc",
+      "functions": [
+        {
+          "name": "laundromat",
+          "owner": "",
+          "params": [
+            "io",
+            "server"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 13
+        },
+        {
+          "name": "recaller",
+          "owner": "",
+          "params": [
+            "server",
+            "signals"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 42
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "protocol.zig",
+          "specifiers": [
+            "Nfs4"
+          ]
+        },
+        {
+          "source": "../log.zig",
+          "specifiers": [
+            "log"
+          ]
+        }
+      ],
+      "exports": [
+        "laundromat",
+        "recaller"
+      ],
+      "totalLines": 68,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/clients.zig": {
+      "filePath": "src/nfs/clients.zig",
+      "contentHash": "adbf723ebd4f9fd51a0abde33e78d757ec6290b98a2225b5da0f574acde5df6e",
+      "functions": [
+        {
+          "name": "findOwner",
+          "owner": "",
+          "params": [
+            "s",
+            "owner"
+          ],
+          "returnType": "?*Client",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "findClient",
+          "owner": "",
+          "params": [
+            "s",
+            "clientid"
+          ],
+          "returnType": "?*Client",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "findSession",
+          "owner": "",
+          "params": [
+            "s",
+            "sessionid"
+          ],
+          "returnType": "?*Client",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "now",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "i64",
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "inGrace",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "bool",
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "dropOpens",
+          "owner": "",
+          "params": [
+            "s",
+            "clientid"
+          ],
+          "returnType": "u32",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "countOpens",
+          "owner": "",
+          "params": [
+            "s",
+            "clientid"
+          ],
+          "returnType": "u32",
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "releaseClient",
+          "owner": "",
+          "params": [
+            "s",
+            "i",
+            "why",
+            "idle"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 8
+        },
+        {
+          "name": "renew",
+          "owner": "",
+          "params": [
+            "s",
+            "c"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 9
+        },
+        {
+          "name": "expire",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "u32",
+          "exported": true,
+          "lineCount": 17
+        },
+        {
+          "name": "freeRecord",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "?*?Client",
+          "exported": true,
+          "lineCount": 20
+        },
+        {
+          "name": "exchangeId",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 77
+        },
+        {
+          "name": "createSession",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "conn"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 81
+        },
+        {
+          "name": "sessionFlags",
+          "owner": "",
+          "params": [
+            "asked"
+          ],
+          "returnType": "u32",
+          "exported": true,
+          "lineCount": 4
+        },
+        {
+          "name": "backGranted",
+          "owner": "",
+          "params": [
+            "asked"
+          ],
+          "returnType": "ChannelAttrs",
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "sequenceOp",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "seq",
+            "position",
+            "nops"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 79
+        },
+        {
+          "name": "remember",
+          "owner": "",
+          "params": [
+            "s",
+            "sessionid",
+            "slotid",
+            "seq",
+            "body"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 18
+        },
+        {
+          "name": "forgetSlot",
+          "owner": "",
+          "params": [
+            "s",
+            "sessionid",
+            "slotid"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 9
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "../xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        },
+        {
+          "source": "../rpc.zig",
+          "specifiers": [
+            "Rpc"
+          ]
+        },
+        {
+          "source": "../transport.zig",
+          "specifiers": [
+            "Connection"
+          ]
+        },
+        {
+          "source": "../log.zig",
+          "specifiers": [
+            "log"
+          ]
+        },
+        {
+          "source": "protocol.zig",
+          "specifiers": [
+            "protocol"
+          ]
+        },
+        {
+          "source": "server.zig",
+          "specifiers": [
+            "Server"
+          ]
+        },
+        {
+          "source": "compound.zig",
+          "specifiers": [
+            "result"
+          ]
+        }
+      ],
+      "exports": [
+        "findOwner",
+        "findClient",
+        "findSession",
+        "now",
+        "inGrace",
+        "dropOpens",
+        "countOpens",
+        "releaseClient",
+        "renew",
+        "expire",
+        "freeRecord",
+        "exchangeId",
+        "createSession",
+        "sessionFlags",
+        "backGranted",
+        "sequenceOp",
+        "remember",
+        "forgetSlot"
+      ],
+      "totalLines": 439,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/compound.zig": {
+      "filePath": "src/nfs/compound.zig",
+      "contentHash": "cd408958f1f7194d8f83459b3d1ead1453fa5285eaa1131f2bdc87b08431f309",
+      "functions": [
+        {
+          "name": "compound",
+          "owner": "",
+          "params": [
+            "s",
+            "call",
+            "w",
+            "conn"
+          ],
+          "returnType": "!?Trailer",
+          "exported": true,
+          "lineCount": 60
+        },
+        {
+          "name": "startsCompound",
+          "owner": "",
+          "params": [
+            "op"
+          ],
+          "returnType": "bool",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "changesState",
+          "owner": "",
+          "params": [
+            "op"
+          ],
+          "returnType": "bool",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "operation",
+          "owner": "",
+          "params": [
+            "s",
+            "op",
+            "r",
+            "w",
+            "current",
+            "saved",
+            "seq"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 234
+        },
+        {
+          "name": "result",
+          "owner": "",
+          "params": [
+            "w",
+            "op",
+            "status"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 5
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "../xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        },
+        {
+          "source": "../rpc.zig",
+          "specifiers": [
+            "Rpc"
+          ]
+        },
+        {
+          "source": "../export.zig",
+          "specifiers": [
+            "Export"
+          ]
+        },
+        {
+          "source": "../transport.zig",
+          "specifiers": [
+            "Connection"
+          ]
+        },
+        {
+          "source": "../log.zig",
+          "specifiers": [
+            "log"
+          ]
+        },
+        {
+          "source": "protocol.zig",
+          "specifiers": [
+            "protocol"
+          ]
+        },
+        {
+          "source": "server.zig",
+          "specifiers": [
+            "Server"
+          ]
+        }
+      ],
+      "exports": [
+        "compound",
+        "startsCompound",
+        "changesState",
+        "operation",
+        "result"
+      ],
+      "totalLines": 333,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/delegations.zig": {
+      "filePath": "src/nfs/delegations.zig",
+      "contentHash": "834052cdbee6e69c65feff79ceac63e9583242a82fc957c38b5d1653e24c4287",
+      "functions": [
+        {
+          "name": "grantRecalled",
+          "owner": "",
+          "params": [
+            "s",
+            "fh",
+            "seq"
+          ],
+          "returnType": "?usize",
+          "exported": true,
+          "lineCount": 11
+        },
+        {
+          "name": "forget",
+          "owner": "",
+          "params": [
+            "s",
+            "conn"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "grant",
+          "owner": "",
+          "params": [
+            "s",
+            "fh",
+            "want",
+            "seq"
+          ],
+          "returnType": "?usize",
+          "exported": true,
+          "lineCount": 41
+        },
+        {
+          "name": "lease",
+          "owner": "",
+          "params": [
+            "file"
+          ],
+          "returnType": "bool",
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "watchInode",
+          "owner": "",
+          "params": [
+            "s",
+            "file"
+          ],
+          "returnType": "?i32",
+          "exported": true,
+          "lineCount": 8
+        },
+        {
+          "name": "inodeOf",
+          "owner": "",
+          "params": [
+            "file"
+          ],
+          "returnType": "?struct { ino: u64, ctime: Export.Stat.Time }",
+          "exported": true,
+          "lineCount": 9
+        },
+        {
+          "name": "freeDeleg",
+          "owner": "",
+          "params": [
+            "s",
+            "i"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "dropDelegs",
+          "owner": "",
+          "params": [
+            "s",
+            "clientid",
+            "why"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 8
+        },
+        {
+          "name": "delegreturn",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current",
+            "seq"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 15
+        },
+        {
+          "name": "millis",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "i64",
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "leaseBroken",
+          "owner": "",
+          "params": [
+            "s",
+            "fd"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 12
+        },
+        {
+          "name": "fileChanged",
+          "owner": "",
+          "params": [
+            "s",
+            "wd",
+            "what"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 11
+        },
+        {
+          "name": "callRecall",
+          "owner": "",
+          "params": [
+            "s",
+            "session",
+            "d",
+            "i"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 46
+        },
+        {
+          "name": "sendRecalls",
+          "owner": "",
+          "params": [
+            "s",
+            "clientid"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 21
+        },
+        {
+          "name": "callbackReply",
+          "owner": "",
+          "params": [
+            "s",
+            "conn",
+            "record"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 30
+        },
+        {
+          "name": "releaseNameless",
+          "owner": "",
+          "params": [
+            "s",
+            "clientid"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "sweepDelegs",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 19
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "builtin",
+          "specifiers": [
+            "builtin"
+          ]
+        },
+        {
+          "source": "../xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        },
+        {
+          "source": "../rpc.zig",
+          "specifiers": [
+            "Rpc"
+          ]
+        },
+        {
+          "source": "../export.zig",
+          "specifiers": [
+            "Export"
+          ]
+        },
+        {
+          "source": "../transport.zig",
+          "specifiers": [
+            "Connection"
+          ]
+        },
+        {
+          "source": "../log.zig",
+          "specifiers": [
+            "log"
+          ]
+        },
+        {
+          "source": "protocol.zig",
+          "specifiers": [
+            "protocol"
+          ]
+        },
+        {
+          "source": "server.zig",
+          "specifiers": [
+            "Server"
+          ]
+        },
+        {
+          "source": "compound.zig",
+          "specifiers": [
+            "result"
+          ]
+        },
+        {
+          "source": "opens.zig",
+          "specifiers": [
+            "resolve"
+          ]
+        },
+        {
+          "source": "opens.zig",
+          "specifiers": [
+            "readStateid"
+          ]
+        }
+      ],
+      "exports": [
+        "grantRecalled",
+        "forget",
+        "grant",
+        "lease",
+        "watchInode",
+        "inodeOf",
+        "freeDeleg",
+        "dropDelegs",
+        "delegreturn",
+        "millis",
+        "leaseBroken",
+        "fileChanged",
+        "callRecall",
+        "sendRecalls",
+        "callbackReply",
+        "releaseNameless",
+        "sweepDelegs"
+      ],
+      "totalLines": 358,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/files.zig": {
+      "filePath": "src/nfs/files.zig",
+      "contentHash": "f57945cf0cf2b3d1d58665997896be3ce55636146e465423ef21ed9f9b3cbcf3",
+      "functions": [
+        {
+          "name": "getattr",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 12
+        },
+        {
+          "name": "accessOp",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 16
+        },
+        {
+          "name": "readdir",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 80
+        },
+        {
+          "name": "read",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current",
+            "seq"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 70
+        },
+        {
+          "name": "writeVerf",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "[8]u8",
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "writeOp",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current",
+            "seq"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 37
+        },
+        {
+          "name": "commitOp",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 18
+        },
+        {
+          "name": "copyOp",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current",
+            "saved",
+            "seq"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 67
+        },
+        {
+          "name": "copyRange",
+          "owner": "",
+          "params": [
+            "s",
+            "in",
+            "out",
+            "src_off",
+            "dst_off",
+            "count"
+          ],
+          "returnType": "!u64",
+          "exported": true,
+          "lineCount": 38
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "builtin",
+          "specifiers": [
+            "builtin"
+          ]
+        },
+        {
+          "source": "../xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        },
+        {
+          "source": "../export.zig",
+          "specifiers": [
+            "Export"
+          ]
+        },
+        {
+          "source": "attributes.zig",
+          "specifiers": [
+            "Attrs"
+          ]
+        },
+        {
+          "source": "../log.zig",
+          "specifiers": [
+            "log"
+          ]
+        },
+        {
+          "source": "protocol.zig",
+          "specifiers": [
+            "protocol"
+          ]
+        },
+        {
+          "source": "server.zig",
+          "specifiers": [
+            "Server"
+          ]
+        },
+        {
+          "source": "compound.zig",
+          "specifiers": [
+            "result"
+          ]
+        },
+        {
+          "source": "opens.zig",
+          "specifiers": [
+            "resolve"
+          ]
+        },
+        {
+          "source": "opens.zig",
+          "specifiers": [
+            "readStateid"
+          ]
+        }
+      ],
+      "exports": [
+        "getattr",
+        "accessOp",
+        "readdir",
+        "read",
+        "writeVerf",
+        "writeOp",
+        "commitOp",
+        "copyOp",
+        "copyRange"
+      ],
+      "totalLines": 392,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/opens.zig": {
+      "filePath": "src/nfs/opens.zig",
+      "contentHash": "7d8f78169968eb86ff3ccff96f4b7aa51da1442a24b898170a9ac3579fef641f",
+      "functions": [
+        {
+          "name": "isCurrent",
+          "owner": "",
+          "params": [
+            "sid"
+          ],
+          "returnType": "bool",
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "resolve",
+          "owner": "",
+          "params": [
+            "sid",
+            "seq"
+          ],
+          "returnType": "?Stateid",
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "shareConflict",
+          "owner": "",
+          "params": [
+            "s",
+            "fh",
+            "access",
+            "deny",
+            "clientid"
+          ],
+          "returnType": "bool",
+          "exported": true,
+          "lineCount": 12
+        },
+        {
+          "name": "readStateid",
+          "owner": "",
+          "params": [
+            "r"
+          ],
+          "returnType": "!Stateid",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "stateidOf",
+          "owner": "",
+          "params": [
+            "s",
+            "slot"
+          ],
+          "returnType": "Stateid",
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "writeStateid",
+          "owner": "",
+          "params": [
+            "s",
+            "w",
+            "slot"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "writeDelegStateid",
+          "owner": "",
+          "params": [
+            "s",
+            "w",
+            "i"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "lookupDeleg",
+          "owner": "",
+          "params": [
+            "s",
+            "sid",
+            "fh",
+            "clientid"
+          ],
+          "returnType": "?usize",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "lookupOpen",
+          "owner": "",
+          "params": [
+            "s",
+            "sid",
+            "fh",
+            "clientid"
+          ],
+          "returnType": "?usize",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "checkSeqid",
+          "owner": "",
+          "params": [
+            "s",
+            "sid",
+            "slot"
+          ],
+          "returnType": "Status",
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "open",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current",
+            "seq"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 171
+        },
+        {
+          "name": "allocOpen",
+          "owner": "",
+          "params": [
+            "s",
+            "fh",
+            "access",
+            "deny",
+            "clientid",
+            "owner"
+          ],
+          "returnType": "?usize",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "upgradeOpen",
+          "owner": "",
+          "params": [
+            "s",
+            "fh",
+            "access",
+            "deny",
+            "clientid",
+            "owner"
+          ],
+          "returnType": "?usize",
+          "exported": true,
+          "lineCount": 11
+        },
+        {
+          "name": "close",
+          "owner": "",
+          "params": [
+            "s",
+            "r",
+            "w",
+            "current",
+            "seq"
+          ],
+          "returnType": "!Status",
+          "exported": true,
+          "lineCount": 26
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "../xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        },
+        {
+          "source": "../export.zig",
+          "specifiers": [
+            "Export"
+          ]
+        },
+        {
+          "source": "../log.zig",
+          "specifiers": [
+            "log"
+          ]
+        },
+        {
+          "source": "protocol.zig",
+          "specifiers": [
+            "protocol"
+          ]
+        },
+        {
+          "source": "server.zig",
+          "specifiers": [
+            "Server"
+          ]
+        },
+        {
+          "source": "compound.zig",
+          "specifiers": [
+            "result"
+          ]
+        }
+      ],
+      "exports": [
+        "isCurrent",
+        "resolve",
+        "shareConflict",
+        "readStateid",
+        "stateidOf",
+        "writeStateid",
+        "writeDelegStateid",
+        "lookupDeleg",
+        "lookupOpen",
+        "checkSeqid",
+        "open",
+        "allocOpen",
+        "upgradeOpen",
+        "close"
+      ],
+      "totalLines": 335,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/protocol.zig": {
+      "filePath": "src/nfs/protocol.zig",
+      "contentHash": "5cf618660d5ee6d395838077b976b9a23a47fd2deae8bda3cb810da3cb595d2a",
+      "functions": [
+        {
+          "name": "read",
+          "owner": "ChannelAttrs",
+          "params": [
+            "r"
+          ],
+          "returnType": "!ChannelAttrs",
+          "exported": false,
+          "lineCount": 13
+        },
+        {
+          "name": "write",
+          "owner": "ChannelAttrs",
+          "params": [
+            "a",
+            "w"
+          ],
+          "returnType": "!void",
+          "exported": false,
+          "lineCount": 12
+        }
+      ],
+      "classes": [
+        {
+          "name": "Proc",
+          "methods": [],
+          "properties": [
+            "null",
+            "compound",
+            "_"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "Op",
+          "methods": [],
+          "properties": [
+            "access",
+            "close",
+            "commit",
+            "create",
+            "delegpurge",
+            "delegreturn",
+            "getattr",
+            "getfh",
+            "link",
+            "lock",
+            "lockt",
+            "locku",
+            "lookup",
+            "lookupp",
+            "nverify",
+            "open",
+            "openattr",
+            "open_confirm",
+            "open_downgrade",
+            "putfh",
+            "putpubfh",
+            "putrootfh",
+            "read",
+            "readdir",
+            "readlink",
+            "remove",
+            "rename",
+            "renew",
+            "restorefh",
+            "savefh",
+            "secinfo",
+            "setattr",
+            "setclientid",
+            "setclientid_confirm",
+            "verify",
+            "write",
+            "release_lockowner",
+            "backchannel_ctl",
+            "bind_conn_to_session",
+            "exchange_id",
+            "create_session",
+            "destroy_session",
+            "free_stateid",
+            "get_dir_delegation",
+            "getdeviceinfo",
+            "getdevicelist",
+            "layoutcommit",
+            "layoutget",
+            "layoutreturn",
+            "secinfo_no_name",
+            "sequence",
+            "set_ssv",
+            "test_stateid",
+            "want_delegation",
+            "destroy_clientid",
+            "reclaim_complete",
+            "allocate",
+            "copy",
+            "copy_notify",
+            "deallocate",
+            "io_advise",
+            "layouterror",
+            "layoutstats",
+            "offload_cancel",
+            "offload_status",
+            "read_plus",
+            "seek",
+            "write_same",
+            "clone",
+            "illegal",
+            "_"
+          ],
+          "exported": true,
+          "lineCount": 75
+        },
+        {
+          "name": "Status",
+          "methods": [],
+          "properties": [
+            "ok",
+            "noent",
+            "access",
+            "exist",
+            "notdir",
+            "isdir",
+            "inval",
+            "rofs",
+            "nametoolong",
+            "stale",
+            "badhandle",
+            "bad_cookie",
+            "notsupp",
+            "toosmall",
+            "serverfault",
+            "delay",
+            "grace",
+            "share_denied",
+            "resource",
+            "nofilehandle",
+            "minor_vers_mismatch",
+            "stale_clientid",
+            "old_stateid",
+            "bad_stateid",
+            "openmode",
+            "symlink",
+            "restorefh",
+            "no_grace",
+            "reclaim_bad",
+            "reclaim_conflict",
+            "badxdr",
+            "op_illegal",
+            "badsession",
+            "badslot",
+            "complete_already",
+            "seq_misordered",
+            "sequence_pos",
+            "rep_too_big",
+            "rep_too_big_to_cache",
+            "retry_uncached_rep",
+            "op_not_in_session",
+            "too_many_ops",
+            "clientid_busy",
+            "seq_false_retry",
+            "wrong_type"
+          ],
+          "exported": true,
+          "lineCount": 47
+        },
+        {
+          "name": "ChannelAttrs",
+          "methods": [
+            "read",
+            "write"
+          ],
+          "properties": [
+            "headerpadsize",
+            "maxrequestsize",
+            "maxresponsesize",
+            "maxresponsesize_cached",
+            "maxoperations",
+            "maxrequests",
+            "rdma_ird"
+          ],
+          "exported": true,
+          "lineCount": 36
+        },
+        {
+          "name": "Trailer",
+          "methods": [],
+          "properties": [
+            "file",
+            "offset",
+            "count",
+            "slot",
+            "session"
+          ],
+          "exported": true,
+          "lineCount": 9
+        },
+        {
+          "name": "Limits",
+          "methods": [],
+          "properties": [
+            "max_request",
+            "max_response",
+            "max_cached",
+            "max_ops",
+            "slots",
+            "lease"
+          ],
+          "exported": true,
+          "lineCount": 11
+        }
+      ],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "builtin",
+          "specifiers": [
+            "builtin"
+          ]
+        },
+        {
+          "source": "../xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        },
+        {
+          "source": "server.zig",
+          "specifiers": [
+            "Server"
+          ]
+        }
+      ],
+      "exports": [
+        "Server",
+        "program",
+        "version",
+        "minor",
+        "Proc",
+        "Op",
+        "Status",
+        "exchgid_flag_use_non_pnfs",
+        "create_session_flag_conn_back_chan",
+        "cb_version",
+        "cb_recall",
+        "cb_sequence",
+        "delegations",
+        "lease_signal",
+        "reply_cache_bytes",
+        "ChannelAttrs",
+        "Trailer",
+        "Limits"
+      ],
+      "totalLines": 213,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/recovery.zig": {
+      "filePath": "src/nfs/recovery.zig",
+      "contentHash": "63e9eba8c32b10f6bf3bcb91dddf329aad028c2ef01a3dc5d9fee4ad2cf17908",
+      "functions": [
+        {
+          "name": "recordDeny",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 14
+        },
+        {
+          "name": "sweepDeny",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "recordName",
+          "owner": "",
+          "params": [
+            "owner"
+          ],
+          "returnType": "[32]u8",
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "recordPath",
+          "owner": "",
+          "params": [
+            "buf",
+            "owner"
+          ],
+          "returnType": "[]const u8",
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "hasRecord",
+          "owner": "",
+          "params": [
+            "s",
+            "owner"
+          ],
+          "returnType": "bool",
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "writeRecord",
+          "owner": "",
+          "params": [
+            "s",
+            "owner"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "removeRecord",
+          "owner": "",
+          "params": [
+            "s",
+            "owner",
+            "why"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "syncRecords",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "purgeRecords",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 25
+        },
+        {
+          "name": "loadKey",
+          "owner": "",
+          "params": [
+            "io"
+          ],
+          "returnType": "![16]u8",
+          "exported": true,
+          "lineCount": 14
+        },
+        {
+          "name": "denyRecorded",
+          "owner": "",
+          "params": [
+            "io"
+          ],
+          "returnType": "!?u32",
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "countRecords",
+          "owner": "",
+          "params": [
+            "io"
+          ],
+          "returnType": "!u32",
+          "exported": true,
+          "lineCount": 10
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "../log.zig",
+          "specifiers": [
+            "log"
+          ]
+        },
+        {
+          "source": "server.zig",
+          "specifiers": [
+            "Server"
+          ]
+        }
+      ],
+      "exports": [
+        "recordDeny",
+        "sweepDeny",
+        "recordName",
+        "recordPath",
+        "hasRecord",
+        "writeRecord",
+        "removeRecord",
+        "syncRecords",
+        "purgeRecords",
+        "loadKey",
+        "denyRecorded",
+        "countRecords"
+      ],
+      "totalLines": 166,
+      "hasStructuralAnalysis": true
+    },
+    "src/nfs/server.zig": {
+      "filePath": "src/nfs/server.zig",
+      "contentHash": "0cc340a162a855db03ac4a442fbdb8ec17643da7466acce0095cdaf9a31e876d",
+      "functions": [
+        {
+          "name": "ownedBy",
+          "owner": "Client",
+          "params": [
+            "c",
+            "owner"
+          ],
+          "returnType": "bool",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "hold",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "release",
+          "owner": "",
+          "params": [
+            "s"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 3
+        }
+      ],
+      "classes": [
+        {
+          "name": "Client",
+          "methods": [
+            "ownedBy"
+          ],
+          "properties": [
+            "verifier",
+            "owner",
+            "owner_len",
+            "clientid",
+            "create_seq",
+            "session",
+            "renewed",
+            "reclaimed",
+            "recorded",
+            "create_reply",
+            "create_reply_len",
+            "courtesy"
+          ],
+          "exported": true,
+          "lineCount": 31
+        },
+        {
+          "name": "Session",
+          "methods": [],
+          "properties": [
+            "id",
+            "clientid",
+            "granted",
+            "csr_flags",
+            "back_attrs",
+            "slots",
+            "back"
+          ],
+          "exported": true,
+          "lineCount": 9
+        },
+        {
+          "name": "Backchannel",
+          "methods": [],
+          "properties": [
+            "conn",
+            "program",
+            "seq",
+            "busy"
+          ],
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "Slot",
+          "methods": [],
+          "properties": [
+            "seq",
+            "hash",
+            "state",
+            "len",
+            "reply"
+          ],
+          "exported": true,
+          "lineCount": 9
+        },
+        {
+          "name": "Open",
+          "methods": [],
+          "properties": [
+            "fh",
+            "gen",
+            "access",
+            "deny",
+            "clientid",
+            "owner",
+            "owner_len",
+            "seqid"
+          ],
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "Deleg",
+          "methods": [],
+          "properties": [
+            "fh",
+            "gen",
+            "clientid",
+            "file",
+            "state",
+            "since",
+            "watch",
+            "ctime",
+            "why"
+          ],
+          "exported": true,
+          "lineCount": 15
+        },
+        {
+          "name": "Sequenced",
+          "methods": [],
+          "properties": [
+            "body_at",
+            "count_at",
+            "conn",
+            "sessionid",
+            "clientid",
+            "slot",
+            "cachethis",
+            "replayed",
+            "seq_end",
+            "second_op",
+            "last_op",
+            "trailer",
+            "current_sid",
+            "saved_sid",
+            "minor"
+          ],
+          "exported": true,
+          "lineCount": 23
+        },
+        {
+          "name": "Stateid",
+          "methods": [],
+          "properties": [
+            "seqid",
+            "other"
+          ],
+          "exported": true,
+          "lineCount": 1
+        }
+      ],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "../export.zig",
+          "specifiers": [
+            "Export"
+          ]
+        },
+        {
+          "source": "../transport.zig",
+          "specifiers": [
+            "Connection"
+          ]
+        },
+        {
+          "source": "protocol.zig",
+          "specifiers": [
+            "protocol"
+          ]
+        },
+        {
+          "source": "compound.zig",
+          "specifiers": [
+            "compound_ops"
+          ]
+        },
+        {
+          "source": "clients.zig",
+          "specifiers": [
+            "clients_ops"
+          ]
+        },
+        {
+          "source": "recovery.zig",
+          "specifiers": [
+            "recovery_ops"
+          ]
+        },
+        {
+          "source": "opens.zig",
+          "specifiers": [
+            "opens_ops"
+          ]
+        },
+        {
+          "source": "delegations.zig",
+          "specifiers": [
+            "delegations_ops"
+          ]
+        },
+        {
+          "source": "files.zig",
+          "specifiers": [
+            "files_ops"
+          ]
+        }
+      ],
+      "exports": [
+        "Client",
+        "max_clients",
+        "max_records",
+        "create_reply_max",
+        "courtesy_leases",
+        "max_owner",
+        "Session",
+        "Backchannel",
+        "Slot",
+        "max_slots",
+        "Open",
+        "deny_read",
+        "max_opens",
+        "Deleg",
+        "max_delegs",
+        "Sequenced",
+        "records_dir",
+        "Stateid",
+        "compound",
+        "startsCompound",
+        "changesState",
+        "operation",
+        "result",
+        "findOwner",
+        "findClient",
+        "findSession",
+        "now",
+        "inGrace",
+        "dropOpens",
+        "countOpens",
+        "releaseClient",
+        "renew",
+        "expire",
+        "freeRecord",
+        "exchangeId",
+        "createSession",
+        "sessionFlags",
+        "backGranted",
+        "sequenceOp",
+        "remember",
+        "forgetSlot",
+        "recordDeny",
+        "sweepDeny",
+        "recordName",
+        "recordPath",
+        "hasRecord",
+        "writeRecord",
+        "removeRecord",
+        "syncRecords",
+        "purgeRecords",
+        "isCurrent",
+        "resolve",
+        "shareConflict",
+        "readStateid",
+        "stateidOf",
+        "writeStateid",
+        "writeDelegStateid",
+        "lookupDeleg",
+        "lookupOpen",
+        "checkSeqid",
+        "open",
+        "allocOpen",
+        "upgradeOpen",
+        "close",
+        "grantRecalled",
+        "forget",
+        "grant",
+        "lease",
+        "watchInode",
+        "inodeOf",
+        "freeDeleg",
+        "dropDelegs",
+        "delegreturn",
+        "millis",
+        "leaseBroken",
+        "fileChanged",
+        "callRecall",
+        "sendRecalls",
+        "callbackReply",
+        "releaseNameless",
+        "sweepDelegs",
+        "getattr",
+        "accessOp",
+        "readdir",
+        "read",
+        "writeVerf",
+        "writeOp",
+        "commitOp",
+        "copyOp",
+        "copyRange",
+        "hold",
+        "release"
+      ],
+      "totalLines": 285,
+      "hasStructuralAnalysis": true
+    },
+    "src/rpc.zig": {
+      "filePath": "src/rpc.zig",
+      "contentHash": "d1003ed0629e42f1d18440a7da71a9c18d892212dcbd5f2764d0581c9ab31ddd",
+      "functions": [
+        {
+          "name": "readRecord",
+          "owner": "",
+          "params": [
+            "in",
+            "buf"
+          ],
+          "returnType": "Error![]u8",
+          "exported": true,
+          "lineCount": 14
+        },
+        {
+          "name": "writeRecord",
+          "owner": "",
+          "params": [
+            "out",
+            "body"
+          ],
+          "returnType": "!void",
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "parseCall",
+          "owner": "",
+          "params": [
+            "record"
+          ],
+          "returnType": "Error!Call",
+          "exported": true,
+          "lineCount": 13
+        },
+        {
+          "name": "parseCred",
+          "owner": "",
+          "params": [
+            "r"
+          ],
+          "returnType": "Error!Cred",
+          "exported": true,
+          "lineCount": 12
+        },
+        {
+          "name": "accepted",
+          "owner": "",
+          "params": [
+            "w",
+            "xid",
+            "stat"
+          ],
+          "returnType": "Xdr.Error!void",
+          "exported": true,
+          "lineCount": 8
+        },
+        {
+          "name": "denied",
+          "owner": "",
+          "params": [
+            "w",
+            "xid",
+            "stat"
+          ],
+          "returnType": "Xdr.Error!void",
+          "exported": true,
+          "lineCount": 10
+        }
+      ],
+      "classes": [
+        {
+          "name": "MsgType",
+          "methods": [],
+          "properties": [
+            "call",
+            "reply"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "ReplyStat",
+          "methods": [],
+          "properties": [
+            "accepted",
+            "denied"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "AcceptStat",
+          "methods": [],
+          "properties": [
+            "success",
+            "prog_unavail",
+            "prog_mismatch",
+            "proc_unavail",
+            "garbage_args",
+            "system_err"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "RejectStat",
+          "methods": [],
+          "properties": [
+            "rpc_mismatch",
+            "auth_error"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "AuthFlavor",
+          "methods": [],
+          "properties": [
+            "none",
+            "sys",
+            "_"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "Cred",
+          "methods": [],
+          "properties": [
+            "flavor",
+            "uid",
+            "gid",
+            "gids",
+            "machine"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "Call",
+          "methods": [],
+          "properties": [
+            "xid",
+            "prog",
+            "vers",
+            "proc",
+            "cred",
+            "args"
+          ],
+          "exported": true,
+          "lineCount": 9
+        }
+      ],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        }
+      ],
+      "exports": [
+        "version",
+        "MsgType",
+        "ReplyStat",
+        "AcceptStat",
+        "RejectStat",
+        "AuthFlavor",
+        "Cred",
+        "Call",
+        "Error",
+        "readRecord",
+        "writeRecord",
+        "parseCall",
+        "parseCred",
+        "accepted",
+        "denied"
+      ],
+      "totalLines": 105,
+      "hasStructuralAnalysis": true
+    },
+    "src/tests.zig": {
+      "filePath": "src/tests.zig",
+      "contentHash": "53ba57270be58a95ae0be9e907ca10bf308725a8793f1719e8281b4b789efcc1",
+      "functions": [
+        {
+          "name": "testSession",
+          "owner": "",
+          "params": [
+            "server",
+            "sid",
+            "maxops"
+          ],
+          "returnType": "void",
+          "exported": false,
+          "lineCount": 4
+        },
+        {
+          "name": "testConn",
+          "owner": "",
+          "params": [
+            "server"
+          ],
+          "returnType": "Connection",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "testExport",
+          "owner": "",
+          "params": [
+            "dir"
+          ],
+          "returnType": "!Export",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "testCall",
+          "owner": "",
+          "params": [
+            "args"
+          ],
+          "returnType": "Rpc.Call",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "nextSeq",
+          "owner": "",
+          "params": [
+            "server"
+          ],
+          "returnType": "u32",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "test \"a SEQUENCE that is not first gets NFS4ERR_SEQUENCE_POS and stops the compound\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 37
+        },
+        {
+          "name": "test \"a first op that does not start a compound gets NFS4ERR_OP_NOT_IN_SESSION and does not run\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 28
+        },
+        {
+          "name": "test \"more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OPS on the SEQUENCE and nothing runs\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 42
+        },
+        {
+          "name": "test \"a retry of a slot's sequence id with other arguments gets NFS4ERR_SEQ_FALSE_RETRY, an identical one gets the cached reply\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 57
+        },
+        {
+          "name": "test \"READLINK returns the target, LOOKUP refuses to walk through a link\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 73
+        },
+        {
+          "name": "test \"a second OPEN by the same owner shares the slot and bumps seqid, CLOSE releases it once\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 104
+        },
+        {
+          "name": "compoundWithStateid",
+          "owner": "",
+          "params": [
+            "server",
+            "conn",
+            "fh",
+            "op",
+            "boot",
+            "slot",
+            "gen"
+          ],
+          "returnType": "!Nfs4.Status",
+          "exported": false,
+          "lineCount": 26
+        },
+        {
+          "name": "test \"a stateid from another boot, another generation or an empty slot is NFS4ERR_BAD_STATEID; CLOSE frees the slot once\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 28
+        },
+        {
+          "name": "test \"a CREATE_SESSION retried after its session was destroyed gets the first result again (§18.36.4), until a newer one or a restart replaces it\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 56
+        },
+        {
+          "name": "testClient",
+          "owner": "",
+          "params": [
+            "server",
+            "record",
+            "clientid",
+            "idle"
+          ],
+          "returnType": "void",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "compoundSequence",
+          "owner": "",
+          "params": [
+            "server",
+            "conn"
+          ],
+          "returnType": "!u32",
+          "exported": false,
+          "lineCount": 17
+        },
+        {
+          "name": "test \"a client whose lease ran out is courtesy: its open and session stay, and a SEQUENCE renews it\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 24
+        },
+        {
+          "name": "test \"a courtesy client is released after ten leases of silence, and its SEQUENCE is then BADSESSION\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 24
+        },
+        {
+          "name": "test \"a ninth EXCHANGE_ID takes the record of the courtesy client holding the fewest opens, longest idle first\"",
+          "owner": "",
+          "params": [],
+          "exported": false,
+          "lineCount": 27
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        },
+        {
+          "source": "rpc.zig",
+          "specifiers": [
+            "Rpc"
+          ]
+        },
+        {
+          "source": "nfs/protocol.zig",
+          "specifiers": [
+            "Nfs4"
+          ]
+        },
+        {
+          "source": "export.zig",
+          "specifiers": [
+            "Export"
+          ]
+        },
+        {
+          "source": "transport.zig",
+          "specifiers": [
+            "Connection"
+          ]
+        }
+      ],
+      "exports": [],
+      "totalLines": 599,
+      "hasStructuralAnalysis": true
+    },
+    "src/transport.zig": {
+      "filePath": "src/transport.zig",
+      "contentHash": "7d573e5e7c1e65513a3afded153db82aef5963247ae51f2873bdb42de75cdd34",
+      "functions": [
+        {
+          "name": "answer",
+          "owner": "",
+          "params": [
+            "server",
+            "record",
+            "w",
+            "conn"
+          ],
+          "returnType": "!?Nfs4.Trailer",
+          "exported": true,
+          "lineCount": 44
+        },
+        {
+          "name": "init",
+          "owner": "Pool",
+          "params": [
+            "server",
+            "count"
+          ],
+          "returnType": "!*Pool",
+          "exported": false,
+          "lineCount": 10
+        },
+        {
+          "name": "worker",
+          "owner": "Connection",
+          "params": [
+            "c",
+            "id"
+          ],
+          "returnType": "void",
+          "exported": false,
+          "lineCount": 36
+        },
+        {
+          "name": "send",
+          "owner": "Connection",
+          "params": [
+            "c",
+            "body",
+            "room",
+            "trailer"
+          ],
+          "returnType": "!void",
+          "exported": false,
+          "lineCount": 30
+        },
+        {
+          "name": "sendfile",
+          "owner": "Connection",
+          "params": [
+            "c",
+            "t"
+          ],
+          "returnType": "!usize",
+          "exported": false,
+          "lineCount": 18
+        },
+        {
+          "name": "sendfileDarwin",
+          "owner": "Connection",
+          "params": [
+            "c",
+            "mark",
+            "body",
+            "t"
+          ],
+          "returnType": "!usize",
+          "exported": false,
+          "lineCount": 39
+        },
+        {
+          "name": "copy",
+          "owner": "Connection",
+          "params": [
+            "c",
+            "t",
+            "room"
+          ],
+          "returnType": "!usize",
+          "exported": false,
+          "lineCount": 10
+        },
+        {
+          "name": "fail",
+          "owner": "Connection",
+          "params": [
+            "c",
+            "err"
+          ],
+          "returnType": "void",
+          "exported": false,
+          "lineCount": 4
+        },
+        {
+          "name": "connection",
+          "owner": "",
+          "params": [
+            "io",
+            "server",
+            "pool",
+            "stream",
+            "workers"
+          ],
+          "returnType": "void",
+          "exported": true,
+          "lineCount": 24
+        },
+        {
+          "name": "listen",
+          "owner": "",
+          "params": [
+            "addr"
+          ],
+          "returnType": "!Io.net.Server",
+          "exported": true,
+          "lineCount": 22
+        }
+      ],
+      "classes": [
+        {
+          "name": "Pool",
+          "methods": [
+            "init"
+          ],
+          "properties": [
+            "queue",
+            "slots",
+            "slab"
+          ],
+          "exported": true,
+          "lineCount": 16
+        },
+        {
+          "name": "Connection",
+          "methods": [
+            "worker",
+            "send",
+            "sendfile",
+            "sendfileDarwin",
+            "copy",
+            "fail"
+          ],
+          "properties": [
+            "io",
+            "server",
+            "pool",
+            "stream",
+            "reader",
+            "writer",
+            "read_mutex",
+            "write_mutex",
+            "read_buf",
+            "write_buf"
+          ],
+          "exported": true,
+          "lineCount": 172
+        }
+      ],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        },
+        {
+          "source": "builtin",
+          "specifiers": [
+            "builtin"
+          ]
+        },
+        {
+          "source": "xdr.zig",
+          "specifiers": [
+            "Xdr"
+          ]
+        },
+        {
+          "source": "rpc.zig",
+          "specifiers": [
+            "Rpc"
+          ]
+        },
+        {
+          "source": "nfs/protocol.zig",
+          "specifiers": [
+            "Nfs4"
+          ]
+        },
+        {
+          "source": "log.zig",
+          "specifiers": [
+            "log"
+          ]
+        }
+      ],
+      "exports": [
+        "answer",
+        "Pool",
+        "Connection",
+        "connection",
+        "listen"
+      ],
+      "totalLines": 303,
+      "hasStructuralAnalysis": true
+    },
+    "src/xdr.zig": {
+      "filePath": "src/xdr.zig",
+      "contentHash": "dc7fc5dcb51b68143f30b994440968b84b60b6cd3d3f1635dd42d912e7f8a242",
+      "functions": [
+        {
+          "name": "remaining",
+          "owner": "Reader",
+          "params": [
+            "r"
+          ],
+          "returnType": "usize",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "fixed",
+          "owner": "Reader",
+          "params": [
+            "r",
+            "n"
+          ],
+          "returnType": "Error![]const u8",
+          "exported": false,
+          "lineCount": 6
+        },
+        {
+          "name": "word",
+          "owner": "Reader",
+          "params": [
+            "r"
+          ],
+          "returnType": "Error!u32",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "hyper",
+          "owner": "Reader",
+          "params": [
+            "r"
+          ],
+          "returnType": "Error!u64",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "boolean",
+          "owner": "Reader",
+          "params": [
+            "r"
+          ],
+          "returnType": "Error!bool",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "bytes",
+          "owner": "Reader",
+          "params": [
+            "r"
+          ],
+          "returnType": "Error![]const u8",
+          "exported": false,
+          "lineCount": 6
+        },
+        {
+          "name": "written",
+          "owner": "Writer",
+          "params": [
+            "w"
+          ],
+          "returnType": "[]u8",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "fixed",
+          "owner": "Writer",
+          "params": [
+            "w",
+            "data"
+          ],
+          "returnType": "Error!void",
+          "exported": false,
+          "lineCount": 5
+        },
+        {
+          "name": "word",
+          "owner": "Writer",
+          "params": [
+            "w",
+            "v"
+          ],
+          "returnType": "Error!void",
+          "exported": false,
+          "lineCount": 5
+        },
+        {
+          "name": "hyper",
+          "owner": "Writer",
+          "params": [
+            "w",
+            "v"
+          ],
+          "returnType": "Error!void",
+          "exported": false,
+          "lineCount": 5
+        },
+        {
+          "name": "bytes",
+          "owner": "Writer",
+          "params": [
+            "w",
+            "data"
+          ],
+          "returnType": "Error!void",
+          "exported": false,
+          "lineCount": 6
+        },
+        {
+          "name": "room",
+          "owner": "Writer",
+          "params": [
+            "w"
+          ],
+          "returnType": "[]u8",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "advance",
+          "owner": "Writer",
+          "params": [
+            "w",
+            "n"
+          ],
+          "returnType": "Error!void",
+          "exported": false,
+          "lineCount": 5
+        },
+        {
+          "name": "hole",
+          "owner": "Writer",
+          "params": [
+            "w"
+          ],
+          "returnType": "Error!usize",
+          "exported": false,
+          "lineCount": 5
+        },
+        {
+          "name": "patch",
+          "owner": "Writer",
+          "params": [
+            "w",
+            "at",
+            "v"
+          ],
+          "returnType": "void",
+          "exported": false,
+          "lineCount": 3
+        },
+        {
+          "name": "padding",
+          "owner": "",
+          "params": [
+            "len"
+          ],
+          "returnType": "usize",
+          "exported": true,
+          "lineCount": 3
+        }
+      ],
+      "classes": [
+        {
+          "name": "Reader",
+          "methods": [
+            "remaining",
+            "fixed",
+            "word",
+            "hyper",
+            "boolean",
+            "bytes"
+          ],
+          "properties": [
+            "buf",
+            "pos"
+          ],
+          "exported": true,
+          "lineCount": 36
+        },
+        {
+          "name": "Writer",
+          "methods": [
+            "written",
+            "fixed",
+            "word",
+            "hyper",
+            "bytes",
+            "room",
+            "advance",
+            "hole",
+            "patch"
+          ],
+          "properties": [
+            "buf",
+            "pos"
+          ],
+          "exported": true,
+          "lineCount": 57
+        }
+      ],
+      "imports": [
+        {
+          "source": "std",
+          "specifiers": [
+            "std"
+          ]
+        }
+      ],
+      "exports": [
+        "Error",
+        "Reader",
+        "Writer",
+        "padding"
+      ],
+      "totalLines": 103,
+      "hasStructuralAnalysis": true
+    },
+    "tools/README.md": {
+      "filePath": "tools/README.md",
+      "contentHash": "0236c916698215082df4b11e1919eb6b64fb9f8447bbb91bc2ba1dfce50a9d08",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 42,
+      "hasStructuralAnalysis": false
+    },
+    "tools/benchmarks/bench-two.sh": {
+      "filePath": "tools/benchmarks/bench-two.sh",
+      "contentHash": "94b39d80f7e5c955d7b6cd6228c52fce21a107ce90b515402ffd9428f485e65e",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 25,
+      "hasStructuralAnalysis": false
+    },
+    "tools/benchmarks/bench.sh": {
+      "filePath": "tools/benchmarks/bench.sh",
+      "contentHash": "78d22acf1c5ffd3e8e360030458bba7d874e416f0c26e4124b0f994ef5f2b40a",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 25,
+      "hasStructuralAnalysis": false
+    },
+    "tools/benchmarks/bench_streams.sh": {
+      "filePath": "tools/benchmarks/bench_streams.sh",
+      "contentHash": "21f462bf072e359193dbf4ab179fa462c98c4541b701f2e8c4525eb03208cb8d",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 27,
+      "hasStructuralAnalysis": false
+    },
+    "tools/benchmarks/read_counts.sh": {
+      "filePath": "tools/benchmarks/read_counts.sh",
+      "contentHash": "0433c4dcd2c0e53cc3df207a72e3128f78a09223a97e9d293f6bdb8c4ef5c605",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 37,
+      "hasStructuralAnalysis": false
+    },
+    "tools/benchmarks/sfprobe.py": {
+      "filePath": "tools/benchmarks/sfprobe.py",
+      "contentHash": "70929071baa8e2c965da7eabe86c916c99721df3230e2996bde3390ffac9011b",
+      "functions": [
+        {
+          "name": "stat",
+          "params": [],
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "irqs",
+          "params": [],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "softirqs",
+          "params": [],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "txpkts",
+          "params": [],
+          "exported": true,
+          "lineCount": 5
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        },
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "time",
+          "specifiers": [
+            "time"
+          ]
+        },
+        {
+          "source": "resource",
+          "specifiers": [
+            "resource"
+          ]
+        }
+      ],
+      "exports": [
+        "stat",
+        "irqs",
+        "softirqs",
+        "txpkts"
+      ],
+      "totalLines": 44,
+      "hasStructuralAnalysis": true
+    },
+    "tools/benchmarks/sfprobe_basic.py": {
+      "filePath": "tools/benchmarks/sfprobe_basic.py",
+      "contentHash": "05a057df0436c7481a8dad927330c7a3cb49cd63284681e675e742f8ebb19035",
+      "functions": [
+        {
+          "name": "stat",
+          "params": [],
+          "exported": true,
+          "lineCount": 3
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        },
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "time",
+          "specifiers": [
+            "time"
+          ]
+        },
+        {
+          "source": "resource",
+          "specifiers": [
+            "resource"
+          ]
+        }
+      ],
+      "exports": [
+        "stat"
+      ],
+      "totalLines": 21,
+      "hasStructuralAnalysis": true
+    },
+    "tools/delegations/bench-opens.sh": {
+      "filePath": "tools/delegations/bench-opens.sh",
+      "contentHash": "66968b38f424d7d411410377f4a2cda3be8378e85fb2c2a3237d933e1f637d49",
       "functions": [],
       "classes": [],
       "imports": [],
@@ -123,18 +3800,28 @@
       "totalLines": 15,
       "hasStructuralAnalysis": false
     },
-    "edge.sh": {
-      "filePath": "edge.sh",
-      "contentHash": "dde0002068917984a5e4c082ff53a1bbb024bb892a01b86e9249480ba6db09b5",
+    "tools/delegations/bench-recall.sh": {
+      "filePath": "tools/delegations/bench-recall.sh",
+      "contentHash": "e925d4593385b212c02823e49185f057e64c627d438b2a209e708673287f3463",
       "functions": [],
       "classes": [],
       "imports": [],
       "exports": [],
-      "totalLines": 23,
+      "totalLines": 16,
       "hasStructuralAnalysis": false
     },
-    "folder.sh": {
-      "filePath": "folder.sh",
+    "tools/delegations/bench-replace.sh": {
+      "filePath": "tools/delegations/bench-replace.sh",
+      "contentHash": "c6213ea8c92d32b8fd03b4e8df96cfe3f6f541b20969d27ad7f89e2a982cebaf",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 26,
+      "hasStructuralAnalysis": false
+    },
+    "tools/delegations/folder.sh": {
+      "filePath": "tools/delegations/folder.sh",
       "contentHash": "839460e5a25d6241a083feb60e9b64f8070ef5c60b11f471da7b7fdf96e11180",
       "functions": [],
       "classes": [],
@@ -143,18 +3830,8 @@
       "totalLines": 14,
       "hasStructuralAnalysis": false
     },
-    "grace.sh": {
-      "filePath": "grace.sh",
-      "contentHash": "a24025036333677a009f94d46e67639278d54a775ecf1f03cec7e959fd5df8b2",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 17,
-      "hasStructuralAnalysis": false
-    },
-    "hardlink.sh": {
-      "filePath": "hardlink.sh",
+    "tools/delegations/hardlink.sh": {
+      "filePath": "tools/delegations/hardlink.sh",
       "contentHash": "60e0c53b78e665ebb63d0cb39032ddab36c1d135b7434675973ce5ad643f267a",
       "functions": [],
       "classes": [],
@@ -163,8 +3840,273 @@
       "totalLines": 14,
       "hasStructuralAnalysis": false
     },
-    "lease.py": {
-      "filePath": "lease.py",
+    "tools/delegations/nonroot.sh": {
+      "filePath": "tools/delegations/nonroot.sh",
+      "contentHash": "fcef313deaeb7cec4942c70848077c91c0cff97960df481f00518b97ef15a6d7",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 11,
+      "hasStructuralAnalysis": false
+    },
+    "tools/delegations/reader.py": {
+      "filePath": "tools/delegations/reader.py",
+      "contentHash": "97942b5c791184b4bce0c8c230b5d17cdf9d980e223257e7c92152a074810805",
+      "functions": [
+        {
+          "name": "timed",
+          "params": [
+            "f"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "fresh",
+          "params": [],
+          "exported": true,
+          "lineCount": 4
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "time",
+          "specifiers": [
+            "time"
+          ]
+        }
+      ],
+      "exports": [
+        "timed",
+        "fresh"
+      ],
+      "totalLines": 22,
+      "hasStructuralAnalysis": true
+    },
+    "tools/leases/bench-courtesy.sh": {
+      "filePath": "tools/leases/bench-courtesy.sh",
+      "contentHash": "a611b25d102916430f63efc0329b2049307b4e0793b84d333fea02872943cd75",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 22,
+      "hasStructuralAnalysis": false
+    },
+    "tools/leases/bench-pause.sh": {
+      "filePath": "tools/leases/bench-pause.sh",
+      "contentHash": "45098e0ecca60db4d95c8365016beb3faf567f5bd92a323735e9612239ebe5de",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 12,
+      "hasStructuralAnalysis": false
+    },
+    "tools/leases/courtesy.py": {
+      "filePath": "tools/leases/courtesy.py",
+      "contentHash": "5179f35c90802d1586f059033c30ca90330a5b0c69fe22c01efdf9104bb272a4",
+      "functions": [
+        {
+          "name": "word",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "hyper",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "opaque",
+          "params": [
+            "b"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "call",
+          "params": [
+            "args",
+            "proc"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "compound",
+          "params": [
+            "ops",
+            "tag"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "rpc",
+          "params": [
+            "sock",
+            "msg"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "recvn",
+          "params": [
+            "sock",
+            "n"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "reply_body",
+          "params": [
+            "raw"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "results",
+          "params": [
+            "body"
+          ],
+          "exported": true,
+          "lineCount": 17
+        },
+        {
+          "name": "seq",
+          "params": [
+            "sid",
+            "seqid",
+            "slot"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "session_client",
+          "params": [
+            "label"
+          ],
+          "exported": true,
+          "lineCount": 4
+        },
+        {
+          "name": "silent",
+          "params": [
+            "seconds",
+            "keep"
+          ],
+          "exported": true,
+          "lineCount": 6
+        }
+      ],
+      "classes": [
+        {
+          "name": "R",
+          "methods": [
+            "__init__",
+            "word",
+            "hyper",
+            "fixed",
+            "opaque"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "Client",
+          "methods": [
+            "__init__",
+            "exchange",
+            "create",
+            "send",
+            "open",
+            "read"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 27
+        }
+      ],
+      "imports": [
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "struct",
+          "specifiers": [
+            "struct"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        },
+        {
+          "source": "time",
+          "specifiers": [
+            "time"
+          ]
+        }
+      ],
+      "exports": [
+        "word",
+        "hyper",
+        "opaque",
+        "call",
+        "compound",
+        "rpc",
+        "recvn",
+        "R",
+        "reply_body",
+        "results",
+        "seq",
+        "Client",
+        "session_client",
+        "silent"
+      ],
+      "totalLines": 149,
+      "hasStructuralAnalysis": true
+    },
+    "tools/leases/lease.py": {
+      "filePath": "tools/leases/lease.py",
       "contentHash": "488dabd91d2b11e30bd104d25c986c6da23ccf10b6292dd1663a02d53cdafa27",
       "functions": [
         {
@@ -332,18 +4274,8 @@
       "totalLines": 127,
       "hasStructuralAnalysis": true
     },
-    "nonroot.sh": {
-      "filePath": "nonroot.sh",
-      "contentHash": "fcef313deaeb7cec4942c70848077c91c0cff97960df481f00518b97ef15a6d7",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 11,
-      "hasStructuralAnalysis": false
-    },
-    "pause-reader.py": {
-      "filePath": "pause-reader.py",
+    "tools/leases/pause-reader.py": {
+      "filePath": "tools/leases/pause-reader.py",
       "contentHash": "c8ad1aae390e6353991afbdf8907ed3c5da50bbd261f800e92b995bb2a6dbeab",
       "functions": [],
       "classes": [],
@@ -371,26 +4303,78 @@
       "totalLines": 18,
       "hasStructuralAnalysis": true
     },
-    "reader.py": {
-      "filePath": "reader.py",
-      "contentHash": "97942b5c791184b4bce0c8c230b5d17cdf9d980e223257e7c92152a074810805",
+    "tools/protocol/hardlink_fh.py": {
+      "filePath": "tools/protocol/hardlink_fh.py",
+      "contentHash": "dd85551aa313518c29f66e4d101e53763c0b95b915f95bb19691ba0bb102ed36",
       "functions": [
         {
-          "name": "timed",
-          "params": [
-            "f"
-          ],
-          "exported": true,
-          "lineCount": 5
-        },
-        {
-          "name": "fresh",
+          "name": "main",
           "params": [],
           "exported": true,
-          "lineCount": 4
+          "lineCount": 14
         }
       ],
       "classes": [],
+      "imports": [
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "readdir_verifier",
+          "specifiers": [
+            "session"
+          ]
+        },
+        {
+          "source": "two_sequence",
+          "specifiers": [
+            "Client",
+            "name",
+            "opaque",
+            "sequence"
+          ]
+        }
+      ],
+      "exports": [
+        "main"
+      ],
+      "totalLines": 38,
+      "hasStructuralAnalysis": true
+    },
+    "tools/protocol/readdir_verifier.py": {
+      "filePath": "tools/protocol/readdir_verifier.py",
+      "contentHash": "d36082f7bc0dda177e831d32448b6d9b7f1e355fc43c88edf0d0ea74c6dc619d",
+      "functions": [
+        {
+          "name": "session",
+          "params": [
+            "c"
+          ],
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "main",
+          "params": [],
+          "exported": true,
+          "lineCount": 32
+        }
+      ],
+      "classes": [
+        {
+          "name": "Listing",
+          "methods": [
+            "__init__",
+            "readdir"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 18
+        }
+      ],
       "imports": [
         {
           "source": "os",
@@ -409,27 +4393,685 @@
           "specifiers": [
             "time"
           ]
+        },
+        {
+          "source": "two_sequence",
+          "specifiers": [
+            "Client",
+            "channel_attrs",
+            "hyper",
+            "name",
+            "opaque",
+            "sequence",
+            "word"
+          ]
         }
       ],
       "exports": [
-        "timed",
-        "fresh"
+        "session",
+        "Listing",
+        "main"
       ],
-      "totalLines": 22,
+      "totalLines": 92,
       "hasStructuralAnalysis": true
     },
-    "reboot.sh": {
-      "filePath": "reboot.sh",
-      "contentHash": "68ab29214a73e2e1849741abc61701af537da55c20845cc02eafd8b3b821eab4",
+    "tools/protocol/readlink.py": {
+      "filePath": "tools/protocol/readlink.py",
+      "contentHash": "9362c3b93578341a0579773e37a56673e9bfebf7ea2360f6d58c20339ec22383",
+      "functions": [
+        {
+          "name": "main",
+          "params": [],
+          "exported": true,
+          "lineCount": 21
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "readdir_verifier",
+          "specifiers": [
+            "session"
+          ]
+        },
+        {
+          "source": "two_sequence",
+          "specifiers": [
+            "Client",
+            "name",
+            "opaque",
+            "sequence",
+            "word"
+          ]
+        }
+      ],
+      "exports": [
+        "main"
+      ],
+      "totalLines": 48,
+      "hasStructuralAnalysis": true
+    },
+    "tools/protocol/replay.py": {
+      "filePath": "tools/protocol/replay.py",
+      "contentHash": "42b1a4500fff11374a16351319ea26a649d36a1a31cc8156ee89d443e8bd22be",
+      "functions": [
+        {
+          "name": "word",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "hyper",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "opaque",
+          "params": [
+            "b"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "call",
+          "params": [
+            "args",
+            "proc"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "compound",
+          "params": [
+            "ops",
+            "tag"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "rpc",
+          "params": [
+            "sock",
+            "msg"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "recvn",
+          "params": [
+            "sock",
+            "n"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "reply_body",
+          "params": [
+            "raw"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "results",
+          "params": [
+            "body"
+          ],
+          "exported": true,
+          "lineCount": 16
+        },
+        {
+          "name": "seq",
+          "params": [
+            "sid",
+            "seqid",
+            "slot",
+            "high",
+            "cachethis"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "getattr_",
+          "params": [
+            "mask"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "show",
+          "params": [
+            "label",
+            "body"
+          ],
+          "exported": true,
+          "lineCount": 4
+        }
+      ],
+      "classes": [
+        {
+          "name": "R",
+          "methods": [
+            "__init__",
+            "word",
+            "hyper",
+            "fixed",
+            "opaque"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 10
+        }
+      ],
+      "imports": [
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "struct",
+          "specifiers": [
+            "struct"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        }
+      ],
+      "exports": [
+        "word",
+        "hyper",
+        "opaque",
+        "call",
+        "compound",
+        "rpc",
+        "recvn",
+        "R",
+        "reply_body",
+        "results",
+        "seq",
+        "getattr_",
+        "show"
+      ],
+      "totalLines": 115,
+      "hasStructuralAnalysis": true
+    },
+    "tools/protocol/sessions.py": {
+      "filePath": "tools/protocol/sessions.py",
+      "contentHash": "1637c3c3a36c58402479239364482de04536bc73b33563b49e26f5f398aee2ff",
+      "functions": [
+        {
+          "name": "word",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "hyper",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "opaque",
+          "params": [
+            "b"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "call",
+          "params": [
+            "args",
+            "proc"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "compound",
+          "params": [
+            "ops",
+            "tag"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "rpc",
+          "params": [
+            "sock",
+            "msg"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "recvn",
+          "params": [
+            "sock",
+            "n"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "reply_body",
+          "params": [
+            "raw"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "results",
+          "params": [
+            "body"
+          ],
+          "exported": true,
+          "lineCount": 16
+        },
+        {
+          "name": "seq",
+          "params": [
+            "sid",
+            "seqid",
+            "slot",
+            "high",
+            "cachethis"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "getattr_",
+          "params": [
+            "mask"
+          ],
+          "exported": true,
+          "lineCount": 1
+        },
+        {
+          "name": "exchange",
+          "params": [
+            "sock",
+            "verifier",
+            "owner"
+          ],
+          "exported": true,
+          "lineCount": 6
+        },
+        {
+          "name": "create",
+          "params": [
+            "sock",
+            "clientid",
+            "seq"
+          ],
+          "exported": true,
+          "lineCount": 5
+        },
+        {
+          "name": "create_body",
+          "params": [
+            "sock",
+            "clientid",
+            "seq"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "destroy_session",
+          "params": [
+            "sock",
+            "sid"
+          ],
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "ping",
+          "params": [
+            "sock",
+            "sid",
+            "seqid",
+            "slot"
+          ],
+          "exported": true,
+          "lineCount": 3
+        },
+        {
+          "name": "destroy_clientid",
+          "params": [
+            "sock",
+            "clientid"
+          ],
+          "exported": true,
+          "lineCount": 3
+        }
+      ],
+      "classes": [
+        {
+          "name": "R",
+          "methods": [
+            "__init__",
+            "word",
+            "hyper",
+            "fixed",
+            "opaque"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 10
+        }
+      ],
+      "imports": [
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "struct",
+          "specifiers": [
+            "struct"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "os",
+          "specifiers": [
+            "os"
+          ]
+        }
+      ],
+      "exports": [
+        "word",
+        "hyper",
+        "opaque",
+        "call",
+        "compound",
+        "rpc",
+        "recvn",
+        "R",
+        "reply_body",
+        "results",
+        "seq",
+        "getattr_",
+        "exchange",
+        "create",
+        "create_body",
+        "destroy_session",
+        "ping",
+        "destroy_clientid"
+      ],
+      "totalLines": 148,
+      "hasStructuralAnalysis": true
+    },
+    "tools/protocol/too_many_ops.py": {
+      "filePath": "tools/protocol/too_many_ops.py",
+      "contentHash": "51edb3fd54a25c34f69fc4a3895ae055251e7ae0c71681ba5736bf4b1be6d5c3",
+      "functions": [
+        {
+          "name": "session",
+          "params": [
+            "c"
+          ],
+          "exported": true,
+          "lineCount": 10
+        },
+        {
+          "name": "attempt",
+          "params": [
+            "c",
+            "sessionid",
+            "seq",
+            "nops"
+          ],
+          "exported": true,
+          "lineCount": 7
+        },
+        {
+          "name": "main",
+          "params": [],
+          "exported": true,
+          "lineCount": 11
+        }
+      ],
+      "classes": [],
+      "imports": [
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        },
+        {
+          "source": "two_sequence",
+          "specifiers": [
+            "Client",
+            "STATUS",
+            "OP",
+            "channel_attrs",
+            "hyper",
+            "name",
+            "opaque",
+            "sequence",
+            "word"
+          ]
+        }
+      ],
+      "exports": [
+        "session",
+        "attempt",
+        "main"
+      ],
+      "totalLines": 57,
+      "hasStructuralAnalysis": true
+    },
+    "tools/protocol/two_sequence.py": {
+      "filePath": "tools/protocol/two_sequence.py",
+      "contentHash": "8ceaddc060dd735bdb43449995823adf571587c720e869d06d19a2a3c1685c5e",
+      "functions": [
+        {
+          "name": "word",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "hyper",
+          "params": [
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "opaque",
+          "params": [
+            "b"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "sequence",
+          "params": [
+            "sessionid",
+            "seq"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "channel_attrs",
+          "params": [],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "name",
+          "params": [
+            "table",
+            "v"
+          ],
+          "exported": true,
+          "lineCount": 2
+        },
+        {
+          "name": "main",
+          "params": [],
+          "exported": true,
+          "lineCount": 26
+        }
+      ],
+      "classes": [
+        {
+          "name": "Reader",
+          "methods": [
+            "__init__",
+            "fixed",
+            "word",
+            "hyper",
+            "bytes"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 22
+        },
+        {
+          "name": "Client",
+          "methods": [
+            "__init__",
+            "recv_exact",
+            "compound"
+          ],
+          "properties": [],
+          "exported": true,
+          "lineCount": 49
+        }
+      ],
+      "imports": [
+        {
+          "source": "socket",
+          "specifiers": [
+            "socket"
+          ]
+        },
+        {
+          "source": "struct",
+          "specifiers": [
+            "struct"
+          ]
+        },
+        {
+          "source": "sys",
+          "specifiers": [
+            "sys"
+          ]
+        }
+      ],
+      "exports": [
+        "word",
+        "hyper",
+        "opaque",
+        "Reader",
+        "Client",
+        "sequence",
+        "channel_attrs",
+        "name",
+        "main"
+      ],
+      "totalLines": 150,
+      "hasStructuralAnalysis": true
+    },
+    "tools/recovery/deny.sh": {
+      "filePath": "tools/recovery/deny.sh",
+      "contentHash": "3ca86462f755cb79ede72c6445223dbcc7ea1de34b4ce39df2ffe1a1d3a369d8",
       "functions": [],
       "classes": [],
       "imports": [],
       "exports": [],
-      "totalLines": 28,
+      "totalLines": 16,
       "hasStructuralAnalysis": false
     },
-    "reclaim.py": {
-      "filePath": "reclaim.py",
+    "tools/recovery/edge.sh": {
+      "filePath": "tools/recovery/edge.sh",
+      "contentHash": "34ef958824a374ea88dd7c1a7e98dcd2b8bf44466e96cb83777870e4eae65d39",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 24,
+      "hasStructuralAnalysis": false
+    },
+    "tools/recovery/grace.sh": {
+      "filePath": "tools/recovery/grace.sh",
+      "contentHash": "3eee638a39200b9f5bab3c1e925e1ee8c2637e4bd71336b8b6fe3699256b8597",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 18,
+      "hasStructuralAnalysis": false
+    },
+    "tools/recovery/reboot.sh": {
+      "filePath": "tools/recovery/reboot.sh",
+      "contentHash": "31f575fa30e773a2dd8e2d6036bda48c415c6d6c9cab883286d71d1fd00e6e7c",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 29,
+      "hasStructuralAnalysis": false
+    },
+    "tools/recovery/reclaim.py": {
+      "filePath": "tools/recovery/reclaim.py",
       "contentHash": "4fd962e5d4b16d488b61dc1e0c9c30adb0cd14d0392dd5ea44090e3f3735fab1",
       "functions": [
         {
@@ -610,8 +5252,8 @@
       "totalLines": 149,
       "hasStructuralAnalysis": true
     },
-    "records.py": {
-      "filePath": "records.py",
+    "tools/recovery/records.py": {
+      "filePath": "tools/recovery/records.py",
       "contentHash": "e69d5644eb8574220342a587184eac9a4d2d7a68e6c456b613d66aa7d2593659",
       "functions": [
         {
@@ -863,177 +5505,8 @@
       "totalLines": 187,
       "hasStructuralAnalysis": true
     },
-    "replay.py": {
-      "filePath": "replay.py",
-      "contentHash": "42b1a4500fff11374a16351319ea26a649d36a1a31cc8156ee89d443e8bd22be",
-      "functions": [
-        {
-          "name": "word",
-          "params": [
-            "v"
-          ],
-          "exported": true,
-          "lineCount": 1
-        },
-        {
-          "name": "hyper",
-          "params": [
-            "v"
-          ],
-          "exported": true,
-          "lineCount": 1
-        },
-        {
-          "name": "opaque",
-          "params": [
-            "b"
-          ],
-          "exported": true,
-          "lineCount": 1
-        },
-        {
-          "name": "call",
-          "params": [
-            "args",
-            "proc"
-          ],
-          "exported": true,
-          "lineCount": 5
-        },
-        {
-          "name": "compound",
-          "params": [
-            "ops",
-            "tag"
-          ],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "rpc",
-          "params": [
-            "sock",
-            "msg"
-          ],
-          "exported": true,
-          "lineCount": 5
-        },
-        {
-          "name": "recvn",
-          "params": [
-            "sock",
-            "n"
-          ],
-          "exported": true,
-          "lineCount": 7
-        },
-        {
-          "name": "reply_body",
-          "params": [
-            "raw"
-          ],
-          "exported": true,
-          "lineCount": 7
-        },
-        {
-          "name": "results",
-          "params": [
-            "body"
-          ],
-          "exported": true,
-          "lineCount": 16
-        },
-        {
-          "name": "seq",
-          "params": [
-            "sid",
-            "seqid",
-            "slot",
-            "high",
-            "cachethis"
-          ],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "getattr_",
-          "params": [
-            "mask"
-          ],
-          "exported": true,
-          "lineCount": 1
-        },
-        {
-          "name": "show",
-          "params": [
-            "label",
-            "body"
-          ],
-          "exported": true,
-          "lineCount": 4
-        }
-      ],
-      "classes": [
-        {
-          "name": "R",
-          "methods": [
-            "__init__",
-            "word",
-            "hyper",
-            "fixed",
-            "opaque"
-          ],
-          "properties": [],
-          "exported": true,
-          "lineCount": 10
-        }
-      ],
-      "imports": [
-        {
-          "source": "socket",
-          "specifiers": [
-            "socket"
-          ]
-        },
-        {
-          "source": "struct",
-          "specifiers": [
-            "struct"
-          ]
-        },
-        {
-          "source": "sys",
-          "specifiers": [
-            "sys"
-          ]
-        },
-        {
-          "source": "os",
-          "specifiers": [
-            "os"
-          ]
-        }
-      ],
-      "exports": [
-        "word",
-        "hyper",
-        "opaque",
-        "call",
-        "compound",
-        "rpc",
-        "recvn",
-        "R",
-        "reply_body",
-        "results",
-        "seq",
-        "getattr_",
-        "show"
-      ],
-      "totalLines": 115,
-      "hasStructuralAnalysis": true
-    },
-    "restart.sh": {
-      "filePath": "restart.sh",
+    "tools/recovery/restart.sh": {
+      "filePath": "tools/recovery/restart.sh",
       "contentHash": "db26e2dc3dd4c7acef71f15f32ab2348528b5969e9729983e8a86e36eb54547d",
       "functions": [],
       "classes": [],
@@ -1042,3307 +5515,8 @@
       "totalLines": 21,
       "hasStructuralAnalysis": false
     },
-    "sessions.py": {
-      "filePath": "sessions.py",
-      "contentHash": "bc483dad1edff55b58d24c3276fe7c27ab5ec597186d2d3db0f130d36ad95c1b",
-      "functions": [
-        {
-          "name": "word",
-          "params": [
-            "v"
-          ],
-          "exported": true,
-          "lineCount": 1
-        },
-        {
-          "name": "hyper",
-          "params": [
-            "v"
-          ],
-          "exported": true,
-          "lineCount": 1
-        },
-        {
-          "name": "opaque",
-          "params": [
-            "b"
-          ],
-          "exported": true,
-          "lineCount": 1
-        },
-        {
-          "name": "call",
-          "params": [
-            "args",
-            "proc"
-          ],
-          "exported": true,
-          "lineCount": 5
-        },
-        {
-          "name": "compound",
-          "params": [
-            "ops",
-            "tag"
-          ],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "rpc",
-          "params": [
-            "sock",
-            "msg"
-          ],
-          "exported": true,
-          "lineCount": 5
-        },
-        {
-          "name": "recvn",
-          "params": [
-            "sock",
-            "n"
-          ],
-          "exported": true,
-          "lineCount": 7
-        },
-        {
-          "name": "reply_body",
-          "params": [
-            "raw"
-          ],
-          "exported": true,
-          "lineCount": 7
-        },
-        {
-          "name": "results",
-          "params": [
-            "body"
-          ],
-          "exported": true,
-          "lineCount": 16
-        },
-        {
-          "name": "seq",
-          "params": [
-            "sid",
-            "seqid",
-            "slot",
-            "high",
-            "cachethis"
-          ],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "getattr_",
-          "params": [
-            "mask"
-          ],
-          "exported": true,
-          "lineCount": 1
-        },
-        {
-          "name": "exchange",
-          "params": [
-            "sock",
-            "verifier",
-            "owner"
-          ],
-          "exported": true,
-          "lineCount": 6
-        },
-        {
-          "name": "create",
-          "params": [
-            "sock",
-            "clientid",
-            "seq"
-          ],
-          "exported": true,
-          "lineCount": 5
-        },
-        {
-          "name": "ping",
-          "params": [
-            "sock",
-            "sid",
-            "seqid",
-            "slot"
-          ],
-          "exported": true,
-          "lineCount": 3
-        },
-        {
-          "name": "destroy_clientid",
-          "params": [
-            "sock",
-            "clientid"
-          ],
-          "exported": true,
-          "lineCount": 3
-        }
-      ],
-      "classes": [
-        {
-          "name": "R",
-          "methods": [
-            "__init__",
-            "word",
-            "hyper",
-            "fixed",
-            "opaque"
-          ],
-          "properties": [],
-          "exported": true,
-          "lineCount": 10
-        }
-      ],
-      "imports": [
-        {
-          "source": "socket",
-          "specifiers": [
-            "socket"
-          ]
-        },
-        {
-          "source": "struct",
-          "specifiers": [
-            "struct"
-          ]
-        },
-        {
-          "source": "sys",
-          "specifiers": [
-            "sys"
-          ]
-        },
-        {
-          "source": "os",
-          "specifiers": [
-            "os"
-          ]
-        }
-      ],
-      "exports": [
-        "word",
-        "hyper",
-        "opaque",
-        "call",
-        "compound",
-        "rpc",
-        "recvn",
-        "R",
-        "reply_body",
-        "results",
-        "seq",
-        "getattr_",
-        "exchange",
-        "create",
-        "ping",
-        "destroy_clientid"
-      ],
-      "totalLines": 115,
-      "hasStructuralAnalysis": true
-    },
-    "sfprobe.py": {
-      "filePath": "sfprobe.py",
-      "contentHash": "05a057df0436c7481a8dad927330c7a3cb49cd63284681e675e742f8ebb19035",
-      "functions": [
-        {
-          "name": "stat",
-          "params": [],
-          "exported": true,
-          "lineCount": 3
-        }
-      ],
-      "classes": [],
-      "imports": [
-        {
-          "source": "os",
-          "specifiers": [
-            "os"
-          ]
-        },
-        {
-          "source": "socket",
-          "specifiers": [
-            "socket"
-          ]
-        },
-        {
-          "source": "sys",
-          "specifiers": [
-            "sys"
-          ]
-        },
-        {
-          "source": "time",
-          "specifiers": [
-            "time"
-          ]
-        },
-        {
-          "source": "resource",
-          "specifiers": [
-            "resource"
-          ]
-        }
-      ],
-      "exports": [
-        "stat"
-      ],
-      "totalLines": 21,
-      "hasStructuralAnalysis": true
-    },
-    "src/main.zig": {
-      "filePath": "src/main.zig",
-      "contentHash": "d3345983784d0b39aeb5d3f0dd398a1fb042501e237fc7af4200be69924efd7d",
-      "functions": [
-        {
-          "name": "remaining",
-          "owner": "Xdr.Reader",
-          "params": [
-            "r"
-          ],
-          "returnType": "usize",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "fixed",
-          "owner": "Xdr.Reader",
-          "params": [
-            "r",
-            "n"
-          ],
-          "returnType": "Error![]const u8",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "word",
-          "owner": "Xdr.Reader",
-          "params": [
-            "r"
-          ],
-          "returnType": "Error!u32",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "hyper",
-          "owner": "Xdr.Reader",
-          "params": [
-            "r"
-          ],
-          "returnType": "Error!u64",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "boolean",
-          "owner": "Xdr.Reader",
-          "params": [
-            "r"
-          ],
-          "returnType": "Error!bool",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "bytes",
-          "owner": "Xdr.Reader",
-          "params": [
-            "r"
-          ],
-          "returnType": "Error![]const u8",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "written",
-          "owner": "Xdr.Writer",
-          "params": [
-            "w"
-          ],
-          "returnType": "[]u8",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "fixed",
-          "owner": "Xdr.Writer",
-          "params": [
-            "w",
-            "data"
-          ],
-          "returnType": "Error!void",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "word",
-          "owner": "Xdr.Writer",
-          "params": [
-            "w",
-            "v"
-          ],
-          "returnType": "Error!void",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "hyper",
-          "owner": "Xdr.Writer",
-          "params": [
-            "w",
-            "v"
-          ],
-          "returnType": "Error!void",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "bytes",
-          "owner": "Xdr.Writer",
-          "params": [
-            "w",
-            "data"
-          ],
-          "returnType": "Error!void",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "room",
-          "owner": "Xdr.Writer",
-          "params": [
-            "w"
-          ],
-          "returnType": "[]u8",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "advance",
-          "owner": "Xdr.Writer",
-          "params": [
-            "w",
-            "n"
-          ],
-          "returnType": "Error!void",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "hole",
-          "owner": "Xdr.Writer",
-          "params": [
-            "w"
-          ],
-          "returnType": "Error!usize",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "patch",
-          "owner": "Xdr.Writer",
-          "params": [
-            "w",
-            "at",
-            "v"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "padding",
-          "owner": "Xdr",
-          "params": [
-            "len"
-          ],
-          "returnType": "usize",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "readRecord",
-          "owner": "Rpc",
-          "params": [
-            "in",
-            "buf"
-          ],
-          "returnType": "Error![]u8",
-          "exported": false,
-          "lineCount": 14
-        },
-        {
-          "name": "writeRecord",
-          "owner": "Rpc",
-          "params": [
-            "out",
-            "body"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 7
-        },
-        {
-          "name": "parseCall",
-          "owner": "Rpc",
-          "params": [
-            "record"
-          ],
-          "returnType": "Error!Call",
-          "exported": false,
-          "lineCount": 13
-        },
-        {
-          "name": "parseCred",
-          "owner": "Rpc",
-          "params": [
-            "r"
-          ],
-          "returnType": "Error!Cred",
-          "exported": false,
-          "lineCount": 12
-        },
-        {
-          "name": "accepted",
-          "owner": "Rpc",
-          "params": [
-            "w",
-            "xid",
-            "stat"
-          ],
-          "returnType": "Xdr.Error!void",
-          "exported": false,
-          "lineCount": 8
-        },
-        {
-          "name": "denied",
-          "owner": "Rpc",
-          "params": [
-            "w",
-            "xid",
-            "stat"
-          ],
-          "returnType": "Xdr.Error!void",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "read",
-          "owner": "Nfs4.ChannelAttrs",
-          "params": [
-            "r"
-          ],
-          "returnType": "!ChannelAttrs",
-          "exported": false,
-          "lineCount": 13
-        },
-        {
-          "name": "write",
-          "owner": "Nfs4.ChannelAttrs",
-          "params": [
-            "a",
-            "w"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 12
-        },
-        {
-          "name": "ownedBy",
-          "owner": "Nfs4.Server.Client",
-          "params": [
-            "c",
-            "owner"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "isCurrent",
-          "owner": "Nfs4.Server",
-          "params": [
-            "sid"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "resolve",
-          "owner": "Nfs4.Server",
-          "params": [
-            "sid",
-            "seq"
-          ],
-          "returnType": "?Stateid",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "compound",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "call",
-            "w",
-            "conn"
-          ],
-          "returnType": "!?Trailer",
-          "exported": false,
-          "lineCount": 60
-        },
-        {
-          "name": "startsCompound",
-          "owner": "Nfs4.Server",
-          "params": [
-            "op"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "changesState",
-          "owner": "Nfs4.Server",
-          "params": [
-            "op"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "operation",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "op",
-            "r",
-            "w",
-            "current",
-            "saved",
-            "seq"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 234
-        },
-        {
-          "name": "result",
-          "owner": "Nfs4.Server",
-          "params": [
-            "w",
-            "op",
-            "status"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "findOwner",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "owner"
-          ],
-          "returnType": "?*Client",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "findClient",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "clientid"
-          ],
-          "returnType": "?*Client",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "findSession",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "sessionid"
-          ],
-          "returnType": "?*Client",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "shareConflict",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "fh",
-            "access",
-            "deny",
-            "clientid"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 12
-        },
-        {
-          "name": "grantRecalled",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "fh",
-            "seq"
-          ],
-          "returnType": "?usize",
-          "exported": false,
-          "lineCount": 11
-        },
-        {
-          "name": "recordDeny",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 14
-        },
-        {
-          "name": "sweepDeny",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 7
-        },
-        {
-          "name": "recordName",
-          "owner": "Nfs4.Server",
-          "params": [
-            "owner"
-          ],
-          "returnType": "[32]u8",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "recordPath",
-          "owner": "Nfs4.Server",
-          "params": [
-            "buf",
-            "owner"
-          ],
-          "returnType": "[]const u8",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "hasRecord",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "owner"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "writeRecord",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "owner"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "removeRecord",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "owner",
-            "why"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "syncRecords",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "purgeRecords",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 25
-        },
-        {
-          "name": "now",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "i64",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "inGrace",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "expire",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "u32",
-          "exported": false,
-          "lineCount": 22
-        },
-        {
-          "name": "exchangeId",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 77
-        },
-        {
-          "name": "createSession",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "conn"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 81
-        },
-        {
-          "name": "sessionFlags",
-          "owner": "Nfs4.Server",
-          "params": [
-            "asked"
-          ],
-          "returnType": "u32",
-          "exported": false,
-          "lineCount": 4
-        },
-        {
-          "name": "backGranted",
-          "owner": "Nfs4.Server",
-          "params": [
-            "asked"
-          ],
-          "returnType": "ChannelAttrs",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "getattr",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 12
-        },
-        {
-          "name": "accessOp",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 16
-        },
-        {
-          "name": "readdir",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 80
-        },
-        {
-          "name": "readStateid",
-          "owner": "Nfs4.Server",
-          "params": [
-            "r"
-          ],
-          "returnType": "!Stateid",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "stateidOf",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "slot"
-          ],
-          "returnType": "Stateid",
-          "exported": false,
-          "lineCount": 7
-        },
-        {
-          "name": "writeStateid",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "w",
-            "slot"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "writeDelegStateid",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "w",
-            "i"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "lookupDeleg",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "sid",
-            "fh",
-            "clientid"
-          ],
-          "returnType": "?usize",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "lookupOpen",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "sid",
-            "fh",
-            "clientid"
-          ],
-          "returnType": "?usize",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "checkSeqid",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "sid",
-            "slot"
-          ],
-          "returnType": "Status",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "open",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current",
-            "seq"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 171
-        },
-        {
-          "name": "forget",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "conn"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 7
-        },
-        {
-          "name": "grant",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "fh",
-            "want",
-            "seq"
-          ],
-          "returnType": "?usize",
-          "exported": false,
-          "lineCount": 41
-        },
-        {
-          "name": "lease",
-          "owner": "Nfs4.Server",
-          "params": [
-            "file"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "watchInode",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "file"
-          ],
-          "returnType": "?i32",
-          "exported": false,
-          "lineCount": 8
-        },
-        {
-          "name": "inodeOf",
-          "owner": "Nfs4.Server",
-          "params": [
-            "file"
-          ],
-          "returnType": "?struct { ino: u64, ctime: Export.Stat.Time }",
-          "exported": false,
-          "lineCount": 9
-        },
-        {
-          "name": "freeDeleg",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "i"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "dropDelegs",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "clientid",
-            "why"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 8
-        },
-        {
-          "name": "delegreturn",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current",
-            "seq"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 15
-        },
-        {
-          "name": "millis",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "i64",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "leaseBroken",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "fd"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 12
-        },
-        {
-          "name": "fileChanged",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "wd",
-            "what"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 11
-        },
-        {
-          "name": "callRecall",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "session",
-            "d",
-            "i"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 46
-        },
-        {
-          "name": "sendRecalls",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "clientid"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 21
-        },
-        {
-          "name": "callbackReply",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "conn",
-            "record"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 30
-        },
-        {
-          "name": "releaseNameless",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "clientid"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "sweepDelegs",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 19
-        },
-        {
-          "name": "allocOpen",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "fh",
-            "access",
-            "deny",
-            "clientid",
-            "owner"
-          ],
-          "returnType": "?usize",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "upgradeOpen",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "fh",
-            "access",
-            "deny",
-            "clientid",
-            "owner"
-          ],
-          "returnType": "?usize",
-          "exported": false,
-          "lineCount": 11
-        },
-        {
-          "name": "close",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current",
-            "seq"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 26
-        },
-        {
-          "name": "read",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current",
-            "seq"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 70
-        },
-        {
-          "name": "writeVerf",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "[8]u8",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "writeOp",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current",
-            "seq"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 37
-        },
-        {
-          "name": "commitOp",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 18
-        },
-        {
-          "name": "copyOp",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "current",
-            "saved",
-            "seq"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 67
-        },
-        {
-          "name": "copyRange",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "in",
-            "out",
-            "src_off",
-            "dst_off",
-            "count"
-          ],
-          "returnType": "!u64",
-          "exported": false,
-          "lineCount": 38
-        },
-        {
-          "name": "sequenceOp",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "r",
-            "w",
-            "seq",
-            "position",
-            "nops"
-          ],
-          "returnType": "!Status",
-          "exported": false,
-          "lineCount": 72
-        },
-        {
-          "name": "remember",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "sessionid",
-            "slotid",
-            "seq",
-            "body"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 18
-        },
-        {
-          "name": "forgetSlot",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s",
-            "sessionid",
-            "slotid"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 9
-        },
-        {
-          "name": "hold",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "release",
-          "owner": "Nfs4.Server",
-          "params": [
-            "s"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "wire",
-          "owner": "Export.Fh",
-          "params": [
-            "fh"
-          ],
-          "returnType": "[]const u8",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "label",
-          "owner": "Export.Fh",
-          "params": [
-            "fh"
-          ],
-          "returnType": "[]const u8",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "eql",
-          "owner": "Export.Fh",
-          "params": [
-            "a",
-            "b"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "setLabel",
-          "owner": "Export.Fh",
-          "params": [
-            "fh",
-            "dir",
-            "name"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "validName",
-          "owner": "Export",
-          "params": [
-            "name"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "sign",
-          "owner": "Export",
-          "params": [
-            "e",
-            "kind",
-            "fid"
-          ],
-          "returnType": "Fh",
-          "exported": false,
-          "lineCount": 7
-        },
-        {
-          "name": "decode",
-          "owner": "Export",
-          "params": [
-            "e",
-            "raw"
-          ],
-          "returnType": "error{ BadHandle, Forged }!Fh",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "check",
-          "owner": "Export",
-          "params": [
-            "errno"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 14
-        },
-        {
-          "name": "handleAt",
-          "owner": "Export",
-          "params": [
-            "e",
-            "dirfd",
-            "name"
-          ],
-          "returnType": "!Fh",
-          "exported": false,
-          "lineCount": 17
-        },
-        {
-          "name": "fsgetpath",
-          "owner": "Export",
-          "params": [
-            "buf",
-            "size",
-            "fsid",
-            "obj_id"
-          ],
-          "returnType": "isize",
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "resolve",
-          "owner": "Export",
-          "params": [
-            "e",
-            "fh",
-            "how"
-          ],
-          "returnType": "!i32",
-          "exported": false,
-          "lineCount": 30
-        },
-        {
-          "name": "close",
-          "owner": "Export",
-          "params": [
-            "fd"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "readlink",
-          "owner": "Export",
-          "params": [
-            "e",
-            "fh",
-            "buf"
-          ],
-          "returnType": "error{ NameTooLong, NoEnt, Access, Inval, Io, Stale }![]const u8",
-          "exported": false,
-          "lineCount": 28
-        },
-        {
-          "name": "pathOf",
-          "owner": "Export",
-          "params": [
-            "fd",
-            "buf"
-          ],
-          "returnType": "?[]const u8",
-          "exported": false,
-          "lineCount": 11
-        },
-        {
-          "name": "below",
-          "owner": "Export",
-          "params": [
-            "e",
-            "path"
-          ],
-          "returnType": "?[]const u8",
-          "exported": false,
-          "lineCount": 7
-        },
-        {
-          "name": "describe",
-          "owner": "Export",
-          "params": [
-            "e",
-            "fh",
-            "fd",
-            "ino"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "init",
-          "owner": "Export",
-          "params": [
-            "dir",
-            "name",
-            "key"
-          ],
-          "returnType": "!Export",
-          "exported": false,
-          "lineCount": 15
-        },
-        {
-          "name": "fstatfs",
-          "owner": "Export",
-          "params": [
-            "fd",
-            "buf"
-          ],
-          "returnType": "c_int",
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "child",
-          "owner": "Export",
-          "params": [
-            "e",
-            "dir",
-            "name"
-          ],
-          "returnType": "!Fh",
-          "exported": false,
-          "lineCount": 12
-        },
-        {
-          "name": "parent",
-          "owner": "Export",
-          "params": [
-            "e",
-            "fh"
-          ],
-          "returnType": "!?Fh",
-          "exported": false,
-          "lineCount": 20
-        },
-        {
-          "name": "find",
-          "owner": "Export",
-          "params": [
-            "e",
-            "fh"
-          ],
-          "returnType": "!Stat",
-          "exported": false,
-          "lineCount": 8
-        },
-        {
-          "name": "change",
-          "owner": "Export.Stat",
-          "params": [
-            "st"
-          ],
-          "returnType": "u64",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "stat",
-          "owner": "Export",
-          "params": [
-            "e",
-            "io",
-            "fh"
-          ],
-          "returnType": "!Stat",
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "statAt",
-          "owner": "Export",
-          "params": [
-            "dirfd",
-            "name"
-          ],
-          "returnType": "!Stat",
-          "exported": false,
-          "lineCount": 28
-        },
-        {
-          "name": "time",
-          "owner": "Export",
-          "params": [
-            "ts"
-          ],
-          "returnType": "Stat.Time",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "openFile",
-          "owner": "Export",
-          "params": [
-            "e",
-            "io",
-            "fh"
-          ],
-          "returnType": "!Io.File",
-          "exported": false,
-          "lineCount": 4
-        },
-        {
-          "name": "openWrite",
-          "owner": "Export",
-          "params": [
-            "e",
-            "io",
-            "fh"
-          ],
-          "returnType": "!Io.File",
-          "exported": false,
-          "lineCount": 4
-        },
-        {
-          "name": "createChild",
-          "owner": "Export",
-          "params": [
-            "e",
-            "dir",
-            "name",
-            "exclusive"
-          ],
-          "returnType": "!Fh",
-          "exported": false,
-          "lineCount": 21
-        },
-        {
-          "name": "open",
-          "owner": "Export",
-          "params": [
-            "e",
-            "io",
-            "fh"
-          ],
-          "returnType": "!Io.Dir",
-          "exported": false,
-          "lineCount": 4
-        },
-        {
-          "name": "loadKey",
-          "owner": "",
-          "params": [
-            "io"
-          ],
-          "returnType": "![16]u8",
-          "exported": false,
-          "lineCount": 14
-        },
-        {
-          "name": "denyRecorded",
-          "owner": "",
-          "params": [
-            "io"
-          ],
-          "returnType": "!?u32",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "countRecords",
-          "owner": "",
-          "params": [
-            "io"
-          ],
-          "returnType": "!u32",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "has",
-          "owner": "Attrs.Bitmap",
-          "params": [
-            "b",
-            "bit"
-          ],
-          "returnType": "bool",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "set",
-          "owner": "Attrs.Bitmap",
-          "params": [
-            "b",
-            "bit"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "count",
-          "owner": "Attrs.Bitmap",
-          "params": [
-            "b"
-          ],
-          "returnType": "u32",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "write",
-          "owner": "Attrs.Bitmap",
-          "params": [
-            "b",
-            "w"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 4
-        },
-        {
-          "name": "readBitmap",
-          "owner": "Attrs",
-          "params": [
-            "r"
-          ],
-          "returnType": "!Bitmap",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "write",
-          "owner": "Attrs",
-          "params": [
-            "w",
-            "requested",
-            "fh",
-            "st",
-            "limits"
-          ],
-          "returnType": "!u32",
-          "exported": false,
-          "lineCount": 15
-        },
-        {
-          "name": "writeError",
-          "owner": "Attrs",
-          "params": [
-            "w",
-            "status"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 8
-        },
-        {
-          "name": "value",
-          "owner": "Attrs",
-          "params": [
-            "v",
-            "bit",
-            "fh",
-            "st",
-            "limits"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 52
-        },
-        {
-          "name": "nfstime",
-          "owner": "Attrs",
-          "params": [
-            "v",
-            "t"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 4
-        },
-        {
-          "name": "numeric",
-          "owner": "Attrs",
-          "params": [
-            "id"
-          ],
-          "returnType": "![]const u8",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "log",
-          "owner": "",
-          "params": [
-            "fmt",
-            "args"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "answer",
-          "owner": "",
-          "params": [
-            "server",
-            "record",
-            "w",
-            "conn"
-          ],
-          "returnType": "!?Nfs4.Trailer",
-          "exported": false,
-          "lineCount": 44
-        },
-        {
-          "name": "init",
-          "owner": "Pool",
-          "params": [
-            "server",
-            "count"
-          ],
-          "returnType": "!*Pool",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "worker",
-          "owner": "Connection",
-          "params": [
-            "c",
-            "id"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 36
-        },
-        {
-          "name": "send",
-          "owner": "Connection",
-          "params": [
-            "c",
-            "body",
-            "room",
-            "trailer"
-          ],
-          "returnType": "!void",
-          "exported": false,
-          "lineCount": 30
-        },
-        {
-          "name": "sendfile",
-          "owner": "Connection",
-          "params": [
-            "c",
-            "t"
-          ],
-          "returnType": "!usize",
-          "exported": false,
-          "lineCount": 18
-        },
-        {
-          "name": "sendfileDarwin",
-          "owner": "Connection",
-          "params": [
-            "c",
-            "mark",
-            "body",
-            "t"
-          ],
-          "returnType": "!usize",
-          "exported": false,
-          "lineCount": 39
-        },
-        {
-          "name": "copy",
-          "owner": "Connection",
-          "params": [
-            "c",
-            "t",
-            "room"
-          ],
-          "returnType": "!usize",
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "fail",
-          "owner": "Connection",
-          "params": [
-            "c",
-            "err"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 4
-        },
-        {
-          "name": "laundromat",
-          "owner": "",
-          "params": [
-            "io",
-            "server"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 13
-        },
-        {
-          "name": "recaller",
-          "owner": "",
-          "params": [
-            "server",
-            "signals"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 42
-        },
-        {
-          "name": "connection",
-          "owner": "",
-          "params": [
-            "io",
-            "server",
-            "pool",
-            "stream",
-            "workers"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 24
-        },
-        {
-          "name": "listen",
-          "owner": "",
-          "params": [
-            "addr"
-          ],
-          "returnType": "!Io.net.Server",
-          "exported": false,
-          "lineCount": 22
-        },
-        {
-          "name": "main",
-          "owner": "",
-          "params": [
-            "init"
-          ],
-          "returnType": "!void",
-          "exported": true,
-          "lineCount": 70
-        },
-        {
-          "name": "testSession",
-          "owner": "",
-          "params": [
-            "server",
-            "sid",
-            "maxops"
-          ],
-          "returnType": "void",
-          "exported": false,
-          "lineCount": 4
-        },
-        {
-          "name": "testConn",
-          "owner": "",
-          "params": [
-            "server"
-          ],
-          "returnType": "Connection",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "testExport",
-          "owner": "",
-          "params": [
-            "dir"
-          ],
-          "returnType": "!Export",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "testCall",
-          "owner": "",
-          "params": [
-            "args"
-          ],
-          "returnType": "Rpc.Call",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "nextSeq",
-          "owner": "",
-          "params": [
-            "server"
-          ],
-          "returnType": "u32",
-          "exported": false,
-          "lineCount": 3
-        },
-        {
-          "name": "test \"a SEQUENCE that is not first gets NFS4ERR_SEQUENCE_POS and stops the compound\"",
-          "owner": "",
-          "params": [],
-          "exported": false,
-          "lineCount": 37
-        },
-        {
-          "name": "test \"a first op that does not start a compound gets NFS4ERR_OP_NOT_IN_SESSION and does not run\"",
-          "owner": "",
-          "params": [],
-          "exported": false,
-          "lineCount": 28
-        },
-        {
-          "name": "test \"more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OPS on the SEQUENCE and nothing runs\"",
-          "owner": "",
-          "params": [],
-          "exported": false,
-          "lineCount": 42
-        },
-        {
-          "name": "test \"a retry of a slot's sequence id with other arguments gets NFS4ERR_SEQ_FALSE_RETRY, an identical one gets the cached reply\"",
-          "owner": "",
-          "params": [],
-          "exported": false,
-          "lineCount": 57
-        },
-        {
-          "name": "test \"READLINK returns the target, LOOKUP refuses to walk through a link\"",
-          "owner": "",
-          "params": [],
-          "exported": false,
-          "lineCount": 73
-        },
-        {
-          "name": "test \"a second OPEN by the same owner shares the slot and bumps seqid, CLOSE releases it once\"",
-          "owner": "",
-          "params": [],
-          "exported": false,
-          "lineCount": 104
-        },
-        {
-          "name": "compoundWithStateid",
-          "owner": "",
-          "params": [
-            "server",
-            "conn",
-            "fh",
-            "op",
-            "boot",
-            "slot",
-            "gen"
-          ],
-          "returnType": "!Nfs4.Status",
-          "exported": false,
-          "lineCount": 26
-        },
-        {
-          "name": "test \"a stateid from another boot, another generation or an empty slot is NFS4ERR_BAD_STATEID; CLOSE frees the slot once\"",
-          "owner": "",
-          "params": [],
-          "exported": false,
-          "lineCount": 28
-        }
-      ],
-      "classes": [
-        {
-          "name": "Xdr",
-          "methods": [
-            "padding"
-          ],
-          "properties": [],
-          "exported": false,
-          "lineCount": 101
-        },
-        {
-          "name": "Xdr.Reader",
-          "methods": [
-            "remaining",
-            "fixed",
-            "word",
-            "hyper",
-            "boolean",
-            "bytes"
-          ],
-          "properties": [
-            "buf",
-            "pos"
-          ],
-          "exported": false,
-          "lineCount": 36
-        },
-        {
-          "name": "Xdr.Writer",
-          "methods": [
-            "written",
-            "fixed",
-            "word",
-            "hyper",
-            "bytes",
-            "room",
-            "advance",
-            "hole",
-            "patch"
-          ],
-          "properties": [
-            "buf",
-            "pos"
-          ],
-          "exported": false,
-          "lineCount": 57
-        },
-        {
-          "name": "Rpc",
-          "methods": [
-            "readRecord",
-            "writeRecord",
-            "parseCall",
-            "parseCred",
-            "accepted",
-            "denied"
-          ],
-          "properties": [],
-          "exported": false,
-          "lineCount": 101
-        },
-        {
-          "name": "Rpc.MsgType",
-          "methods": [],
-          "properties": [
-            "call",
-            "reply"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Rpc.ReplyStat",
-          "methods": [],
-          "properties": [
-            "accepted",
-            "denied"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Rpc.AcceptStat",
-          "methods": [],
-          "properties": [
-            "success",
-            "prog_unavail",
-            "prog_mismatch",
-            "proc_unavail",
-            "garbage_args",
-            "system_err"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Rpc.RejectStat",
-          "methods": [],
-          "properties": [
-            "rpc_mismatch",
-            "auth_error"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Rpc.AuthFlavor",
-          "methods": [],
-          "properties": [
-            "none",
-            "sys",
-            "_"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Rpc.Cred",
-          "methods": [],
-          "properties": [
-            "flavor",
-            "uid",
-            "gid",
-            "gids",
-            "machine"
-          ],
-          "exported": false,
-          "lineCount": 7
-        },
-        {
-          "name": "Rpc.Call",
-          "methods": [],
-          "properties": [
-            "xid",
-            "prog",
-            "vers",
-            "proc",
-            "cred",
-            "args"
-          ],
-          "exported": false,
-          "lineCount": 9
-        },
-        {
-          "name": "Nfs4",
-          "methods": [],
-          "properties": [],
-          "exported": false,
-          "lineCount": 2173
-        },
-        {
-          "name": "Nfs4.Proc",
-          "methods": [],
-          "properties": [
-            "null",
-            "compound",
-            "_"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Nfs4.Op",
-          "methods": [],
-          "properties": [
-            "access",
-            "close",
-            "commit",
-            "create",
-            "delegpurge",
-            "delegreturn",
-            "getattr",
-            "getfh",
-            "link",
-            "lock",
-            "lockt",
-            "locku",
-            "lookup",
-            "lookupp",
-            "nverify",
-            "open",
-            "openattr",
-            "open_confirm",
-            "open_downgrade",
-            "putfh",
-            "putpubfh",
-            "putrootfh",
-            "read",
-            "readdir",
-            "readlink",
-            "remove",
-            "rename",
-            "renew",
-            "restorefh",
-            "savefh",
-            "secinfo",
-            "setattr",
-            "setclientid",
-            "setclientid_confirm",
-            "verify",
-            "write",
-            "release_lockowner",
-            "backchannel_ctl",
-            "bind_conn_to_session",
-            "exchange_id",
-            "create_session",
-            "destroy_session",
-            "free_stateid",
-            "get_dir_delegation",
-            "getdeviceinfo",
-            "getdevicelist",
-            "layoutcommit",
-            "layoutget",
-            "layoutreturn",
-            "secinfo_no_name",
-            "sequence",
-            "set_ssv",
-            "test_stateid",
-            "want_delegation",
-            "destroy_clientid",
-            "reclaim_complete",
-            "allocate",
-            "copy",
-            "copy_notify",
-            "deallocate",
-            "io_advise",
-            "layouterror",
-            "layoutstats",
-            "offload_cancel",
-            "offload_status",
-            "read_plus",
-            "seek",
-            "write_same",
-            "clone",
-            "illegal",
-            "_"
-          ],
-          "exported": false,
-          "lineCount": 75
-        },
-        {
-          "name": "Nfs4.Status",
-          "methods": [],
-          "properties": [
-            "ok",
-            "noent",
-            "access",
-            "exist",
-            "notdir",
-            "isdir",
-            "inval",
-            "rofs",
-            "nametoolong",
-            "stale",
-            "badhandle",
-            "bad_cookie",
-            "notsupp",
-            "toosmall",
-            "serverfault",
-            "delay",
-            "grace",
-            "share_denied",
-            "resource",
-            "nofilehandle",
-            "minor_vers_mismatch",
-            "stale_clientid",
-            "old_stateid",
-            "bad_stateid",
-            "openmode",
-            "symlink",
-            "restorefh",
-            "no_grace",
-            "reclaim_bad",
-            "reclaim_conflict",
-            "badxdr",
-            "op_illegal",
-            "badsession",
-            "badslot",
-            "complete_already",
-            "seq_misordered",
-            "sequence_pos",
-            "rep_too_big",
-            "rep_too_big_to_cache",
-            "retry_uncached_rep",
-            "op_not_in_session",
-            "too_many_ops",
-            "clientid_busy",
-            "seq_false_retry",
-            "wrong_type"
-          ],
-          "exported": false,
-          "lineCount": 47
-        },
-        {
-          "name": "Nfs4.ChannelAttrs",
-          "methods": [
-            "read",
-            "write"
-          ],
-          "properties": [
-            "headerpadsize",
-            "maxrequestsize",
-            "maxresponsesize",
-            "maxresponsesize_cached",
-            "maxoperations",
-            "maxrequests",
-            "rdma_ird"
-          ],
-          "exported": false,
-          "lineCount": 36
-        },
-        {
-          "name": "Nfs4.Trailer",
-          "methods": [],
-          "properties": [
-            "file",
-            "offset",
-            "count",
-            "slot",
-            "session"
-          ],
-          "exported": false,
-          "lineCount": 9
-        },
-        {
-          "name": "Nfs4.Limits",
-          "methods": [],
-          "properties": [
-            "max_request",
-            "max_response",
-            "max_cached",
-            "max_ops",
-            "slots",
-            "lease"
-          ],
-          "exported": false,
-          "lineCount": 11
-        },
-        {
-          "name": "Nfs4.Server",
-          "methods": [
-            "isCurrent",
-            "resolve",
-            "compound",
-            "startsCompound",
-            "changesState",
-            "operation",
-            "result",
-            "findOwner",
-            "findClient",
-            "findSession",
-            "shareConflict",
-            "grantRecalled",
-            "recordDeny",
-            "sweepDeny",
-            "recordName",
-            "recordPath",
-            "hasRecord",
-            "writeRecord",
-            "removeRecord",
-            "syncRecords",
-            "purgeRecords",
-            "now",
-            "inGrace",
-            "expire",
-            "exchangeId",
-            "createSession",
-            "sessionFlags",
-            "backGranted",
-            "getattr",
-            "accessOp",
-            "readdir",
-            "readStateid",
-            "stateidOf",
-            "writeStateid",
-            "writeDelegStateid",
-            "lookupDeleg",
-            "lookupOpen",
-            "checkSeqid",
-            "open",
-            "forget",
-            "grant",
-            "lease",
-            "watchInode",
-            "inodeOf",
-            "freeDeleg",
-            "dropDelegs",
-            "delegreturn",
-            "millis",
-            "leaseBroken",
-            "fileChanged",
-            "callRecall",
-            "sendRecalls",
-            "callbackReply",
-            "releaseNameless",
-            "sweepDelegs",
-            "allocOpen",
-            "upgradeOpen",
-            "close",
-            "read",
-            "writeVerf",
-            "writeOp",
-            "commitOp",
-            "copyOp",
-            "copyRange",
-            "sequenceOp",
-            "remember",
-            "forgetSlot",
-            "hold",
-            "release"
-          ],
-          "properties": [
-            "limits",
-            "boot",
-            "io",
-            "export_dir",
-            "writable",
-            "next_clientid",
-            "clients",
-            "opens",
-            "delegs",
-            "next_gen",
-            "next_cb_xid",
-            "notify",
-            "mutex",
-            "grace_end",
-            "deny_grace",
-            "deny_recorded",
-            "reclaimers",
-            "completed",
-            "purged"
-          ],
-          "exported": false,
-          "lineCount": 1965
-        },
-        {
-          "name": "Nfs4.Server.Client",
-          "methods": [
-            "ownedBy"
-          ],
-          "properties": [
-            "verifier",
-            "owner",
-            "owner_len",
-            "clientid",
-            "create_seq",
-            "session",
-            "renewed",
-            "reclaimed",
-            "recorded"
-          ],
-          "exported": false,
-          "lineCount": 19
-        },
-        {
-          "name": "Nfs4.Server.Session",
-          "methods": [],
-          "properties": [
-            "id",
-            "clientid",
-            "granted",
-            "csr_flags",
-            "back_attrs",
-            "slots",
-            "back"
-          ],
-          "exported": false,
-          "lineCount": 9
-        },
-        {
-          "name": "Nfs4.Server.Backchannel",
-          "methods": [],
-          "properties": [
-            "conn",
-            "program",
-            "seq",
-            "busy"
-          ],
-          "exported": false,
-          "lineCount": 6
-        },
-        {
-          "name": "Nfs4.Server.Slot",
-          "methods": [],
-          "properties": [
-            "seq",
-            "hash",
-            "state",
-            "len",
-            "reply"
-          ],
-          "exported": false,
-          "lineCount": 9
-        },
-        {
-          "name": "Nfs4.Server.Open",
-          "methods": [],
-          "properties": [
-            "fh",
-            "gen",
-            "access",
-            "deny",
-            "clientid",
-            "owner",
-            "owner_len",
-            "seqid"
-          ],
-          "exported": false,
-          "lineCount": 10
-        },
-        {
-          "name": "Nfs4.Server.Deleg",
-          "methods": [],
-          "properties": [
-            "fh",
-            "gen",
-            "clientid",
-            "file",
-            "state",
-            "since",
-            "watch",
-            "ctime",
-            "why"
-          ],
-          "exported": false,
-          "lineCount": 15
-        },
-        {
-          "name": "Nfs4.Server.Sequenced",
-          "methods": [],
-          "properties": [
-            "body_at",
-            "count_at",
-            "conn",
-            "sessionid",
-            "clientid",
-            "slot",
-            "cachethis",
-            "replayed",
-            "seq_end",
-            "second_op",
-            "last_op",
-            "trailer",
-            "current_sid",
-            "saved_sid",
-            "minor"
-          ],
-          "exported": false,
-          "lineCount": 23
-        },
-        {
-          "name": "Nfs4.Server.Stateid",
-          "methods": [],
-          "properties": [
-            "seqid",
-            "other"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Export",
-          "methods": [
-            "validName",
-            "sign",
-            "decode",
-            "check",
-            "handleAt",
-            "fsgetpath",
-            "resolve",
-            "close",
-            "readlink",
-            "pathOf",
-            "below",
-            "describe",
-            "init",
-            "fstatfs",
-            "child",
-            "parent",
-            "find",
-            "stat",
-            "statAt",
-            "time",
-            "openFile",
-            "openWrite",
-            "createChild",
-            "open"
-          ],
-          "properties": [
-            "dir",
-            "name",
-            "key",
-            "root",
-            "prefix",
-            "prefix_len",
-            "fsid"
-          ],
-          "exported": false,
-          "lineCount": 452
-        },
-        {
-          "name": "Export.Fh",
-          "methods": [
-            "wire",
-            "label",
-            "eql",
-            "setLabel"
-          ],
-          "properties": [
-            "buf",
-            "len",
-            "text",
-            "text_len"
-          ],
-          "exported": false,
-          "lineCount": 40
-        },
-        {
-          "name": "Export.KernelHandle",
-          "methods": [],
-          "properties": [
-            "bytes",
-            "kind",
-            "fid"
-          ],
-          "exported": false,
-          "lineCount": 5
-        },
-        {
-          "name": "Export.How",
-          "methods": [],
-          "properties": [
-            "look",
-            "read",
-            "write",
-            "list"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Export.Statfs",
-          "methods": [],
-          "properties": [
-            "bsize",
-            "iosize",
-            "blocks",
-            "bfree",
-            "bavail",
-            "files",
-            "ffree",
-            "fsid",
-            "rest"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Export.Stat",
-          "methods": [
-            "change"
-          ],
-          "properties": [
-            "kind",
-            "ino",
-            "mode",
-            "nlink",
-            "uid",
-            "gid",
-            "size",
-            "atime",
-            "mtime",
-            "ctime"
-          ],
-          "exported": false,
-          "lineCount": 20
-        },
-        {
-          "name": "Export.Stat.Time",
-          "methods": [],
-          "properties": [
-            "sec",
-            "nsec"
-          ],
-          "exported": false,
-          "lineCount": 1
-        },
-        {
-          "name": "Attrs",
-          "methods": [
-            "readBitmap",
-            "write",
-            "writeError",
-            "value",
-            "nfstime",
-            "numeric"
-          ],
-          "properties": [],
-          "exported": false,
-          "lineCount": 141
-        },
-        {
-          "name": "Attrs.Bitmap",
-          "methods": [
-            "has",
-            "set",
-            "count",
-            "write"
-          ],
-          "properties": [
-            "w"
-          ],
-          "exported": false,
-          "lineCount": 20
-        },
-        {
-          "name": "Pool",
-          "methods": [
-            "init"
-          ],
-          "properties": [
-            "queue",
-            "slots",
-            "slab"
-          ],
-          "exported": false,
-          "lineCount": 16
-        },
-        {
-          "name": "Connection",
-          "methods": [
-            "worker",
-            "send",
-            "sendfile",
-            "sendfileDarwin",
-            "copy",
-            "fail"
-          ],
-          "properties": [
-            "io",
-            "server",
-            "pool",
-            "stream",
-            "reader",
-            "writer",
-            "read_mutex",
-            "write_mutex",
-            "read_buf",
-            "write_buf"
-          ],
-          "exported": false,
-          "lineCount": 172
-        }
-      ],
-      "imports": [
-        {
-          "source": "std",
-          "specifiers": [
-            "std"
-          ]
-        },
-        {
-          "source": "builtin",
-          "specifiers": [
-            "builtin"
-          ]
-        }
-      ],
-      "exports": [
-        "main"
-      ],
-      "totalLines": 3898,
-      "hasStructuralAnalysis": true
-    },
-    "sscopy.sh": {
-      "filePath": "sscopy.sh",
-      "contentHash": "f90741ba329f0ee333be8ceed5aedc0fce6695e7878bd661b92a2b84a39a763c",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 26,
-      "hasStructuralAnalysis": false
-    },
-    "tools/bench_streams.sh": {
-      "filePath": "tools/bench_streams.sh",
-      "contentHash": "21f462bf072e359193dbf4ab179fa462c98c4541b701f2e8c4525eb03208cb8d",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 27,
-      "hasStructuralAnalysis": false
-    },
-    "tools/hardlink_fh.py": {
-      "filePath": "tools/hardlink_fh.py",
-      "contentHash": "154ccd267bf532a9d0db882ae614105e5ae7e190fcc4b53fb139f092fac6274d",
-      "functions": [
-        {
-          "name": "main",
-          "params": [],
-          "exported": true,
-          "lineCount": 14
-        }
-      ],
-      "classes": [],
-      "imports": [
-        {
-          "source": "sys",
-          "specifiers": [
-            "sys"
-          ]
-        },
-        {
-          "source": "readdir_verifier",
-          "specifiers": [
-            "session"
-          ]
-        },
-        {
-          "source": "two_sequence",
-          "specifiers": [
-            "Client",
-            "name",
-            "opaque",
-            "sequence"
-          ]
-        }
-      ],
-      "exports": [
-        "main"
-      ],
-      "totalLines": 38,
-      "hasStructuralAnalysis": true
-    },
-    "tools/read_counts.sh": {
-      "filePath": "tools/read_counts.sh",
-      "contentHash": "f8dc7cdbfb7dfe261d35fad8d43151579ea334d93f6504b8218396cf249547bc",
-      "functions": [],
-      "classes": [],
-      "imports": [],
-      "exports": [],
-      "totalLines": 37,
-      "hasStructuralAnalysis": false
-    },
-    "tools/readdir_verifier.py": {
-      "filePath": "tools/readdir_verifier.py",
-      "contentHash": "d6784953869b214ba87a8d3d8174f23f6d44f682f7909d518736d04d4e07a82e",
-      "functions": [
-        {
-          "name": "session",
-          "params": [
-            "c"
-          ],
-          "exported": true,
-          "lineCount": 10
-        },
-        {
-          "name": "main",
-          "params": [],
-          "exported": true,
-          "lineCount": 32
-        }
-      ],
-      "classes": [
-        {
-          "name": "Listing",
-          "methods": [
-            "__init__",
-            "readdir"
-          ],
-          "properties": [],
-          "exported": true,
-          "lineCount": 18
-        }
-      ],
-      "imports": [
-        {
-          "source": "os",
-          "specifiers": [
-            "os"
-          ]
-        },
-        {
-          "source": "sys",
-          "specifiers": [
-            "sys"
-          ]
-        },
-        {
-          "source": "time",
-          "specifiers": [
-            "time"
-          ]
-        },
-        {
-          "source": "two_sequence",
-          "specifiers": [
-            "Client",
-            "channel_attrs",
-            "hyper",
-            "name",
-            "opaque",
-            "sequence",
-            "word"
-          ]
-        }
-      ],
-      "exports": [
-        "session",
-        "Listing",
-        "main"
-      ],
-      "totalLines": 92,
-      "hasStructuralAnalysis": true
-    },
-    "tools/readlink.py": {
-      "filePath": "tools/readlink.py",
-      "contentHash": "fa78ab6d5c1df0bbb2c5e219a89d3e1525e7da34252bded1e46c75dac481faee",
-      "functions": [
-        {
-          "name": "main",
-          "params": [],
-          "exported": true,
-          "lineCount": 21
-        }
-      ],
-      "classes": [],
-      "imports": [
-        {
-          "source": "sys",
-          "specifiers": [
-            "sys"
-          ]
-        },
-        {
-          "source": "readdir_verifier",
-          "specifiers": [
-            "session"
-          ]
-        },
-        {
-          "source": "two_sequence",
-          "specifiers": [
-            "Client",
-            "name",
-            "opaque",
-            "sequence",
-            "word"
-          ]
-        }
-      ],
-      "exports": [
-        "main"
-      ],
-      "totalLines": 48,
-      "hasStructuralAnalysis": true
-    },
-    "tools/sfprobe.py": {
-      "filePath": "tools/sfprobe.py",
-      "contentHash": "70929071baa8e2c965da7eabe86c916c99721df3230e2996bde3390ffac9011b",
-      "functions": [
-        {
-          "name": "stat",
-          "params": [],
-          "exported": true,
-          "lineCount": 3
-        },
-        {
-          "name": "irqs",
-          "params": [],
-          "exported": true,
-          "lineCount": 7
-        },
-        {
-          "name": "softirqs",
-          "params": [],
-          "exported": true,
-          "lineCount": 5
-        },
-        {
-          "name": "txpkts",
-          "params": [],
-          "exported": true,
-          "lineCount": 5
-        }
-      ],
-      "classes": [],
-      "imports": [
-        {
-          "source": "os",
-          "specifiers": [
-            "os"
-          ]
-        },
-        {
-          "source": "socket",
-          "specifiers": [
-            "socket"
-          ]
-        },
-        {
-          "source": "sys",
-          "specifiers": [
-            "sys"
-          ]
-        },
-        {
-          "source": "time",
-          "specifiers": [
-            "time"
-          ]
-        },
-        {
-          "source": "resource",
-          "specifiers": [
-            "resource"
-          ]
-        }
-      ],
-      "exports": [
-        "stat",
-        "irqs",
-        "softirqs",
-        "txpkts"
-      ],
-      "totalLines": 44,
-      "hasStructuralAnalysis": true
-    },
-    "tools/too_many_ops.py": {
-      "filePath": "tools/too_many_ops.py",
-      "contentHash": "e469601a0c4778bb78146dd98a4cab0c226f79cc7653cf85c5e45ba56ccf91e6",
-      "functions": [
-        {
-          "name": "session",
-          "params": [
-            "c"
-          ],
-          "exported": true,
-          "lineCount": 10
-        },
-        {
-          "name": "attempt",
-          "params": [
-            "c",
-            "sessionid",
-            "seq",
-            "nops"
-          ],
-          "exported": true,
-          "lineCount": 7
-        },
-        {
-          "name": "main",
-          "params": [],
-          "exported": true,
-          "lineCount": 11
-        }
-      ],
-      "classes": [],
-      "imports": [
-        {
-          "source": "sys",
-          "specifiers": [
-            "sys"
-          ]
-        },
-        {
-          "source": "two_sequence",
-          "specifiers": [
-            "Client",
-            "STATUS",
-            "OP",
-            "channel_attrs",
-            "hyper",
-            "name",
-            "opaque",
-            "sequence",
-            "word"
-          ]
-        }
-      ],
-      "exports": [
-        "session",
-        "attempt",
-        "main"
-      ],
-      "totalLines": 57,
-      "hasStructuralAnalysis": true
-    },
-    "tools/two_sequence.py": {
-      "filePath": "tools/two_sequence.py",
-      "contentHash": "5640943b84bd3e0c932a780d2cc89868cdb8e9f6f225cd3bcbb41405020b8a1e",
-      "functions": [
-        {
-          "name": "word",
-          "params": [
-            "v"
-          ],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "hyper",
-          "params": [
-            "v"
-          ],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "opaque",
-          "params": [
-            "b"
-          ],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "sequence",
-          "params": [
-            "sessionid",
-            "seq"
-          ],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "channel_attrs",
-          "params": [],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "name",
-          "params": [
-            "table",
-            "v"
-          ],
-          "exported": true,
-          "lineCount": 2
-        },
-        {
-          "name": "main",
-          "params": [],
-          "exported": true,
-          "lineCount": 26
-        }
-      ],
-      "classes": [
-        {
-          "name": "Reader",
-          "methods": [
-            "__init__",
-            "fixed",
-            "word",
-            "hyper",
-            "bytes"
-          ],
-          "properties": [],
-          "exported": true,
-          "lineCount": 22
-        },
-        {
-          "name": "Client",
-          "methods": [
-            "__init__",
-            "recv_exact",
-            "compound"
-          ],
-          "properties": [],
-          "exported": true,
-          "lineCount": 49
-        }
-      ],
-      "imports": [
-        {
-          "source": "socket",
-          "specifiers": [
-            "socket"
-          ]
-        },
-        {
-          "source": "struct",
-          "specifiers": [
-            "struct"
-          ]
-        },
-        {
-          "source": "sys",
-          "specifiers": [
-            "sys"
-          ]
-        }
-      ],
-      "exports": [
-        "word",
-        "hyper",
-        "opaque",
-        "Reader",
-        "Client",
-        "sequence",
-        "channel_attrs",
-        "name",
-        "main"
-      ],
-      "totalLines": 150,
-      "hasStructuralAnalysis": true
-    },
-    "tw.sh": {
-      "filePath": "tw.sh",
+    "tools/transport/tw.sh": {
+      "filePath": "tools/transport/tw.sh",
       "contentHash": "87196fb85fb2f5e47b9de23de1f7da889d3435a7d7b48cd44b0f1b5d7b7c4e57",
       "functions": [],
       "classes": [],
@@ -4351,8 +5525,18 @@
       "totalLines": 14,
       "hasStructuralAnalysis": false
     },
-    "vread.py": {
-      "filePath": "vread.py",
+    "tools/vnfs/sscopy.sh": {
+      "filePath": "tools/vnfs/sscopy.sh",
+      "contentHash": "c92ab312a4a38d3df913c81e120ba85d025bda8bed49197c9bb830505df5fce6",
+      "functions": [],
+      "classes": [],
+      "imports": [],
+      "exports": [],
+      "totalLines": 27,
+      "hasStructuralAnalysis": false
+    },
+    "tools/vnfs/vread.py": {
+      "filePath": "tools/vnfs/vread.py",
       "contentHash": "dd4b4b402b47f1c707460e3a2a1b5fad7a3baf766f9e72c942a52063abb6836d",
       "functions": [
         {
@@ -4551,14 +5735,14 @@
       "totalLines": 302,
       "hasStructuralAnalysis": true
     },
-    "vread.sh": {
-      "filePath": "vread.sh",
-      "contentHash": "69b2a0d92a556d776868cc7eae8dd38a1b6a3aa0227451af298c4957a4a7eeab",
+    "tools/vnfs/vread.sh": {
+      "filePath": "tools/vnfs/vread.sh",
+      "contentHash": "ca7f0c04469d6955f11df055c6dfd36d47f72174b7624a1e288430c14eddf621",
       "functions": [],
       "classes": [],
       "imports": [],
       "exports": [],
-      "totalLines": 17,
+      "totalLines": 18,
       "hasStructuralAnalysis": false
     }
   }
