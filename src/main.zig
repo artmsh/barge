@@ -470,6 +470,18 @@ const Nfs4 = struct {
             /// The last instance recorded this owner, so it may reclaim what
             /// it held from it.
             recorded: bool = false,
+            /// The CREATE_SESSION reply cache of §18.36.4, one slot, as the bytes
+            /// of the operation's result that went out for sequence
+            /// `create_seq - 1`. Empty until the first success, and it outlives
+            /// the session: DESTROY_SESSION discards the session's reply cache
+            /// (§18.37.3), not this one. (Part 6, exercise 1)
+            create_reply: [create_reply_max]u8 = undefined,
+            create_reply_len: u8 = 0,
+            /// The lease ran out and nothing was released: the record, the
+            /// session, the opens and the delegations are kept until a ninth
+            /// EXCHANGE_ID needs the record or `courtesy_leases` leases have
+            /// passed (§8.4.3). (Part 7, exercise 1)
+            courtesy: bool = false,
 
             fn ownedBy(c: *const Client, owner: []const u8) bool {
                 return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
@@ -477,6 +489,10 @@ const Nfs4 = struct {
         };
         const max_clients = 8;
         const max_records = 64;
+        /// op + status + sessionid + sequenceid + flags + two channel attribute blocks of up to eight words
+        const create_reply_max = 4 + 4 + 16 + 4 + 4 + 2 * 32;
+        /// How many leases of silence a courtesy client keeps its state for.
+        const courtesy_leases = 10;
         const max_owner = 128;
 
         /// One session: its id, the client it belongs to, what CREATE_SESSION
@@ -1088,8 +1104,61 @@ const Nfs4 = struct {
             return s.now() < s.grace_end;
         }
 
-        /// §8.4.1: a client whose lease has run out may have everything it
-        /// held released. Returns how many records went. Called under the lock.
+        /// Release the open slots a client holds. Returns how many.
+        fn dropOpens(s: *Server, clientid: u64) u32 {
+            var n: u32 = 0;
+            for (&s.opens) |*o| {
+                if (o.*) |held| if (held.clientid == clientid) {
+                    o.* = null;
+                    n += 1;
+                };
+            }
+            return n;
+        }
+
+        fn countOpens(s: *Server, clientid: u64) u32 {
+            var n: u32 = 0;
+            for (s.opens) |o| {
+                if (o) |held| n += @intFromBool(held.clientid == clientid);
+            }
+            return n;
+        }
+
+        /// Free record `i` with everything it holds: opens, delegations, and
+        /// the record on disk. Called under the lock.
+        fn releaseClient(s: *Server, i: usize, why: []const u8, idle: i64) void {
+            const c = &s.clients[i].?;
+            const opens = s.dropOpens(c.clientid);
+            log("courtesy clientid {x} (record {d}) released {s} after {d} s idle: {d} open(s) released, session {s}", .{ c.clientid, i, why, idle, opens, if (c.session != null) "dropped" else "none" });
+            s.dropDelegs(c.clientid, why);
+            s.removeRecord(c.owner[0..c.owner_len], why);
+            s.clients[i] = null;
+        }
+
+        /// §8.3, §18.46.3: a successful SEQUENCE renews the lease. A courtesy
+        /// client had nothing revoked, so §8.3's "the server MAY renew the
+        /// lease" is taken: it is a client that was only quiet, and it leaves
+        /// the courtesy state with its opens, delegations, session and slots
+        /// intact.
+        fn renew(s: *Server, c: *Client) void {
+            const t = s.now();
+            if (c.courtesy) {
+                const i = (@intFromPtr(c) - @intFromPtr(&s.clients)) / @sizeOf(?Client);
+                log("courtesy clientid {x} (record {d}) renewed by SEQUENCE after {d} s idle: {d} open(s) kept, session {s}", .{ c.clientid, i, t - c.renewed, s.countOpens(c.clientid), if (c.session != null) "kept" else "none" });
+                c.courtesy = false;
+            }
+            c.renewed = t;
+        }
+
+        /// §8.4.3: a client whose lease has run out may have everything it
+        /// held released, or kept "for a considerable period" while nothing
+        /// conflicts. barge keeps it: the first sweep after the lease marks
+        /// the client courtesy, and only `courtesy_leases` leases of silence
+        /// release it (a ninth EXCHANGE_ID can release one sooner, see
+        /// `freeRecord`). A delegation a courtesy client holds is recalled
+        /// like any other when a conflict comes, and revoked when the recall
+        /// goes unanswered for a lease (§10.4.5). Returns how many records
+        /// went. Called under the lock.
         fn expire(s: *Server) u32 {
             const t = s.now();
             var freed: u32 = 0;
@@ -1097,20 +1166,40 @@ const Nfs4 = struct {
                 const c = &(entry.* orelse continue);
                 const idle = t - c.renewed;
                 if (idle <= s.limits.lease) continue;
-                var opens: u32 = 0;
-                for (&s.opens) |*o| {
-                    if (o.*) |held| if (held.clientid == c.clientid) {
-                        o.* = null;
-                        opens += 1;
-                    };
+                if (idle > @as(i64, courtesy_leases) * s.limits.lease) {
+                    s.releaseClient(i, "by the laundromat", idle);
+                    freed += 1;
+                } else if (!c.courtesy) {
+                    c.courtesy = true;
+                    log("lease of clientid {x} (record {d}) expired after {d} s idle: courtesy, {d} open(s) kept, session {s}", .{ c.clientid, i, idle, s.countOpens(c.clientid), if (c.session != null) "kept" else "none" });
                 }
-                log("lease of clientid {x} (record {d}) expired after {d} s idle: {d} open(s) released, session {s}", .{ c.clientid, i, idle, opens, if (c.session != null) "dropped" else "none" });
-                s.dropDelegs(c.clientid, "lease expired");
-                s.removeRecord(c.owner[0..c.owner_len], "lease expired");
-                entry.* = null;
-                freed += 1;
             }
             return freed;
+        }
+
+        /// A record for a new owner. When all are taken, the courtesy clients
+        /// (those whose lease has run out) give one up: the one holding the
+        /// fewest opens, the longest idle among those. Null if every record
+        /// belongs to a client with a live lease. Called under the lock.
+        fn freeRecord(s: *Server) ?*?Client {
+            const t = s.now();
+            var best: ?usize = null;
+            var best_opens: u32 = 0;
+            var best_idle: i64 = 0;
+            for (&s.clients, 0..) |*entry, i| {
+                const c = entry.* orelse return entry; // a free record
+                const idle = t - c.renewed;
+                if (!c.courtesy and idle <= s.limits.lease) continue;
+                const opens = s.countOpens(c.clientid);
+                if (best == null or opens < best_opens or (opens == best_opens and idle > best_idle)) {
+                    best = i;
+                    best_opens = opens;
+                    best_idle = idle;
+                }
+            }
+            const i = best orelse return null;
+            s.releaseClient(i, "for a new EXCHANGE_ID", best_idle);
+            return &s.clients[i];
         }
 
         fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
@@ -1135,10 +1224,8 @@ const Nfs4 = struct {
             if (ownerid.len > max_owner) return result(w, .exchange_id, .resource);
             const client: *Client = if (s.findOwner(ownerid)) |c| c else blk: {
                 // §18.35.4 case 1, a new owner: a record and a client id for it
-                const free = for (&s.clients) |*entry| {
-                    if (entry.* == null) break entry;
-                } else {
-                    log("    all {d} client records in use -> resource", .{max_clients});
+                const free = s.freeRecord() orelse {
+                    log("    all {d} client records in use, none of them courtesy -> resource", .{max_clients});
                     return result(w, .exchange_id, .resource);
                 };
                 free.* = .{ .verifier = @splat(0), .owner = undefined, .owner_len = @intCast(ownerid.len), .clientid = 0, .create_seq = 1, .renewed = s.now() };
@@ -1166,8 +1253,10 @@ const Nfs4 = struct {
                 client.clientid = (s.boot << 32) | s.next_clientid;
                 s.next_clientid += 1;
                 client.create_seq = 1;
+                client.create_reply_len = 0; // §18.36.4: the slot starts over, with no result to replay
                 client.session = null;
                 client.renewed = s.now();
+                client.courtesy = false;
                 client.reclaimed = false;
                 client.recorded = s.hasRecord(client.owner[0..client.owner_len]);
                 if (client.recorded) log("    the last instance recorded this owner: it may reclaim", .{});
@@ -1223,18 +1312,13 @@ const Nfs4 = struct {
                 log("    no client with that id -> stale_clientid", .{});
                 return result(w, .create_session, .stale_clientid);
             };
-            if (seq +% 1 == client.create_seq) {
-                // §18.36.4: the previous CREATE_SESSION again; the session it made still stands
-                if (client.session) |*session| {
-                    log("    CREATE_SESSION seq {d} again -> session {x} again", .{ seq, session.id[0..4] });
-                    _ = try result(w, .create_session, .ok);
-                    try w.fixed(&session.id);
-                    try w.word(seq);
-                    try w.word(session.csr_flags);
-                    try session.granted.write(w);
-                    try session.back_attrs.write(w);
-                    return .ok;
-                }
+            if (seq +% 1 == client.create_seq and client.create_reply_len > 0) {
+                // §18.36.4: "the server returns the cached result", the bytes sent the first
+                // time, whether or not the session they name has been destroyed since
+                const cached = client.create_reply[0..client.create_reply_len];
+                log("    CREATE_SESSION seq {d} again -> the first result, {d} bytes, session {x}, {s}", .{ seq, cached.len, cached[8..12], if (client.session != null) "which stands" else "which is gone" });
+                try w.fixed(cached);
+                return .ok;
             }
             if (seq != client.create_seq) {
                 log("    CREATE_SESSION seq {d}, expected {d} -> seq_misordered", .{ seq, client.create_seq });
@@ -1263,12 +1347,17 @@ const Nfs4 = struct {
             }
             client.create_seq = seq + 1;
 
+            const start = w.pos;
             _ = try result(w, .create_session, .ok);
             try w.fixed(&sessionid);
             try w.word(seq);
             try w.word(sessionFlags(flags));
             try granted.write(w);
             try backGranted(back).write(w);
+            // the slot of §18.36.4 keeps what was just sent
+            const sent = w.buf[start..w.pos];
+            @memcpy(client.create_reply[0..sent.len], sent);
+            client.create_reply_len = @intCast(sent.len);
             return .ok;
         }
 
@@ -2283,6 +2372,13 @@ const Nfs4 = struct {
                 log("  SEQUENCE for session {x}, which no client has -> badsession", .{sessionid[0..4]});
                 return result(w, .sequence, .badsession);
             };
+            const idle = s.now() - client.renewed;
+            if (idle > @as(i64, courtesy_leases) * s.limits.lease) {
+                // ten leases of silence: the sweeper has not looked yet, but the state is gone all the same
+                s.releaseClient((@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), "by a late SEQUENCE", idle);
+                log("  SEQUENCE for session {x}, whose client was released -> badsession", .{sessionid[0..4]});
+                return result(w, .sequence, .badsession);
+            }
             const session = &client.session.?;
             seq.clientid = client.clientid;
             const granted = session.granted;
@@ -2313,7 +2409,7 @@ const Nfs4 = struct {
                 w.pos = seq.body_at;
                 try w.fixed(slot.reply[0..slot.len]);
                 seq.replayed = true;
-                client.renewed = s.now(); // §8.3: a reply from the cache renews too
+                s.renew(client); // §8.3: a reply from the cache renews too
                 return .ok;
             }
             if (sequenceid != slot.seq +% 1) {
@@ -2324,7 +2420,7 @@ const Nfs4 = struct {
             slot.hash = hash;
             slot.state = .busy;
             slot.len = 0;
-            client.renewed = s.now(); // §18.46.3: SEQUENCE returning NFS4_OK renews the lease
+            s.renew(client); // §18.46.3: SEQUENCE returning NFS4_OK renews the lease
             @memcpy(&seq.sessionid, sessionid);
             seq.slot = slotid;
             seq.cachethis = cachethis;
@@ -3894,4 +3990,162 @@ test "a stateid from another boot, another generation or an empty slot is NFS4ER
     // CLOSE frees the slot once; the same stateid is then BAD.
     try std.testing.expectEqual(Nfs4.Status.ok, try compoundWithStateid(&server, &conn, fh, .close, 7, @intCast(slot), gen));
     try std.testing.expectEqual(Nfs4.Status.bad_stateid, try compoundWithStateid(&server, &conn, fh, .close, 7, @intCast(slot), gen));
+}
+
+test "a CREATE_SESSION retried after its session was destroyed gets the first result again (§18.36.4), until a newer one or a restart replaces it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir) };
+    var conn = testConn(&server);
+    server.clients[0] = .{ .verifier = @splat(0), .owner = undefined, .owner_len = 0, .clientid = 5, .create_seq = 1, .renewed = server.now() };
+
+    const Run = struct {
+        /// CREATE_SESSION for client id 5 with this sequence id; returns the status and the bytes sent.
+        fn create(srv: *Nfs4.Server, cn: *Connection, seq: u32, out: []u8) !struct { Nfs4.Status, []const u8 } {
+            var args_buf: [128]u8 = undefined;
+            var a: Xdr.Writer = .{ .buf = &args_buf };
+            const attrs: Nfs4.ChannelAttrs = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 8, .maxrequests = 4, .rdma_ird = null };
+            try a.hyper(5);
+            try a.word(seq);
+            try a.word(0);
+            try attrs.write(&a);
+            try attrs.write(&a);
+            try a.word(0); // cb_program
+            try a.word(0); // no callback security parameters
+            var r: Xdr.Reader = .{ .buf = a.written() };
+            var w: Xdr.Writer = .{ .buf = out };
+            const status = try srv.createSession(&r, &w, cn);
+            return .{ status, w.written() };
+        }
+    };
+
+    var first_buf: [128]u8 = undefined;
+    var again_buf: [128]u8 = undefined;
+    const st1, const first = try Run.create(&server, &conn, 1, &first_buf);
+    try std.testing.expectEqual(Nfs4.Status.ok, st1);
+    const old_id = server.clients[0].?.session.?.id;
+
+    // The session goes (what DESTROY_SESSION does to the record); the retry still gets the same bytes.
+    server.clients[0].?.session = null;
+    const st2, const again = try Run.create(&server, &conn, 1, &again_buf);
+    try std.testing.expectEqual(Nfs4.Status.ok, st2);
+    try std.testing.expectEqualSlices(u8, first, again);
+    try std.testing.expectEqualSlices(u8, &old_id, again[8..24]);
+    try std.testing.expectEqual(null, server.clients[0].?.session);
+    try std.testing.expectEqual(2, server.clients[0].?.create_seq);
+
+    // A skipped number is misordered; the next one makes a new session and replaces the cached result.
+    var junk: [128]u8 = undefined;
+    try std.testing.expectEqual(Nfs4.Status.seq_misordered, (try Run.create(&server, &conn, 4, &junk))[0]);
+    const st3, const second = try Run.create(&server, &conn, 2, &junk);
+    try std.testing.expectEqual(Nfs4.Status.ok, st3);
+    try std.testing.expect(!std.mem.eql(u8, first, second));
+    try std.testing.expectEqual(Nfs4.Status.seq_misordered, (try Run.create(&server, &conn, 1, &again_buf))[0]);
+
+    // A restart (EXCHANGE_ID case 5) starts the slot over with nothing to replay.
+    server.clients[0].?.create_seq = 1;
+    server.clients[0].?.create_reply_len = 0;
+    try std.testing.expectEqual(Nfs4.Status.seq_misordered, (try Run.create(&server, &conn, 0, &again_buf))[0]);
+}
+
+fn testClient(server: *Nfs4.Server, record: usize, clientid: u64, idle: i64) void {
+    server.clients[record] = .{ .verifier = @splat(0), .owner = undefined, .owner_len = 0, .clientid = clientid, .create_seq = 1, .renewed = server.now() - idle };
+}
+
+/// A compound of SEQUENCE and PUTROOTFH on client 0's session; returns the compound's status.
+fn compoundSequence(server: *Nfs4.Server, conn: *Connection) !u32 {
+    var args_buf: [128]u8 = undefined;
+    var a: Xdr.Writer = .{ .buf = &args_buf };
+    try a.bytes("seq");
+    try a.word(1);
+    try a.word(2);
+    try a.word(@intFromEnum(Nfs4.Op.sequence));
+    try a.fixed(&server.clients[0].?.session.?.id);
+    try a.word(nextSeq(server));
+    for ([_]u32{ 0, 0, 0 }) |v| try a.word(v);
+    try a.word(@intFromEnum(Nfs4.Op.putrootfh));
+    var out_buf: [256]u8 = undefined;
+    var w: Xdr.Writer = .{ .buf = &out_buf };
+    _ = try server.compound(testCall(a.written()), &w, conn);
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    return try r.word();
+}
+
+test "a client whose lease ran out is courtesy: its open and session stay, and a SEQUENCE renews it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var server: Nfs4.Server = .{ .boot = 7, .io = io, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    testSession(&server, @splat(0xab), 8);
+    var conn = testConn(&server);
+    const slot = server.allocOpen(.{}, 1, 0, 1, "owner").?;
+
+    // Silent for one lease and a second: courtesy, nothing released.
+    server.clients[0].?.renewed = server.now() - 4;
+    try std.testing.expectEqual(0, server.expire());
+    try std.testing.expect(server.clients[0].?.courtesy);
+    try std.testing.expect(server.clients[0].?.session != null);
+    try std.testing.expect(server.opens[slot] != null);
+
+    // The next SEQUENCE is answered ok, renews, and the open from before the silence is still there.
+    try std.testing.expectEqual(0, try compoundSequence(&server, &conn));
+    try std.testing.expect(!server.clients[0].?.courtesy);
+    try std.testing.expect(server.now() - server.clients[0].?.renewed <= 1);
+    try std.testing.expect(server.opens[slot] != null);
+    try std.testing.expectEqual(0, server.expire());
+    try std.testing.expect(!server.clients[0].?.courtesy);
+}
+
+test "a courtesy client is released after ten leases of silence, and its SEQUENCE is then BADSESSION" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var server: Nfs4.Server = .{ .boot = 7, .io = io, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    testSession(&server, @splat(0xab), 8);
+    var conn = testConn(&server);
+    const slot = server.allocOpen(.{}, 1, 0, 1, "owner").?;
+
+    // Inside ten leases is still courtesy; past them is not.
+    server.clients[0].?.renewed = server.now() - 25;
+    try std.testing.expectEqual(0, server.expire());
+    try std.testing.expect(server.clients[0].?.courtesy);
+    server.clients[0].?.renewed = server.now() - 32;
+    try std.testing.expectEqual(1, server.expire());
+    try std.testing.expect(server.clients[0] == null);
+    try std.testing.expect(server.opens[slot] == null);
+
+    // A SEQUENCE that gets there before the sweeper does finds the same.
+    testSession(&server, @splat(0xab), 8);
+    server.clients[0].?.renewed = server.now() - 40;
+    try std.testing.expectEqual(@intFromEnum(Nfs4.Status.badsession), try compoundSequence(&server, &conn));
+    try std.testing.expect(server.clients[0] == null);
+}
+
+test "a ninth EXCHANGE_ID takes the record of the courtesy client holding the fewest opens, longest idle first" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    var server: Nfs4.Server = .{ .boot = 7, .io = io, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    // Eight live clients: no record to give.
+    for (0..8) |i| testClient(&server, i, i + 1, 0);
+    try std.testing.expect(server.freeRecord() == null);
+
+    // Record 0 is the longest idle but holds an open; record 5 is the longest idle without one.
+    _ = server.allocOpen(.{}, 1, 0, 1, "owner").?;
+    server.clients[0].?.renewed = server.now() - 20;
+    server.clients[3].?.renewed = server.now() - 4;
+    server.clients[5].?.renewed = server.now() - 6;
+    const got = server.freeRecord().?;
+    try std.testing.expect(got == &server.clients[5]);
+    try std.testing.expect(got.* == null);
+    try std.testing.expect(server.clients[0] != null and server.clients[3] != null);
+
+    // With record 5 live again the next to go is the 4-second client, still before the one with an open.
+    testClient(&server, 5, 20, 0);
+    try std.testing.expect(server.freeRecord().? == &server.clients[3]);
+    // Record 0 goes last, and its open goes with it.
+    testClient(&server, 3, 30, 0);
+    try std.testing.expect(server.freeRecord().? == &server.clients[0]);
+    for (server.opens) |o| try std.testing.expect(o == null);
 }
