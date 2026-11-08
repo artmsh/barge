@@ -1,6 +1,6 @@
 # barge
 
-A single-file NFSv4.1/4.2 server in Zig 0.17.1, written one part at a time for the
+A small NFSv4.1/4.2 server in Zig 0.17.1, written one part at a time for the
 nas-nfs-server-zig tutorial. It serves one directory
 over TCP without rpcbind, mountd or any kernel support: sessions with a slot reply cache,
 read delegations recalled over the backchannel, a lease, a restart grace period with client
@@ -43,12 +43,29 @@ them. Throughput is single-core bound per connection.
 ## Layout
 
 ```
-src/main.zig   the whole server, tests at the end
-build.zig      build, run, test
-*.sh *.py      the tutorial's measurement scripts; each says what it does in its header
-tools/         protocol probes (sequence replay, readdir verifier, hard-link handles)
-nas/bin/       cross-built binaries for the NAS (gitignored)
+src/main.zig         arguments, startup and accept loop
+src/transport.zig    TCP workers, buffer pool and sendfile
+src/xdr.zig          XDR encoding and decoding
+src/rpc.zig          ONC RPC framing and authentication
+src/export.zig       filesystem handles and export access
+src/log.zig          worker-prefixed logging
+src/nfs/             protocol, state and operations (see below)
+src/tests.zig        server regression tests, run by zig build test
+build.zig            build, run, test
+tools/               tutorial experiments and protocol probes, grouped by topic
+nas/bin/             cross-built binaries for the NAS (gitignored)
 ```
+
+`src/nfs/server.zig` owns the shared state and exposes its methods through aliases
+to the domain modules. `protocol.zig` defines wire constants and channel limits;
+`compound.zig` dispatches operations; `clients.zig` handles identities, leases,
+sessions and reply caches; `opens.zig` handles open owners and stateids;
+`delegations.zig` handles kernel leases and recalls; `files.zig` handles metadata,
+directory listings, READ, WRITE, COMMIT and COPY; `attributes.zig` encodes
+attributes; `recovery.zig` handles persistent records and restart grace;
+`background.zig` runs the sweeper and Linux notification loop.
+
+The [tools guide](tools/README.md) lists experiment groups and invocation examples.
 
 Branch `part-13` holds the clean per-part trees of the tutorial (Parts 6 to 13); `main`
 is Part 13 with every exercise merged in.

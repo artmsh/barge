@@ -1,0 +1,438 @@
+//! Client identities, leases, sessions and reply caches.
+const std = @import("std");
+const Io = std.Io;
+const Xdr = @import("../xdr.zig");
+const Rpc = @import("../rpc.zig");
+const Connection = @import("../transport.zig").Connection;
+const log = @import("../log.zig").log;
+const protocol = @import("protocol.zig");
+const Server = @import("server.zig");
+const Status = protocol.Status;
+const exchgid_flag_use_non_pnfs = protocol.exchgid_flag_use_non_pnfs;
+const create_session_flag_conn_back_chan = protocol.create_session_flag_conn_back_chan;
+const delegations = protocol.delegations;
+const ChannelAttrs = protocol.ChannelAttrs;
+const Client = Server.Client;
+const max_clients = Server.max_clients;
+const courtesy_leases = Server.courtesy_leases;
+const max_owner = Server.max_owner;
+const Sequenced = Server.Sequenced;
+const result = @import("compound.zig").result;
+
+/// The client that named this owner in EXCHANGE_ID, if any.
+pub fn findOwner(s: *Server, owner: []const u8) ?*Client {
+    for (&s.clients) |*entry| {
+        if (entry.*) |*c| if (c.ownedBy(owner)) return c;
+    }
+    return null;
+}
+
+pub fn findClient(s: *Server, clientid: u64) ?*Client {
+    for (&s.clients) |*entry| {
+        if (entry.*) |*c| if (c.clientid == clientid) return c;
+    }
+    return null;
+}
+
+/// The client whose session has this id, if any.
+pub fn findSession(s: *Server, sessionid: []const u8) ?*Client {
+    for (&s.clients) |*entry| {
+        if (entry.*) |*c| if (c.session) |*session| if (std.mem.eql(u8, &session.id, sessionid)) return c;
+    }
+    return null;
+}
+
+/// Seconds on the monotonic clock; what leases are measured against.
+pub fn now(s: *Server) i64 {
+    return Io.Clock.Timestamp.now(s.io, .awake).raw.toSeconds();
+}
+
+pub fn inGrace(s: *Server) bool {
+    return s.now() < s.grace_end;
+}
+
+/// Release the open slots a client holds. Returns how many.
+pub fn dropOpens(s: *Server, clientid: u64) u32 {
+    var n: u32 = 0;
+    for (&s.opens) |*o| {
+        if (o.*) |held| if (held.clientid == clientid) {
+            o.* = null;
+            n += 1;
+        };
+    }
+    return n;
+}
+
+pub fn countOpens(s: *Server, clientid: u64) u32 {
+    var n: u32 = 0;
+    for (s.opens) |o| {
+        if (o) |held| n += @intFromBool(held.clientid == clientid);
+    }
+    return n;
+}
+
+/// Free record `i` with everything it holds: opens, delegations, and
+/// the record on disk. Called under the lock.
+pub fn releaseClient(s: *Server, i: usize, why: []const u8, idle: i64) void {
+    const c = &s.clients[i].?;
+    const opens = s.dropOpens(c.clientid);
+    log("courtesy clientid {x} (record {d}) released {s} after {d} s idle: {d} open(s) released, session {s}", .{ c.clientid, i, why, idle, opens, if (c.session != null) "dropped" else "none" });
+    s.dropDelegs(c.clientid, why);
+    s.removeRecord(c.owner[0..c.owner_len], why);
+    s.clients[i] = null;
+}
+
+/// §8.3, §18.46.3: a successful SEQUENCE renews the lease. A courtesy
+/// client had nothing revoked, so §8.3's "the server MAY renew the
+/// lease" is taken: it is a client that was only quiet, and it leaves
+/// the courtesy state with its opens, delegations, session and slots
+/// intact.
+pub fn renew(s: *Server, c: *Client) void {
+    const t = s.now();
+    if (c.courtesy) {
+        const i = (@intFromPtr(c) - @intFromPtr(&s.clients)) / @sizeOf(?Client);
+        log("courtesy clientid {x} (record {d}) renewed by SEQUENCE after {d} s idle: {d} open(s) kept, session {s}", .{ c.clientid, i, t - c.renewed, s.countOpens(c.clientid), if (c.session != null) "kept" else "none" });
+        c.courtesy = false;
+    }
+    c.renewed = t;
+}
+
+/// §8.4.3: a client whose lease has run out may have everything it
+/// held released, or kept "for a considerable period" while nothing
+/// conflicts. barge keeps it: the first sweep after the lease marks
+/// the client courtesy, and only `courtesy_leases` leases of silence
+/// release it (a ninth EXCHANGE_ID can release one sooner, see
+/// `freeRecord`). A delegation a courtesy client holds is recalled
+/// like any other when a conflict comes, and revoked when the recall
+/// goes unanswered for a lease (§10.4.5). Returns how many records
+/// went. Called under the lock.
+pub fn expire(s: *Server) u32 {
+    const t = s.now();
+    var freed: u32 = 0;
+    for (&s.clients, 0..) |*entry, i| {
+        const c = &(entry.* orelse continue);
+        const idle = t - c.renewed;
+        if (idle <= s.limits.lease) continue;
+        if (idle > @as(i64, courtesy_leases) * s.limits.lease) {
+            s.releaseClient(i, "by the laundromat", idle);
+            freed += 1;
+        } else if (!c.courtesy) {
+            c.courtesy = true;
+            log("lease of clientid {x} (record {d}) expired after {d} s idle: courtesy, {d} open(s) kept, session {s}", .{ c.clientid, i, idle, s.countOpens(c.clientid), if (c.session != null) "kept" else "none" });
+        }
+    }
+    return freed;
+}
+
+/// A record for a new owner. When all are taken, the courtesy clients
+/// (those whose lease has run out) give one up: the one holding the
+/// fewest opens, the longest idle among those. Null if every record
+/// belongs to a client with a live lease. Called under the lock.
+pub fn freeRecord(s: *Server) ?*?Client {
+    const t = s.now();
+    var best: ?usize = null;
+    var best_opens: u32 = 0;
+    var best_idle: i64 = 0;
+    for (&s.clients, 0..) |*entry, i| {
+        const c = entry.* orelse return entry; // a free record
+        const idle = t - c.renewed;
+        if (!c.courtesy and idle <= s.limits.lease) continue;
+        const opens = s.countOpens(c.clientid);
+        if (best == null or opens < best_opens or (opens == best_opens and idle > best_idle)) {
+            best = i;
+            best_opens = opens;
+            best_idle = idle;
+        }
+    }
+    const i = best orelse return null;
+    s.releaseClient(i, "for a new EXCHANGE_ID", best_idle);
+    return &s.clients[i];
+}
+
+pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
+    const verifier = try r.fixed(8);
+    const ownerid = try r.bytes();
+    const flags = try r.word();
+    const state_protect = try r.word();
+    if (state_protect != 0) return error.StateProtectUnsupported;
+    const n_impl = try r.word();
+    if (n_impl > 1) return error.BadLength;
+    var domain: []const u8 = "";
+    var name: []const u8 = "";
+    if (n_impl == 1) {
+        domain = try r.bytes();
+        name = try r.bytes();
+        _ = try r.hyper(); // nii_date seconds
+        _ = try r.word(); // nii_date nseconds
+    }
+    log("  EXCHANGE_ID verifier {x} owner {d} bytes flags 0x{x:0>8}", .{ verifier, ownerid.len, flags });
+    log("    client says it is {s} \"{s}\"", .{ domain, std.mem.trimEnd(u8, name, "\x00") });
+
+    if (ownerid.len > max_owner) return result(w, .exchange_id, .resource);
+    const client: *Client = if (s.findOwner(ownerid)) |c| c else blk: {
+        // §18.35.4 case 1, a new owner: a record and a client id for it
+        const free = s.freeRecord() orelse {
+            log("    all {d} client records in use, none of them courtesy -> resource", .{max_clients});
+            return result(w, .exchange_id, .resource);
+        };
+        free.* = .{ .verifier = @splat(0), .owner = undefined, .owner_len = @intCast(ownerid.len), .clientid = 0, .create_seq = 1, .renewed = s.now() };
+        const record = &free.*.?;
+        @memcpy(record.owner[0..ownerid.len], ownerid);
+        break :blk record;
+    };
+    if (std.mem.eql(u8, &client.verifier, verifier)) {
+        // §18.35.4 case 2: the same client asking again gets the same answer
+        log("    known owner, same verifier -> clientid {x} again", .{client.clientid});
+    } else {
+        // §18.35.4 case 5, or the new record above: a fresh client id, and whatever
+        // session the owner had is gone with the instance that made it; so are its
+        // opens, whose client id no session will carry again
+        var released: u32 = 0;
+        for (&s.opens) |*o| {
+            if (o.*) |held| if (held.clientid == client.clientid) {
+                o.* = null;
+                released += 1;
+            };
+        }
+        if (released > 0) log("    the old clientid {x}'s {d} open(s) released", .{ client.clientid, released });
+        @memcpy(&client.verifier, verifier);
+        if (client.clientid != 0) s.dropDelegs(client.clientid, "client rebooted");
+        client.clientid = (s.boot << 32) | s.next_clientid;
+        s.next_clientid += 1;
+        client.create_seq = 1;
+        client.create_reply_len = 0; // §18.36.4: the slot starts over, with no result to replay
+        client.session = null;
+        client.renewed = s.now();
+        client.courtesy = false;
+        client.reclaimed = false;
+        client.recorded = s.hasRecord(client.owner[0..client.owner_len]);
+        if (client.recorded) log("    the last instance recorded this owner: it may reclaim", .{});
+        log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
+    }
+    const clientid = client.clientid;
+
+    _ = try result(w, .exchange_id, .ok);
+    try w.hyper(clientid);
+    try w.word(client.create_seq); // eir_sequenceid: what the next CREATE_SESSION must carry
+    try w.word(exchgid_flag_use_non_pnfs);
+    try w.word(0); // SP4_NONE
+    try w.hyper(0); // so_minor_id
+    try w.bytes("barge");
+    try w.bytes("barge");
+    try w.word(1);
+    try w.bytes("github.com");
+    try w.bytes("barge 0.1");
+    try w.hyper(0);
+    try w.word(0);
+    return .ok;
+}
+
+pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection) !Status {
+    const clientid = try r.hyper();
+    const seq = try r.word();
+    const flags = try r.word();
+    const fore = try ChannelAttrs.read(r);
+    const back = try ChannelAttrs.read(r);
+    const cb_program = try r.word();
+    const n_sec = try r.word();
+    var i: u32 = 0;
+    while (i < n_sec) : (i += 1) {
+        const flavor: Rpc.AuthFlavor = @fromBackingInt(@intCast(try r.word()));
+        switch (flavor) {
+            .none => {},
+            .sys => {
+                _ = try r.word();
+                const machine = try r.bytes();
+                const uid = try r.word();
+                const gid = try r.word();
+                const gids = try r.word();
+                var g: u32 = 0;
+                while (g < gids) : (g += 1) _ = try r.word();
+                log("    callback credentials: AUTH_SYS uid {d} gid {d} from \"{s}\"", .{ uid, gid, machine });
+            },
+            _ => return error.CallbackSecurityUnsupported,
+        }
+    }
+    log("  CREATE_SESSION clientid {x} seq {d} flags 0x{x} cb_program 0x{x}", .{ clientid, seq, flags, cb_program });
+    log("    asked:   request {d} response {d} cached {d} ops {d} slots {d}", .{ fore.maxrequestsize, fore.maxresponsesize, fore.maxresponsesize_cached, fore.maxoperations, fore.maxrequests });
+
+    const client = s.findClient(clientid) orelse {
+        log("    no client with that id -> stale_clientid", .{});
+        return result(w, .create_session, .stale_clientid);
+    };
+    if (seq +% 1 == client.create_seq and client.create_reply_len > 0) {
+        // §18.36.4: "the server returns the cached result", the bytes sent the first
+        // time, whether or not the session they name has been destroyed since
+        const cached = client.create_reply[0..client.create_reply_len];
+        log("    CREATE_SESSION seq {d} again -> the first result, {d} bytes, session {x}, {s}", .{ seq, cached.len, cached[8..12], if (client.session != null) "which stands" else "which is gone" });
+        try w.fixed(cached);
+        return .ok;
+    }
+    if (seq != client.create_seq) {
+        log("    CREATE_SESSION seq {d}, expected {d} -> seq_misordered", .{ seq, client.create_seq });
+        return result(w, .create_session, .seq_misordered);
+    }
+
+    const granted: ChannelAttrs = .{
+        .headerpadsize = 0,
+        .maxrequestsize = @min(fore.maxrequestsize, s.limits.max_request),
+        .maxresponsesize = @min(fore.maxresponsesize, s.limits.max_response),
+        .maxresponsesize_cached = @min(fore.maxresponsesize_cached, s.limits.max_cached),
+        .maxoperations = @min(fore.maxoperations, s.limits.max_ops),
+        .maxrequests = @min(fore.maxrequests, s.limits.slots),
+        .rdma_ird = null,
+    };
+    log("    granted: request {d} response {d} cached {d} ops {d} slots {d}", .{ granted.maxrequestsize, granted.maxresponsesize, granted.maxresponsesize_cached, granted.maxoperations, granted.maxrequests });
+
+    var sessionid: [16]u8 = undefined;
+    std.mem.writeInt(u64, sessionid[0..8], clientid, .big);
+    std.mem.writeInt(u64, sessionid[8..16], seq, .big);
+    client.session = .{ .id = sessionid, .clientid = clientid, .granted = granted, .csr_flags = sessionFlags(flags), .back_attrs = backGranted(back) };
+    if (sessionFlags(flags) & create_session_flag_conn_back_chan != 0) {
+        // §18.36.3: this connection is now also the session's backchannel
+        client.session.?.back = .{ .conn = conn, .program = cb_program };
+        log("    backchannel: this connection, program 0x{x}, 1 slot", .{cb_program});
+    }
+    client.create_seq = seq + 1;
+
+    const start = w.pos;
+    _ = try result(w, .create_session, .ok);
+    try w.fixed(&sessionid);
+    try w.word(seq);
+    try w.word(sessionFlags(flags));
+    try granted.write(w);
+    try backGranted(back).write(w);
+    // the slot of §18.36.4 keeps what was just sent
+    const sent = w.buf[start..w.pos];
+    @memcpy(client.create_reply[0..sent.len], sent);
+    client.create_reply_len = @intCast(sent.len);
+    return .ok;
+}
+
+/// The flags CREATE_SESSION answers: never PERSIST, since nothing is
+/// on disk; CONN_BACK_CHAN if the client asked and barge can use it.
+pub fn sessionFlags(asked: u32) u32 {
+    const back = if (delegations) create_session_flag_conn_back_chan else 0;
+    return asked & back;
+}
+
+/// One callback at a time, so one backchannel slot (§18.36.3).
+pub fn backGranted(asked: ChannelAttrs) ChannelAttrs {
+    var a = asked;
+    a.maxrequests = 1;
+    return a;
+}
+
+pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, position: u32, nops: u32) !Status {
+    const sessionid = try r.fixed(16);
+    const sequenceid = try r.word();
+    const slotid = try r.word();
+    const highest = try r.word();
+    const cachethis = try r.boolean();
+    if (position != 0) {
+        log("  SEQUENCE at position {d} -> sequence_pos", .{position});
+        return result(w, .sequence, .sequence_pos);
+    }
+    s.hold();
+    defer s.release();
+    const client = s.findSession(sessionid) orelse {
+        log("  SEQUENCE for session {x}, which no client has -> badsession", .{sessionid[0..4]});
+        return result(w, .sequence, .badsession);
+    };
+    const idle = s.now() - client.renewed;
+    if (idle > @as(i64, courtesy_leases) * s.limits.lease) {
+        // ten leases of silence: the sweeper has not looked yet, but the state is gone all the same
+        s.releaseClient((@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), "by a late SEQUENCE", idle);
+        log("  SEQUENCE for session {x}, whose client was released -> badsession", .{sessionid[0..4]});
+        return result(w, .sequence, .badsession);
+    }
+    const session = &client.session.?;
+    seq.clientid = client.clientid;
+    const granted = session.granted;
+    if (nops > granted.maxoperations) {
+        // §18.36.3: more operations than the session was granted; nfsd checks this before the slot
+        log("  SEQUENCE in a compound of {d} ops, {d} granted -> too_many_ops", .{ nops, granted.maxoperations });
+        return result(w, .sequence, .too_many_ops);
+    }
+    if (slotid >= granted.maxrequests) {
+        log("  SEQUENCE slot {d} of {d} granted -> badslot", .{ slotid, granted.maxrequests });
+        return result(w, .sequence, .badslot);
+    }
+    const slot = &session.slots[slotid];
+    // The whole COMPOUND argument; hash, seq and state are read and written under the same lock.
+    const hash = std.hash.Wyhash.hash(0, r.buf);
+    if (slot.state != .idle and sequenceid == slot.seq and hash != slot.hash) {
+        // §2.10.6.1.3.1: same slot, same sequence id, different request: not a retry.
+        log("  SEQUENCE slot {d} seq {d} again with other arguments -> seq_false_retry", .{ slotid, sequenceid });
+        return result(w, .sequence, .seq_false_retry);
+    }
+    if (slot.state == .busy) {
+        // §2.10.6.2: the request on this slot is still running; the answer is "ask again"
+        log("  SEQUENCE slot {d} seq {d} while seq {d} is still running -> delay", .{ slotid, sequenceid, slot.seq });
+        return result(w, .sequence, .delay);
+    }
+    if (slot.state == .done and sequenceid == slot.seq) {
+        log("  SEQUENCE slot {d} seq {d} again -> {d} cached bytes", .{ slotid, sequenceid, slot.len });
+        w.pos = seq.body_at;
+        try w.fixed(slot.reply[0..slot.len]);
+        seq.replayed = true;
+        s.renew(client); // §8.3: a reply from the cache renews too
+        return .ok;
+    }
+    if (sequenceid != slot.seq +% 1) {
+        log("  SEQUENCE slot {d} seq {d} after seq {d} -> seq_misordered", .{ slotid, sequenceid, slot.seq });
+        return result(w, .sequence, .seq_misordered);
+    }
+    slot.seq = sequenceid;
+    slot.hash = hash;
+    slot.state = .busy;
+    slot.len = 0;
+    s.renew(client); // §18.46.3: SEQUENCE returning NFS4_OK renews the lease
+    @memcpy(&seq.sessionid, sessionid);
+    seq.slot = slotid;
+    seq.cachethis = cachethis;
+    log("  SEQUENCE slot {d}/{d} seq {d} cachethis={}", .{ slotid, highest, sequenceid, cachethis });
+    _ = try result(w, .sequence, .ok);
+    try w.fixed(sessionid);
+    try w.word(sequenceid);
+    try w.word(slotid);
+    try w.word(granted.maxrequests - 1);
+    try w.word(granted.maxrequests - 1);
+    try w.word(0); // sr_status_flags
+    seq.seq_end = w.pos;
+    return .ok;
+}
+
+/// The compound is done: keep its reply in the slot, whole if the
+/// client asked for that, otherwise as the SEQUENCE result followed by
+/// the second operation answering NFS4ERR_RETRY_UNCACHED_REP (§2.10.6.1.3).
+pub fn remember(s: *Server, sessionid: [16]u8, slotid: u32, seq: *const Sequenced, body: []const u8) !void {
+    s.hold();
+    defer s.release();
+    // The session may have been destroyed while the compound ran; then there is nothing to keep it in.
+    const client = s.findSession(&sessionid) orelse return;
+    const slot = &client.session.?.slots[slotid];
+    var cw: Xdr.Writer = .{ .buf = &slot.reply };
+    if (seq.cachethis or seq.second_op == null) {
+        try cw.fixed(body);
+    } else {
+        try cw.fixed(body[0 .. seq.seq_end - seq.body_at]);
+        _ = try result(&cw, seq.second_op.?, .retry_uncached_rep);
+        cw.patch(0, @backingInt(Status.retry_uncached_rep));
+        cw.patch(seq.count_at - seq.body_at, 2);
+    }
+    slot.len = @intCast(cw.pos);
+    slot.state = .done;
+}
+
+/// The compound failed after its SEQUENCE, so there is no reply to
+/// keep: give the slot back as it was before this request.
+pub fn forgetSlot(s: *Server, sessionid: [16]u8, slotid: u32) void {
+    s.hold();
+    defer s.release();
+    // Destroyed while the compound ran: there is no slot to give back.
+    const client = s.findSession(&sessionid) orelse return;
+    const slot = &client.session.?.slots[slotid];
+    slot.seq -%= 1;
+    slot.state = .idle;
+}

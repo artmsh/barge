@@ -7,7 +7,7 @@ asks for its GETATTR and PUTFH "/etc" + LOOKUP: with `etc` a symlink to /etc in
 the export, the server must refuse (NOTDIR / SYMLINK), not answer with the
 server's own /etc/hosts.
 
-    python3 tools/readlink.py <host> <port> name...
+    python3 tools/protocol/readlink.py <host> <port> name...
 """
 
 import sys

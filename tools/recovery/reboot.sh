@@ -1,6 +1,7 @@
 #!/bin/zsh
 # reboot.sh BIN CLIENT DOWN [change] — CLIENT holds deleg.txt open and reads it every second for 40 s; at 5 s barge
 # is killed and DOWN s later started again with the same key. change: deleg.txt is rewritten on the NAS while barge is down.
+script_dir=${0:A:h}
 bin=$1; client=$2; down=$3; what=${4:-none}; S=$(ssh $client "command -v sudo > /dev/null && echo sudo || true")
 B=/mnt/HD/HD_a2/Public/barge-bench
 start() { # start BIN logging to $1, retrying while the port is taken; never leave the client without a server for long
@@ -13,7 +14,7 @@ start() { # start BIN logging to $1, retrying while the port is taken; never lea
 ssh nas-root "printf 'first version\n' > $B/deleg.txt; pidof $bin && echo ALREADY RUNNING"
 start $bin-boot1.log || exit 1
 ssh $client "$S dmesg -C; $S mkdir -p /mnt/barge && $S mount -t nfs -o vers=4.1,port=20490 192.168.88.22:/ /mnt/barge && cat /mnt/barge/deleg.txt > /dev/null"
-ssh $client "python3 - /mnt/barge/deleg.txt 40" < reader.py > reader.out &
+ssh $client "python3 - /mnt/barge/deleg.txt 40" < "$script_dir/../delegations/reader.py" > reader.out &
 reader=$!
 sleep 5
 ssh nas-root "kill \$(pidof $bin)"; echo "barge killed"

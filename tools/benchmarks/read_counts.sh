@@ -1,8 +1,8 @@
 #!/bin/bash
 # Part 3, exercise 5: READs the Mac sends per file for one set of mount options,
 # beside what nfs_buf_read_rpc predicts for the sizes the mount actually got.
-# usage: tools/read_counts.sh <barge binary> <port> <export dir> <mount opts> [file...]
-# e.g.   tools/read_counts.sh zig-out/bin/barge 20500 /tmp/exp rsize=65536,wsize=262144
+# usage: tools/benchmarks/read_counts.sh <barge binary> <port> <export dir> <mount opts> [file...]
+# e.g.   tools/benchmarks/read_counts.sh zig-out/bin/barge 20500 /tmp/exp rsize=65536,wsize=262144
 # Default files: every regular file at the top of the export dir.
 # Starts its own server on <port> (stderr -> log), mounts with soft,retrycnt=1, reads
 # each file once with cat, unmounts, and kills only the server it started.

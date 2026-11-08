@@ -1,0 +1,334 @@
+//! Open owners, share reservations and stateid validation.
+const std = @import("std");
+const Xdr = @import("../xdr.zig");
+const Export = @import("../export.zig");
+const log = @import("../log.zig").log;
+const protocol = @import("protocol.zig");
+const Server = @import("server.zig");
+const Status = protocol.Status;
+const max_owner = Server.max_owner;
+const deny_read = Server.deny_read;
+const max_opens = Server.max_opens;
+const max_delegs = Server.max_delegs;
+const Sequenced = Server.Sequenced;
+const Stateid = Server.Stateid;
+const result = @import("compound.zig").result;
+
+/// The special stateid that means "the current one" (§8.2.3).
+pub fn isCurrent(sid: Stateid) bool {
+    return sid.seqid == 1 and std.mem.allEqual(u8, &sid.other, 0);
+}
+
+/// The stateid an operation was given, with the special value replaced by
+/// the current stateid; null when the compound has none to put there.
+pub fn resolve(sid: Stateid, seq: *const Sequenced) ?Stateid {
+    return if (isCurrent(sid)) seq.current_sid else sid;
+}
+
+/// §9.7's test against every open on the file, the client's own
+/// included, and another client's delegation counting as a read. On a
+/// read-only export every access is a read, so only DENY_READ refuses.
+pub fn shareConflict(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64) bool {
+    for (s.opens) |entry| {
+        const o = entry orelse continue;
+        if (!o.fh.eql(&fh)) continue;
+        if (access & o.deny != 0 or deny & o.access & 0x3 != 0) return true;
+    }
+    for (s.delegs) |entry| {
+        const d = entry orelse continue;
+        if (d.fh.eql(&fh) and d.clientid != clientid and deny & deny_read != 0) return true;
+    }
+    return false;
+}
+
+pub fn readStateid(r: *Xdr.Reader) !Stateid {
+    const seqid = try r.word();
+    var sid: Stateid = .{ .seqid = seqid, .other = undefined };
+    @memcpy(&sid.other, try r.fixed(12));
+    return sid;
+}
+
+/// A stateid's "other" field is ours to define: the server's boot
+/// time, the slot in `opens`, and that slot's generation, so a
+/// stateid from a previous run or a closed open is recognised as such.
+pub fn stateidOf(s: *Server, slot: usize) Stateid {
+    var sid: Stateid = .{ .seqid = s.opens[slot].?.seqid, .other = undefined };
+    std.mem.writeInt(u32, sid.other[0..4], @truncate(s.boot), .big);
+    std.mem.writeInt(u32, sid.other[4..8], @intCast(slot), .big);
+    std.mem.writeInt(u32, sid.other[8..12], s.opens[slot].?.gen, .big);
+    return sid;
+}
+
+pub fn writeStateid(s: *Server, w: *Xdr.Writer, slot: usize) !void {
+    const sid = s.stateidOf(slot);
+    try w.word(sid.seqid);
+    try w.fixed(&sid.other);
+}
+
+pub fn writeDelegStateid(s: *Server, w: *Xdr.Writer, i: usize) !void {
+    try w.word(1);
+    try w.word(@truncate(s.boot));
+    try w.word(@intCast(max_opens + i));
+    try w.word(s.delegs[i].?.gen);
+}
+
+/// The same four checks for a delegation's stateid.
+pub fn lookupDeleg(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?usize {
+    const boot = std.mem.readInt(u32, sid.other[0..4], .big);
+    const slot = std.mem.readInt(u32, sid.other[4..8], .big);
+    const gen = std.mem.readInt(u32, sid.other[8..12], .big);
+    if (boot != @as(u32, @truncate(s.boot)) or slot < max_opens or slot >= max_opens + max_delegs) return null;
+    const d = s.delegs[slot - max_opens] orelse return null;
+    if (d.gen != gen or !d.fh.eql(&fh)) return null;
+    if (d.clientid != clientid) return null;
+    return slot - max_opens;
+}
+
+/// §8.2.4's four checks on a stateid that is not special: the index
+/// is in the table, the generation matches, the filehandle matches,
+/// and the entry belongs to the client the session belongs to.
+pub fn lookupOpen(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?usize {
+    const boot = std.mem.readInt(u32, sid.other[0..4], .big);
+    const slot = std.mem.readInt(u32, sid.other[4..8], .big);
+    const gen = std.mem.readInt(u32, sid.other[8..12], .big);
+    if (boot != @as(u32, @truncate(s.boot)) or slot >= max_opens) return null;
+    const o = s.opens[slot] orelse return null;
+    if (o.gen != gen or !o.fh.eql(&fh)) return null;
+    if (o.clientid != clientid) return null;
+    return slot;
+}
+
+/// §8.2.2's rule for the seqid of an open's stateid: zero means the
+/// current one; an older one is OLD_STATEID, a newer one BAD_STATEID.
+/// The comparison wraps, as nfsd's does.
+pub fn checkSeqid(s: *Server, sid: Stateid, slot: usize) Status {
+    const current = s.opens[slot].?.seqid;
+    if (sid.seqid == 0 or sid.seqid == current) return .ok;
+    const ahead: i32 = @bitCast(sid.seqid -% current);
+    return if (ahead < 0) .old_stateid else .bad_stateid;
+}
+
+pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, seq: *Sequenced) !Status {
+    _ = try r.word(); // seqid: "MAY have any value, and the server MUST ignore" it
+    const share_access = try r.word();
+    const share_deny = try r.word();
+    const owner_clientid = try r.hyper();
+    const owner = try r.bytes();
+    if (owner.len > max_owner) return result(w, .open, .resource);
+    const opentype = try r.word();
+    const start = current.* orelse return result(w, .open, .nofilehandle);
+    const creating = opentype != 0; // OPEN4_CREATE
+    var exclusive = false;
+    if (creating) {
+        if (!s.writable) {
+            log("  OPEN with create on a read-only export -> rofs", .{});
+            return result(w, .open, .rofs);
+        }
+        const mode = try r.word(); // createmode4
+        switch (mode) {
+            0, 1 => { // UNCHECKED4 / GUARDED4: a fattr4 of create attributes
+                const nbits = try r.word();
+                var i: u32 = 0;
+                while (i < nbits) : (i += 1) _ = try r.word();
+                _ = try r.bytes(); // attrlist, ignored: barge creates 0644 files
+            },
+            2 => _ = try r.fixed(8), // EXCLUSIVE4: an 8-byte create verifier, ignored
+            3 => { // EXCLUSIVE4_1: a verifier then a fattr4 -- what O_EXCL sends on 4.1 and 4.2
+                _ = try r.fixed(8); // createverf4, ignored: barge keeps no verifier
+                const nbits = try r.word();
+                var i: u32 = 0;
+                while (i < nbits) : (i += 1) _ = try r.word();
+                _ = try r.bytes(); // attrlist, ignored
+            },
+            else => {
+                log("  OPEN createmode {d} -> notsupp", .{mode});
+                return result(w, .open, .notsupp);
+            },
+        }
+        exclusive = mode != 0; // GUARDED, EXCLUSIVE and EXCLUSIVE4_1 forbid an existing file
+    }
+    if (share_deny > 3) return result(w, .open, .inval); // §18.16.3
+    const client = s.findClient(seq.clientid) orelse return result(w, .open, .stale_clientid);
+    const claim = try r.word();
+    var reclaim_deleg: u32 = 0;
+    const fh: Export.Fh = switch (claim) {
+        0 => blk: { // CLAIM_NULL: a name in the current directory
+            const name = try r.bytes();
+            if (name.len == 0) return result(w, .open, .inval);
+            const pst = s.export_dir.stat(s.io, start) catch return result(w, .open, .noent);
+            if (pst.kind != .directory) return result(w, .open, .notdir); // nfsd: fh_verify(..., S_IFDIR, ...)
+            if (creating) break :blk s.export_dir.createChild(start, name, exclusive) catch |err| return result(w, .open, switch (err) {
+                error.NameTooLong => .nametoolong,
+                error.BadName => .inval,
+                error.Access => .access,
+                error.Exist => .exist,
+                else => .serverfault,
+            });
+            break :blk s.export_dir.child(start, name) catch |err|
+                return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
+        },
+        1 => blk: { // CLAIM_PREVIOUS: the current filehandle is the file the client had open
+            reclaim_deleg = try r.word(); // the delegation it had on it: 0 none, 1 read
+            if (client.reclaimed) {
+                log("  OPEN claim 1 \"{s}\" after this client's RECLAIM_COMPLETE -> no_grace", .{start.label()});
+                return result(w, .open, .no_grace);
+            }
+            if (!s.inGrace()) {
+                log("  OPEN claim 1 \"{s}\" after the grace period -> no_grace", .{start.label()});
+                return result(w, .open, .no_grace);
+            }
+            if (!client.recorded) {
+                log("  OPEN claim 1 \"{s}\" from a client the last instance did not record -> reclaim_bad", .{start.label()});
+                return result(w, .open, .reclaim_bad);
+            }
+            break :blk start;
+        },
+        4 => start, // CLAIM_FH: the current filehandle is the file itself
+        2, 5 => blk: { // CLAIM_DELEGATE_CUR, CLAIM_DELEG_CUR_FH: an open made under a delegation being returned
+            const sid = try readStateid(r);
+            const fh = if (claim == 2) s.export_dir.child(start, try r.bytes()) catch return result(w, .open, .noent) else start;
+            if (s.lookupDeleg(sid, fh, seq.clientid) == null) {
+                log("  OPEN claim {d} \"{s}\" with a delegation that is not this client's -> bad_stateid", .{ claim, fh.label() });
+                return result(w, .open, .bad_stateid);
+            }
+            break :blk fh;
+        },
+        else => {
+            log("  OPEN claim {d} -> notsupp", .{claim});
+            return result(w, .open, .notsupp);
+        },
+    };
+    if (claim != 1) {
+        // §8.4.2.1: "NFS4ERR_GRACE must always be returned to clients
+        // attempting a non-reclaim lock request before doing their own
+        // global RECLAIM_COMPLETE"
+        if (!client.reclaimed) {
+            log("  OPEN \"{s}\" claim {d} before this client's RECLAIM_COMPLETE -> grace", .{ fh.label(), claim });
+            return result(w, .open, .grace);
+        }
+        // and during the grace period, anything a reclaim could conflict with
+        if (s.inGrace() and (share_deny & deny_read != 0 or s.deny_grace)) {
+            log("  OPEN \"{s}\" deny {d} in the grace period{s} -> grace", .{ fh.label(), share_deny, if (s.deny_grace) ", after an instance that denied reads" else "" });
+            return result(w, .open, .grace);
+        }
+    }
+    const want = share_access & 0xff00; // §18.16.3: OPEN4_SHARE_ACCESS_WANT_*
+    if (share_access & 0x2 != 0 and !s.writable) { // OPEN4_SHARE_ACCESS_WRITE
+        log("  OPEN \"{s}\" for write on a read-only export -> rofs", .{fh.label()});
+        return result(w, .open, .rofs);
+    }
+    const st = s.export_dir.stat(s.io, fh) catch return result(w, .open, .noent);
+    switch (st.kind) {
+        .file => {},
+        .directory => return result(w, .open, .isdir),
+        .symlink => return result(w, .open, .symlink),
+        .other => return result(w, .open, .wrong_type),
+    }
+    if (st.mode & 0o444 == 0) return result(w, .open, .access);
+    // the directory the file was opened in, for change_info: CLAIM_NULL
+    // names it; a claim by handle has none, and nfsd answers zeros
+    const dir_change: u64 = if (claim == 0 or claim == 2)
+        (s.export_dir.stat(s.io, start) catch return result(w, .open, .noent)).change()
+    else
+        0;
+    if (s.shareConflict(fh, share_access & 0x3, share_deny, seq.clientid)) {
+        const status: Status = if (claim == 1) .reclaim_conflict else .share_denied;
+        log("  OPEN \"{s}\" claim {d} deny {d}: another open's share reservation refuses it -> {t}", .{ fh.label(), claim, share_deny, status });
+        return result(w, .open, status);
+    }
+    if (share_deny & deny_read != 0) s.recordDeny() catch |err| {
+        log("  OPEN \"{s}\" deny {d}: barge.deny not written ({t}) -> serverfault", .{ fh.label(), share_deny, err });
+        return result(w, .open, .serverfault);
+    };
+    const upgraded = s.upgradeOpen(fh, share_access, share_deny, seq.clientid, owner);
+    const slot = upgraded orelse s.allocOpen(fh, share_access, share_deny, seq.clientid, owner) orelse {
+        log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.label(), max_opens });
+        return result(w, .open, .resource);
+    };
+    // §18.16.3: the owner's clientid field "MUST be ignored"; the client is the session's
+    log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.label(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
+    if (upgraded != null) log("  OPEN \"{s}\": this owner had it open; slot {d} upgraded to seqid {d}", .{ fh.label(), slot, s.opens[slot].?.seqid });
+    current.* = fh;
+    const deleg = switch (claim) {
+        1 => if (reclaim_deleg == 1) s.grantRecalled(fh, seq) else null,
+        2, 5 => null,
+        // a client that opened for write gets no read delegation: it would
+        // only have to be recalled by that same client's first WRITE or COPY
+        else => if (share_access & 0x2 != 0) null else s.grant(fh, want, seq),
+    };
+    _ = try result(w, .open, .ok);
+    try s.writeStateid(w, slot);
+    seq.current_sid = s.stateidOf(slot); // §16.2.3.1.2: an operation that returns a stateid sets the current one
+    try w.word(1); // change_info4.atomic
+    try w.hyper(dir_change); // before
+    try w.hyper(dir_change); // after: a read-only directory did not change
+    try w.word(0); // rflags
+    try w.word(0); // attrset: an empty bitmap, nothing was created
+    const i = deleg orelse {
+        try w.word(0); // OPEN_DELEGATE_NONE
+        return .ok;
+    };
+    try w.word(1); // OPEN_DELEGATE_READ
+    try s.writeDelegStateid(w, i);
+    // recall: true for a reclaimed delegation (§10.2.1)
+    try w.word(@intFromBool(s.delegs[i].?.state == .recalled));
+    // nfsace4: who may open the file without asking (§6.2.1)
+    try w.word(0); // ACE4_ACCESS_ALLOWED_ACE_TYPE
+    try w.word(0); // no flags
+    try w.word(0x0000_0001 | 0x0000_0080); // ACE4_READ_DATA | ACE4_READ_ATTRIBUTES
+    try w.bytes("EVERYONE@");
+    return .ok;
+}
+
+pub fn allocOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
+    for (&s.opens, 0..) |*slot, i| {
+        if (slot.* != null) continue;
+        slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .deny = deny, .clientid = clientid, .owner = undefined, .owner_len = @intCast(owner.len) };
+        @memcpy(slot.*.?.owner[0..owner.len], owner);
+        s.next_gen += 1;
+        return i;
+    }
+    return null;
+}
+
+/// §9.9: an OPEN by an open-owner that has the file open already is
+/// that open, upgraded: the same `other`, the next seqid, and the union
+/// of the access and deny bits. One CLOSE ends both.
+pub fn upgradeOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
+    for (&s.opens, 0..) |*entry, i| {
+        if (entry.*) |*o| if (o.clientid == clientid and o.fh.eql(&fh) and std.mem.eql(u8, o.owner[0..o.owner_len], owner)) {
+            o.access |= access;
+            o.deny |= deny;
+            o.seqid = if (o.seqid == 0xffff_ffff) 1 else o.seqid + 1; // §8.2.2: after the largest, one
+            return i;
+        };
+    }
+    return null;
+}
+
+pub fn close(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
+    _ = try r.word(); // seqid, ignored like OPEN's
+    const fh = current orelse return result(w, .close, .nofilehandle);
+    const sid = resolve(try readStateid(r), seq) orelse {
+        log("  CLOSE \"{s}\" with the current stateid, when nothing in this compound returned one -> bad_stateid", .{fh.label()});
+        return result(w, .close, .bad_stateid);
+    };
+    const slot = s.lookupOpen(sid, fh, seq.clientid) orelse {
+        log("  CLOSE \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
+        return result(w, .close, .bad_stateid);
+    };
+    const generation = s.checkSeqid(sid, slot);
+    if (generation != .ok) {
+        log("  CLOSE \"{s}\" slot {d} with seqid {d}, not its {d} -> {t}", .{ fh.label(), slot, sid.seqid, s.opens[slot].?.seqid, generation });
+        return result(w, .close, generation);
+    }
+    log("  CLOSE \"{s}\" slot {d}", .{ fh.label(), slot });
+    s.opens[slot] = null;
+    _ = try result(w, .close, .ok);
+    // §18.2.4: the returned stateid is deprecated, and the server SHOULD
+    // hand back the invalid special stateid so any use of it fails.
+    try w.word(0xffff_ffff);
+    try w.fixed(&[12]u8{ 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0 });
+    seq.current_sid = .{ .seqid = 0xffff_ffff, .other = @splat(0) }; // nfsd does the same: the next use of it fails
+    return .ok;
+}

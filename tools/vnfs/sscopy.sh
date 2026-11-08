@@ -1,6 +1,7 @@
 #!/bin/zsh
 # sscopy.sh CLIENT — Server Side Copy on the NAS from CLIENT (laptop-mbp, Linux): a real cp on a vers=4.2 mount
 # (which becomes COPY) and on a vers=4.1 mount (which falls back to WRITE), then the custom client's vsscopy vs vcopy.
+script_dir=${0:A:h}
 client=$1; S=$(ssh $client "command -v sudo >/dev/null && echo sudo || true")
 B=/mnt/HD/HD_a2/Public/barge-bench; CP=$B/copy; N=${2:-1000}
 ssh nas-root "test -f $CP/f$(printf %04d $((N-1)))" || ssh nas-root "mkdir -p $CP; i=0; while [ \$i -lt $N ]; do printf '%04dxxxxxxxx\n' \$i > $CP/f\$(printf %04d \$i); i=\$((i+1)); done"
@@ -19,7 +20,7 @@ ssh $client "$S mount -t nfs -o vers=4.1,port=20490 192.168.88.22:/ /mnt/barge &
 echo "  WRITE operations: $(( $(writes) - wb ))"
 echo "== $N files of ~14 B: vsscopy (server-side) vs vcopy (through the client) =="
 ssh nas-root "rm -f $CP/*.c"
-for D in 1 4 16; do ssh $client "python3 - sscopy 192.168.88.22 copy $N $D" < vread.py; ssh nas-root "rm -f $CP/*.c"; done
-for D in 1 4 16; do ssh $client "python3 - vcopy 192.168.88.22 copy $N $D" < vread.py; ssh nas-root "rm -f $CP/*.c"; done
+for D in 1 4 16; do ssh $client "python3 - sscopy 192.168.88.22 copy $N $D" < "$script_dir/vread.py"; ssh nas-root "rm -f $CP/*.c"; done
+for D in 1 4 16; do ssh $client "python3 - vcopy 192.168.88.22 copy $N $D" < "$script_dir/vread.py"; ssh nas-root "rm -f $CP/*.c"; done
 ssh nas-root "kill \$(pidof barge13); rm -f $CP/*.c $CP/big"
 scp -q nas-root:/opt/tmp/barge13-copy.log .

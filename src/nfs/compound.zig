@@ -1,0 +1,332 @@
+//! COMPOUND dispatch and operation ordering.
+const std = @import("std");
+const Xdr = @import("../xdr.zig");
+const Rpc = @import("../rpc.zig");
+const Export = @import("../export.zig");
+const Connection = @import("../transport.zig").Connection;
+const log = @import("../log.zig").log;
+const protocol = @import("protocol.zig");
+const Server = @import("server.zig");
+const Op = protocol.Op;
+const Status = protocol.Status;
+const reply_cache_bytes = protocol.reply_cache_bytes;
+const Trailer = protocol.Trailer;
+const Sequenced = Server.Sequenced;
+
+pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !?Trailer {
+    var r: Xdr.Reader = .{ .buf = call.args };
+    const tag = try r.bytes();
+    const minorversion = try r.word();
+    const nops = try r.word();
+    log("COMPOUND \"{s}\" minor {d}, {d} op{s}", .{ tag, minorversion, nops, if (nops == 1) "" else "s" });
+
+    const status_at = try w.hole();
+    try w.bytes(tag);
+    const count_at = try w.hole();
+
+    if (minorversion != 1 and minorversion != 2) {
+        // barge serves NFSv4.1 and, from this part, NFSv4.2 (RFC 7862
+        // §1.2: 4.2 is a superset of 4.1). nfsd serves 0, 1 and 2.
+        w.patch(status_at, @backingInt(Status.minor_vers_mismatch));
+        return null;
+    }
+
+    var seq: Sequenced = .{ .body_at = status_at, .count_at = count_at, .conn = conn, .minor = minorversion };
+    errdefer if (seq.slot) |slot| s.forgetSlot(seq.sessionid, slot);
+    var done: u32 = 0;
+    var status: Status = .ok;
+    var current: ?Export.Fh = null;
+    var saved: ?Export.Fh = null;
+    while (done < nops and status == .ok) : (done += 1) {
+        const op: Op = @fromBackingInt(@intCast(try r.word()));
+        if (done == 0 and !startsCompound(op)) {
+            try w.word(@backingInt(op));
+            status = .op_not_in_session;
+            try w.word(@backingInt(status));
+            log("  {t} first, without a SEQUENCE -> {t}", .{ op, status });
+            done += 1;
+            break;
+        }
+        if (done == 1) seq.second_op = op;
+        const op_at = w.pos;
+        seq.last_op = done + 1 == nops;
+        status = (if (op == .sequence) s.sequenceOp(&r, w, &seq, done, nops) else s.operation(op, &r, w, &current, &saved, &seq)) catch |err| switch (err) {
+            error.NoSpace => blk: {
+                // §2.10.6.4: the reply has outgrown ca_maxresponsesize at this operation
+                w.pos = op_at;
+                const st: Status = if (seq.cachethis) .rep_too_big_to_cache else .rep_too_big;
+                log("  {t} reply would not fit the {d}-byte response -> {t}", .{ op, s.limits.max_response, st });
+                break :blk try result(w, op, st);
+            },
+            else => return err,
+        };
+        if (seq.replayed) return null;
+        if (seq.cachethis and w.pos - seq.body_at > reply_cache_bytes) {
+            // §2.10.6.4: a reply the client asked to have cached has to fit the cache.
+            w.pos = op_at;
+            status = try result(w, op, .rep_too_big_to_cache);
+            log("  {t} reply would not fit the {d}-byte cache -> {t}", .{ op, reply_cache_bytes, status });
+        }
+    }
+    w.patch(status_at, @backingInt(status));
+    w.patch(count_at, done);
+    if (seq.slot) |slot| try s.remember(seq.sessionid, slot, &seq, w.written()[seq.body_at..]);
+    return seq.trailer;
+}
+
+pub fn startsCompound(op: Op) bool {
+    return switch (op) {
+        .sequence, .exchange_id, .create_session, .destroy_session, .destroy_clientid, .bind_conn_to_session => true,
+        else => false,
+    };
+}
+
+/// The operations that change the client, session or open state run
+/// one at a time; the rest only read the export, and run together.
+pub fn changesState(op: Op) bool {
+    return switch (op) {
+        .exchange_id, .create_session, .destroy_session, .destroy_clientid, .open, .close, .delegreturn => true,
+        else => false,
+    };
+}
+
+pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, saved: *?Export.Fh, seq: *Sequenced) !Status {
+    const guarded = changesState(op);
+    if (guarded) s.hold();
+    defer if (guarded) s.release();
+    const num = @backingInt(op);
+    if (num >= 59 and num <= 71 and seq.minor < 2) {
+        // an NFSv4.2 operation in a minor-version-1 compound
+        log("  {t} is a minor-version-2 operation under minor version 1 -> op_illegal", .{op});
+        return result(w, .illegal, .op_illegal);
+    }
+    switch (op) {
+        .write => return s.writeOp(r, w, current.*, seq),
+        .commit => return s.commitOp(r, w, current.*),
+        .copy => return s.copyOp(r, w, current.*, saved.*, seq),
+        .exchange_id => return s.exchangeId(r, w),
+        .create_session => return s.createSession(r, w, seq.conn),
+        .savefh => {
+            const fh = current.* orelse return result(w, op, .nofilehandle);
+            saved.* = fh;
+            seq.saved_sid = seq.current_sid; // §18.28.3: the stateid is saved with the filehandle
+            log("  SAVEFH \"{s}\"", .{fh.label()});
+            return result(w, op, .ok);
+        },
+        .restorefh => {
+            const fh = saved.* orelse return result(w, op, .restorefh);
+            current.* = fh;
+            if (seq.saved_sid) |sid| seq.current_sid = sid; // and restored with it, when one was saved
+            log("  RESTOREFH \"{s}\"", .{fh.label()});
+            return result(w, op, .ok);
+        },
+        .open => return s.open(r, w, current, seq),
+        .close => return s.close(r, w, current.*, seq),
+        .delegreturn => return s.delegreturn(r, w, current.*, seq),
+        .read => return s.read(r, w, current.*, seq),
+        .readlink => {
+            const fh = current.* orelse return result(w, op, .nofilehandle);
+            const st = s.export_dir.stat(s.io, fh) catch return result(w, op, .noent);
+            switch (st.kind) {
+                .symlink => {},
+                .directory => return result(w, op, .isdir),
+                else => return result(w, op, .wrong_type),
+            }
+            var buf: [Export.link_max]u8 = undefined;
+            const target = s.export_dir.readlink(fh, &buf) catch |err| {
+                log("  READLINK \"{s}\" -> {t}", .{ fh.label(), err });
+                return result(w, op, switch (err) {
+                    error.NameTooLong => .nametoolong,
+                    error.NoEnt => .noent,
+                    error.Access => .access,
+                    error.Stale => .stale,
+                    error.Inval => .wrong_type, // replaced between the stat and now
+                    error.Io => .serverfault,
+                });
+            };
+            // The text is the client's to interpret (§18.24.4): the server never follows it.
+            log("  READLINK \"{s}\" -> \"{s}\"", .{ fh.label(), target });
+            _ = try result(w, op, .ok);
+            try w.bytes(target);
+            return .ok;
+        },
+        .putrootfh => {
+            current.* = s.export_dir.root;
+            seq.current_sid = null;
+            log("  PUTROOTFH", .{});
+            return result(w, op, .ok);
+        },
+        .putfh => {
+            const raw = try r.bytes();
+            var fh = s.export_dir.decode(raw) catch |err| switch (err) {
+                error.BadHandle => {
+                    log("  PUTFH {d} bytes -> badhandle", .{raw.len});
+                    return result(w, op, .badhandle);
+                },
+                // what nfsd's sign_fh answers for a tag that does not match
+                error.Forged => {
+                    log("  PUTFH {d} bytes, a tag barge did not write -> stale", .{raw.len});
+                    return result(w, op, .stale);
+                },
+            };
+            // an inode that is gone, or has no name left, is dead:
+            // NFS4ERR_STALE, and the client looks the name up again
+            _ = s.export_dir.find(&fh) catch |err| {
+                log("  PUTFH {x} -> stale ({t})", .{ fh.wire()[0 .. fh.len - Export.Fh.tag_len], err });
+                return result(w, op, .stale);
+            };
+            log("  PUTFH \"{s}\"", .{fh.label()});
+            current.* = fh;
+            seq.current_sid = null;
+            return result(w, op, .ok);
+        },
+        .getfh => {
+            const fh = current.* orelse return result(w, op, .nofilehandle);
+            _ = try result(w, op, .ok);
+            try w.bytes(fh.wire());
+            return .ok;
+        },
+        .lookup => {
+            const name = try r.bytes();
+            const dir = current.* orelse return result(w, op, .nofilehandle);
+            if (name.len == 0) return result(w, op, .inval);
+            const dst = s.export_dir.stat(s.io, dir) catch return result(w, op, .noent);
+            switch (dst.kind) {
+                .directory => {},
+                .symlink => return result(w, op, .symlink),
+                else => return result(w, op, .notdir),
+            }
+            const child = s.export_dir.child(dir, name) catch |err| {
+                const st: Status = switch (err) {
+                    error.NameTooLong => .nametoolong,
+                    error.NotDir => .notdir,
+                    error.Stale => .stale,
+                    error.HandleTooBig => .serverfault,
+                    else => .noent,
+                };
+                log("  LOOKUP \"{s}\" -> {t} ({t})", .{ name, st, err });
+                return result(w, op, st);
+            };
+            log("  LOOKUP \"{s}\" -> \"{s}\"", .{ name, child.label() });
+            current.* = child;
+            seq.current_sid = null;
+            return result(w, op, .ok);
+        },
+        .lookupp => {
+            const fh = current.* orelse return result(w, op, .nofilehandle);
+            const parent = s.export_dir.parent(fh) catch |err| {
+                log("  LOOKUPP from \"{s}\" -> {t}", .{ fh.label(), err });
+                return result(w, op, if (err == error.NotDir) .notdir else if (err == error.Stale) .stale else .noent);
+            } orelse {
+                log("  LOOKUPP at the root -> noent", .{});
+                return result(w, op, .noent);
+            };
+            log("  LOOKUPP -> \"{s}\"", .{parent.label()});
+            current.* = parent;
+            seq.current_sid = null;
+            return result(w, op, .ok);
+        },
+        .getattr => return s.getattr(r, w, current.*),
+        .access => return s.accessOp(r, w, current.*),
+        .readdir => return s.readdir(r, w, current.*),
+        .secinfo_no_name => {
+            const style = try r.word();
+            if (current.* == null) return result(w, op, .nofilehandle);
+            log("  SECINFO_NO_NAME style {d} -> AUTH_SYS only", .{style});
+            _ = try result(w, op, .ok);
+            try w.word(1); // one flavor follows
+            try w.word(@backingInt(Rpc.AuthFlavor.sys));
+            current.* = null; // consumed on success, per the spec
+            return .ok;
+        },
+        .reclaim_complete => {
+            const one_fs = try r.boolean();
+            if (one_fs) {
+                // a file system that migrated here; barge's one never moves (§18.51.3)
+                log("  RECLAIM_COMPLETE one_fs=true, ignored", .{});
+                return result(w, op, .ok);
+            }
+            const client = s.findClient(seq.clientid) orelse return result(w, op, .stale_clientid);
+            if (client.reclaimed) {
+                log("  RECLAIM_COMPLETE again from clientid {x} -> complete_already", .{seq.clientid});
+                return result(w, op, .complete_already);
+            }
+            client.reclaimed = true;
+            log("  RECLAIM_COMPLETE from clientid {x}: its reclaims are over", .{seq.clientid});
+            s.writeRecord(client.owner[0..client.owner_len]) catch |err| {
+                log("  RECLAIM_COMPLETE from clientid {x}: record not written ({t}) -> serverfault", .{ seq.clientid, err });
+                return result(w, op, .serverfault);
+            };
+            if (client.recorded and s.inGrace()) {
+                s.completed += 1;
+                if (s.completed >= s.reclaimers) {
+                    log("  all {d} of the last instance's clients have finished reclaiming: the grace period ends {d} s early", .{ s.reclaimers, s.grace_end - s.now() });
+                    s.grace_end = s.now();
+                    s.purged = true; // nothing to remove: every record is a client that finished
+                }
+            }
+            return result(w, op, .ok);
+        },
+        .destroy_session => {
+            const sid = try r.fixed(16);
+            for (&s.clients) |*entry| {
+                if (entry.*) |*c| if (c.session) |*session| if (std.mem.eql(u8, &session.id, sid)) {
+                    log("  DESTROY_SESSION {x} of clientid {x}", .{ sid[0..4], c.clientid });
+                    c.session = null;
+                    return result(w, op, .ok);
+                };
+            }
+            log("  DESTROY_SESSION {x}, which no client has -> badsession", .{sid[0..4]});
+            return result(w, op, .badsession);
+        },
+
+        .destroy_clientid => {
+            const id = try r.hyper();
+            for (&s.clients) |*entry| {
+                if (entry.*) |*c| if (c.clientid == id) {
+                    if (c.session != null) {
+                        // §18.50.3: a client with a session is not done yet
+                        log("  DESTROY_CLIENTID {x} with a session -> clientid_busy", .{id});
+                        return result(w, op, .clientid_busy);
+                    }
+                    const opens = for (s.opens) |o| {
+                        if (o) |held| if (held.clientid == id) break true;
+                    } else false;
+                    if (opens) {
+                        // §18.50.3 again: nor is one with an open it has not closed
+                        log("  DESTROY_CLIENTID {x} with opens -> clientid_busy", .{id});
+                        return result(w, op, .clientid_busy);
+                    }
+                    const delegs = for (s.delegs) |d| {
+                        if (d) |held| if (held.clientid == id) break true;
+                    } else false;
+                    if (delegs) {
+                        // and §18.50.3 names delegations too: the client returns them first
+                        log("  DESTROY_CLIENTID {x} with delegations -> clientid_busy", .{id});
+                        return result(w, op, .clientid_busy);
+                    }
+                    log("  DESTROY_CLIENTID {x}", .{id});
+                    s.removeRecord(c.owner[0..c.owner_len], "DESTROY_CLIENTID");
+                    entry.* = null;
+                    return result(w, op, .ok);
+                };
+            }
+            log("  DESTROY_CLIENTID {x}, unknown -> stale_clientid", .{id});
+            return result(w, op, .stale_clientid);
+        },
+        _ => {
+            log("  op {d} is not an NFSv4.1 operation -> op_illegal", .{@backingInt(op)});
+            return result(w, .illegal, .op_illegal);
+        },
+        else => {
+            log("  {t} -> notsupp, compound stops here", .{op});
+            return result(w, op, .notsupp);
+        },
+    }
+}
+
+pub fn result(w: *Xdr.Writer, op: Op, status: Status) !Status {
+    try w.word(@backingInt(op));
+    try w.word(@backingInt(status));
+    return status;
+}
