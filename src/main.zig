@@ -13,7 +13,8 @@ const recovery = @import("nfs/recovery.zig");
 const loadKey = recovery.loadKey;
 const denyRecorded = recovery.denyRecorded;
 const countRecords = recovery.countRecords;
-const log = @import("log.zig").log;
+const logging = @import("log.zig");
+const log = logging.log;
 
 pub fn main(init: std.process.Init.Minimal) !void {
     // Before any thread exists, so every thread inherits the mask.
@@ -42,7 +43,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (args.next()) |arg| limits.lease = @max(1, try std.fmt.parseInt(u32, arg, 10));
     if (args.next()) |arg| writable = !std.mem.eql(u8, arg, "0");
     var buffers: u32 = 0; // shared request/reply buffers (Part 4, exercise 4); 0 = one per worker
-    if (args.next()) |arg| buffers = @max(1, try std.fmt.parseInt(u32, arg, 10));
+    if (args.next()) |arg| {
+        const n = try std.fmt.parseInt(u32, arg, 10);
+        buffers = if (n == 0) 0 else n;
+    }
+    // all_squash: every client is UID:GID; "0" or absent, barge's own ids
+    var squash: ?Export.Ids = null;
+    if (args.next()) |arg| if (!std.mem.eql(u8, arg, "0")) {
+        const colon = std.mem.indexOfScalar(u8, arg, ':') orelse return error.SquashNotUidColonGid;
+        squash = .{ .uid = try std.fmt.parseInt(u32, arg[0..colon], 10), .gid = try std.fmt.parseInt(u32, arg[colon + 1 ..], 10) };
+    };
+    if (args.next()) |arg| logging.verbose = !std.mem.eql(u8, arg, "0");
+    // A create's mode is the client's, which has applied its own umask.
+    if (@import("builtin").os.tag == .linux) _ = std.os.linux.syscall1(.umask, 0) else _ = std.c.umask(0);
 
     const now = Io.Clock.Timestamp.now(io, .real);
     const seconds: u64 = @intCast(@divTrunc(now.raw.nanoseconds, std.time.ns_per_s));
@@ -55,6 +68,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .export_dir = try Export.init(export_dir, export_path, key),
         .writable = writable,
     };
+    server.export_dir.squash = squash;
+    if (@import("builtin").os.tag == .linux) {
+        const n = std.os.linux.getgroups(server.export_dir.groups.len, &server.export_dir.groups);
+        server.export_dir.groups_len = if (std.os.linux.errno(n) == .SUCCESS) @intCast(n) else 0;
+    }
     if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC));
     const pool = try Pool.init(&server, if (buffers == 0) workers else buffers);
     const recorded = try denyRecorded(io);
@@ -68,6 +86,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try listen(addr);
     defer listener.deinit(io);
+    if (squash) |ids| log("all_squash: every client is uid {d} gid {d}", .{ ids.uid, ids.gid });
     log("barge: NFSv4.1 and 4.2 on {f}, exporting \"{s}\" {s}, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} shared buffers, {d} s lease, read delegations {s}", .{ addr, export_path, if (writable) "read-write" else "read-only", limits.max_request, limits.slots, workers, pool.slots.len, limits.lease, if (Nfs4.delegations) "on" else "off" });
     if (server.reclaimers == 0)
         log("no client from the last instance to wait for: no grace period", .{})

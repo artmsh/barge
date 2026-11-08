@@ -13,6 +13,8 @@ const max_delegs = Server.max_delegs;
 const Sequenced = Server.Sequenced;
 const Stateid = Server.Stateid;
 const result = @import("compound.zig").result;
+const fsStatus = @import("compound.zig").fsStatus;
+const Attrs = @import("attributes.zig");
 
 /// The special stateid that means "the current one" (§8.2.3).
 pub fn isCurrent(sid: Stateid) bool {
@@ -119,51 +121,58 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     const start = current.* orelse return result(w, .open, .nofilehandle);
     const creating = opentype != 0; // OPEN4_CREATE
     var exclusive = false;
+    var attrs: Attrs.Settable = .{};
     if (creating) {
-        if (!s.writable) {
-            log("  OPEN with create on a read-only export -> rofs", .{});
-            return result(w, .open, .rofs);
-        }
         const mode = try r.word(); // createmode4
         switch (mode) {
-            0, 1 => { // UNCHECKED4 / GUARDED4: a fattr4 of create attributes
-                const nbits = try r.word();
-                var i: u32 = 0;
-                while (i < nbits) : (i += 1) _ = try r.word();
-                _ = try r.bytes(); // attrlist, ignored: barge creates 0644 files
+            0, 1 => attrs = Attrs.readSettable(r) catch |err| switch (err) { // UNCHECKED4 / GUARDED4: createattrs
+                error.AttrNotSupp => return result(w, .open, .attrnotsupp),
+                else => return err,
             },
             2 => _ = try r.fixed(8), // EXCLUSIVE4: an 8-byte create verifier, ignored
             3 => { // EXCLUSIVE4_1: a verifier then a fattr4 -- what O_EXCL sends on 4.1 and 4.2
                 _ = try r.fixed(8); // createverf4, ignored: barge keeps no verifier
-                const nbits = try r.word();
-                var i: u32 = 0;
-                while (i < nbits) : (i += 1) _ = try r.word();
-                _ = try r.bytes(); // attrlist, ignored
+                attrs = Attrs.readSettable(r) catch |err| switch (err) {
+                    error.AttrNotSupp => return result(w, .open, .attrnotsupp),
+                    else => return err,
+                };
             },
             else => {
                 log("  OPEN createmode {d} -> notsupp", .{mode});
                 return result(w, .open, .notsupp);
             },
         }
+        if (!s.writable) {
+            log("  OPEN with create on a read-only export -> rofs", .{});
+            return result(w, .open, .rofs);
+        }
         exclusive = mode != 0; // GUARDED, EXCLUSIVE and EXCLUSIVE4_1 forbid an existing file
+        if (attrs.size) |size| if (size != 0) {
+            log("  OPEN with create attribute size {d}: only 0 is applied here -> attrnotsupp", .{size});
+            return result(w, .open, .attrnotsupp);
+        };
     }
     if (share_deny > 3) return result(w, .open, .inval); // §18.16.3
     const client = s.findClient(seq.clientid) orelse return result(w, .open, .stale_clientid);
     const claim = try r.word();
     var reclaim_deleg: u32 = 0;
+    var dir_before: u64 = 0;
+    var created = false;
     const fh: Export.Fh = switch (claim) {
         0 => blk: { // CLAIM_NULL: a name in the current directory
             const name = try r.bytes();
             if (name.len == 0) return result(w, .open, .inval);
             const pst = s.export_dir.stat(s.io, start) catch return result(w, .open, .noent);
             if (pst.kind != .directory) return result(w, .open, .notdir); // nfsd: fh_verify(..., S_IFDIR, ...)
-            if (creating) break :blk s.export_dir.createChild(start, name, exclusive) catch |err| return result(w, .open, switch (err) {
-                error.NameTooLong => .nametoolong,
-                error.BadName => .inval,
-                error.Access => .access,
-                error.Exist => .exist,
-                else => .serverfault,
-            });
+            dir_before = pst.change();
+            if (creating) {
+                const made = s.export_dir.createChild(start, name, exclusive, attrs.mode orelse 0o644, attrs.size != null) catch |err| {
+                    log("  OPEN create \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
+                    return result(w, .open, if (err == error.WouldBlock) .delay else fsStatus(err));
+                };
+                created = !made.existed;
+                break :blk made.fh;
+            }
             break :blk s.export_dir.child(start, name) catch |err|
                 return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
         },
@@ -224,13 +233,20 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         .symlink => return result(w, .open, .symlink),
         .other => return result(w, .open, .wrong_type),
     }
-    if (st.mode & 0o444 == 0) return result(w, .open, .access);
+    // the squashed client's rights by the mode; a file this OPEN made is
+    // the creator's to open however it asked (POSIX open(2) with O_CREAT)
+    const may = s.export_dir.rights(st);
+    if (!created and ((share_access & 0x1 != 0 and may & 4 == 0) or (share_access & 0x2 != 0 and may & 2 == 0))) {
+        log("  OPEN \"{s}\" access 0x{x}: mode {o} owner {d}:{d} refuses it -> access", .{ fh.label(), share_access & 0x3, st.mode, st.uid, st.gid });
+        return result(w, .open, .access);
+    }
     // the directory the file was opened in, for change_info: CLAIM_NULL
     // names it; a claim by handle has none, and nfsd answers zeros
     const dir_change: u64 = if (claim == 0 or claim == 2)
         (s.export_dir.stat(s.io, start) catch return result(w, .open, .noent)).change()
     else
         0;
+    if (claim != 0) dir_before = dir_change;
     if (s.shareConflict(fh, share_access & 0x3, share_deny, seq.clientid)) {
         const status: Status = if (claim == 1) .reclaim_conflict else .share_denied;
         log("  OPEN \"{s}\" claim {d} deny {d}: another open's share reservation refuses it -> {t}", .{ fh.label(), claim, share_deny, status });
@@ -259,11 +275,14 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     _ = try result(w, .open, .ok);
     try s.writeStateid(w, slot);
     seq.current_sid = s.stateidOf(slot); // §16.2.3.1.2: an operation that returns a stateid sets the current one
-    try w.word(1); // change_info4.atomic
-    try w.hyper(dir_change); // before
-    try w.hyper(dir_change); // after: a read-only directory did not change
-    try w.word(0); // rflags
-    try w.word(0); // attrset: an empty bitmap, nothing was created
+    try w.word(@intFromBool(dir_before == dir_change)); // change_info4.atomic
+    try w.hyper(dir_before);
+    try w.hyper(dir_change);
+    try w.word(0x4); // rflags: OPEN4_RESULT_LOCKTYPE_POSIX, without which Linux refuses fcntl locks (ENOLCK)
+    var attrset: Attrs.Bitmap = .{};
+    if (created and attrs.mode != null) attrset.set(33);
+    if (attrs.size != null) attrset.set(4);
+    try attrset.write(w);
     const i = deleg orelse {
         try w.word(0); // OPEN_DELEGATE_NONE
         return .ok;
@@ -321,6 +340,10 @@ pub fn close(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, se
     if (generation != .ok) {
         log("  CLOSE \"{s}\" slot {d} with seqid {d}, not its {d} -> {t}", .{ fh.label(), slot, sid.seqid, s.opens[slot].?.seqid, generation });
         return result(w, .close, generation);
+    }
+    if (s.closeLocks(slot)) {
+        log("  CLOSE \"{s}\" slot {d} with locks held -> locks_held", .{ fh.label(), slot });
+        return result(w, .close, .locks_held);
     }
     log("  CLOSE \"{s}\" slot {d}", .{ fh.label(), slot });
     s.opens[slot] = null;

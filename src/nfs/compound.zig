@@ -86,7 +86,34 @@ pub fn startsCompound(op: Op) bool {
 pub fn changesState(op: Op) bool {
     return switch (op) {
         .exchange_id, .create_session, .destroy_session, .destroy_clientid, .open, .close, .delegreturn => true,
+        .lock, .lockt, .locku, .open_downgrade, .test_stateid, .free_stateid => true,
         else => false,
+    };
+}
+
+/// The NFSv4 status for a filesystem error from the export.
+pub fn fsStatus(err: anyerror) Status {
+    return switch (err) {
+        error.NoEnt => .noent,
+        error.NotDir => .notdir,
+        error.IsDir => .isdir,
+        error.Access => .access,
+        error.Exist => .exist,
+        error.Stale, error.Unlinked => .stale,
+        error.NotEmpty => .notempty,
+        error.CrossDevice => .xdev,
+        error.NameTooLong => .nametoolong,
+        error.BadName => .badname,
+        error.NoSpace => .nospc,
+        error.Quota => .dquot,
+        error.ReadOnly => .rofs,
+        error.TooManyLinks => .mlink,
+        error.Invalid => .inval,
+        error.FileTooBig => .fbig,
+        error.Symlink => .symlink,
+        error.WouldBlock => .delay,
+        error.Busy => .access,
+        else => .io,
     };
 }
 
@@ -121,6 +148,28 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             return result(w, op, .ok);
         },
         .open => return s.open(r, w, current, seq),
+        .open_downgrade => return s.openDowngrade(r, w, current.*, seq),
+        .lock => return s.lock(r, w, current.*, seq),
+        .lockt => return s.lockt(r, w, current.*, seq),
+        .locku => return s.locku(r, w, current.*, seq),
+        .test_stateid => return s.testStateid(r, w, seq),
+        .free_stateid => return s.freeStateid(r, w, seq),
+        .create => return s.create(r, w, current),
+        .remove => return s.remove(r, w, current.*),
+        .rename => return s.rename(r, w, current.*, saved.*),
+        .link => return s.link(r, w, current.*, saved.*),
+        .secinfo => {
+            // §18.29: the flavors for a name in the current directory;
+            // barge has one for everything, and the filehandle is consumed
+            const name = try r.bytes();
+            if (current.* == null) return result(w, op, .nofilehandle);
+            log("  SECINFO \"{s}\" -> AUTH_SYS only", .{name});
+            _ = try result(w, op, .ok);
+            try w.word(1);
+            try w.word(@backingInt(Rpc.AuthFlavor.sys));
+            current.* = null;
+            return .ok;
+        },
         .close => return s.close(r, w, current.*, seq),
         .delegreturn => return s.delegreturn(r, w, current.*, seq),
         .read => return s.read(r, w, current.*, seq),

@@ -23,6 +23,8 @@ next_clientid: u64 = 1,
 clients: [max_clients]?Client = @splat(null),
 opens: [max_opens]?Open = @splat(null),
 delegs: [max_delegs]?Deleg = @splat(null),
+locks: [max_locks]?LockState = @splat(null),
+ranges: [max_ranges]?Range = @splat(null),
 next_gen: u32 = 1,
 next_cb_xid: u32 = 0x6200_0000,
 /// The inotify instance that watches every delegated inode.
@@ -141,7 +143,9 @@ pub const Open = struct {
     seqid: u32 = 1,
 };
 pub const deny_read: u32 = 1; // OPEN4_SHARE_DENY_READ
-pub const max_opens = 64;
+/// Every client's opens together: a Linux client holds one per open
+/// file per process owner, and a media scan or a build opens many.
+pub const max_opens = 1024;
 
 /// One read delegation: the file, the client holding it, the
 /// descriptor that carries barge's kernel lease on the file, and where
@@ -163,6 +167,33 @@ pub const Deleg = struct {
     why: []const u8 = "",
 };
 pub const max_delegs = 64;
+
+/// One lock-owner's locks on one file (§9.1.4): the lock stateid, made
+/// by the first LOCK under an open, with its own seqid. The ranges it
+/// holds are in `ranges`. Its stateids count from `lock_base`.
+pub const LockState = struct {
+    fh: Export.Fh,
+    gen: u32,
+    clientid: u64,
+    owner: [max_owner]u8,
+    owner_len: u8,
+    /// The open slot whose open_to_lock_owner made it; CLOSE of that
+    /// open ends it.
+    open: usize,
+    seqid: u32,
+};
+pub const max_locks = 256;
+pub const lock_base = max_opens + max_delegs;
+
+/// One locked byte range [start, end) of a lock state; an end of all
+/// ones runs to the end of the file, whatever its size.
+pub const Range = struct {
+    state: u16,
+    start: u64,
+    end: u64,
+    write: bool,
+};
+pub const max_ranges = 1024;
 
 /// What a compound carries from its SEQUENCE to its end: the slot it
 /// runs on, whether the client asked for the whole reply to be kept,
@@ -264,6 +295,22 @@ pub const sendRecalls = delegations_ops.sendRecalls;
 pub const callbackReply = delegations_ops.callbackReply;
 pub const releaseNameless = delegations_ops.releaseNameless;
 pub const sweepDelegs = delegations_ops.sweepDelegs;
+const locks_ops = @import("locks.zig");
+pub const lock = locks_ops.lock;
+pub const lockt = locks_ops.lockt;
+pub const locku = locks_ops.locku;
+pub const openDowngrade = locks_ops.openDowngrade;
+pub const testStateid = locks_ops.testStateid;
+pub const freeStateid = locks_ops.freeStateid;
+pub const lookupLock = locks_ops.lookupLock;
+pub const lockStateidOf = locks_ops.lockStateidOf;
+pub const holdsRanges = locks_ops.holdsRanges;
+pub const freeLock = locks_ops.freeLock;
+pub const dropLocks = locks_ops.dropLocks;
+pub const closeLocks = locks_ops.closeLocks;
+pub const conflict = locks_ops.conflict;
+pub const cut = locks_ops.cut;
+pub const classify = locks_ops.classify;
 const files_ops = @import("files.zig");
 pub const getattr = files_ops.getattr;
 pub const accessOp = files_ops.accessOp;
@@ -274,6 +321,10 @@ pub const writeOp = files_ops.writeOp;
 pub const commitOp = files_ops.commitOp;
 pub const copyOp = files_ops.copyOp;
 pub const copyRange = files_ops.copyRange;
+pub const create = files_ops.create;
+pub const remove = files_ops.remove;
+pub const rename = files_ops.rename;
+pub const link = files_ops.link;
 
 pub fn hold(s: *Server) void {
     s.mutex.lockUncancelable(s.io);
