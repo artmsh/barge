@@ -78,9 +78,15 @@ pub const Bitmap = struct {
     }
 };
 
+/// Write-only attributes: SETATTR takes them, GETATTR never answers
+/// them (§5.6). They must be in supported_attrs all the same, or the
+/// Linux client drops them from every SETATTR it sends (touch, utimes).
+pub const write_only = [_]u8{ 48, 54 }; // time_access_set, time_modify_set
+
 pub const supported_bitmap: Bitmap = blk: {
     var b: Bitmap = .{};
     for (supported) |bit| b.set(bit);
+    for (write_only) |bit| b.set(bit);
     break :blk b;
 };
 
