@@ -100,6 +100,20 @@ pub fn lookupOpen(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?usize
     return slot;
 }
 
+/// The open an I/O stateid stands for (READ, WRITE, COPY): an open
+/// stateid's own slot, or the slot of the open a lock stateid was made
+/// under -- a Linux client sends the lock stateid with every READ and
+/// WRITE of a process that holds a lock on the file (§8.2.2: "the
+/// stateid ... for the lock-owner"). Its seqid is checked against its
+/// own state's. Null when it is neither.
+pub fn ioOpen(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?struct { slot: usize, status: Status } {
+    if (s.lookupOpen(sid, fh, clientid)) |slot| return .{ .slot = slot, .status = s.checkSeqid(sid, slot) };
+    const i = s.lookupLock(sid, fh, clientid) orelse return null;
+    const l = s.locks[i].?;
+    if (s.opens[l.open] == null) return null;
+    return .{ .slot = l.open, .status = @import("locks.zig").seqidStatus(sid.seqid, l.seqid) };
+}
+
 /// §8.2.2's rule for the seqid of an open's stateid: zero means the
 /// current one; an older one is OLD_STATEID, a newer one BAD_STATEID.
 /// The comparison wraps, as nfsd's does.

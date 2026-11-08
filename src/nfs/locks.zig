@@ -188,7 +188,10 @@ pub fn lock(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
             return result(w, .lock, .bad_stateid);
         };
         const gen = s.checkSeqid(sid, open);
-        if (gen != .ok) return result(w, .lock, gen);
+        if (gen != .ok) {
+            log("  LOCK \"{s}\" under open seqid {d} -> {t}", .{ fh.label(), sid.seqid, gen });
+            return result(w, .lock, gen);
+        }
         // §18.10.4: a write lock needs an open for write; a read lock, for read
         const access = s.opens[open].?.access;
         if ((write and access & 0x2 == 0) or (!write and access & 0x1 == 0)) {
@@ -216,7 +219,10 @@ pub fn lock(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
             return result(w, .lock, .bad_stateid);
         };
         const gen = seqidStatus(sid.seqid, s.locks[idx].?.seqid);
-        if (gen != .ok) return result(w, .lock, gen);
+        if (gen != .ok) {
+            log("  LOCK \"{s}\" lock seqid {d}, not {d} -> {t}", .{ fh.label(), sid.seqid, s.locks[idx].?.seqid, gen });
+            return result(w, .lock, gen);
+        }
         const l = s.locks[idx].?;
         owner = l.owner[0..l.owner_len];
         const access = s.opens[l.open].?.access;
@@ -278,9 +284,15 @@ pub fn locku(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, se
     const fh = current orelse return result(w, .locku, .nofilehandle);
     const end = rangeEnd(offset, length) orelse return result(w, .locku, .inval);
     const sid = resolve(given, seq) orelse return result(w, .locku, .bad_stateid);
-    const idx = s.lookupLock(sid, fh, seq.clientid) orelse return result(w, .locku, .bad_stateid);
+    const idx = s.lookupLock(sid, fh, seq.clientid) orelse {
+        log("  LOCKU \"{s}\" with a lock stateid that is not this client's -> bad_stateid", .{fh.label()});
+        return result(w, .locku, .bad_stateid);
+    };
     const gen = seqidStatus(sid.seqid, s.locks[idx].?.seqid);
-    if (gen != .ok) return result(w, .locku, gen);
+    if (gen != .ok) {
+        log("  LOCKU \"{s}\" seqid {d}, not {d} -> {t}", .{ fh.label(), sid.seqid, s.locks[idx].?.seqid, gen });
+        return result(w, .locku, gen);
+    }
     if (!s.cut(idx, offset, end)) return result(w, .locku, .serverfault);
     const l = &s.locks[idx].?;
     bump(&l.seqid);
