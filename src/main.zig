@@ -315,6 +315,17 @@ const Nfs4 = struct {
 
     const exchgid_flag_use_non_pnfs: u32 = 0x0001_0000;
     const create_session_flag_conn_back_chan: u32 = 0x0000_0002;
+    /// The callback program's version, and the two callback operations barge sends (§20).
+    const cb_version = 1;
+    const cb_recall: u32 = 4;
+    const cb_sequence: u32 = 11;
+    /// Delegations need the kernel to say when someone opens a file for
+    /// writing, and only Linux has the lease that does (fcntl F_SETLEASE).
+    const delegations = builtin.os.tag == .linux;
+    /// The signal the kernel sends when it breaks one of barge's leases: a
+    /// real-time one, because those queue, one per broken lease, where two
+    /// SIGIOs would merge into one; and Io.Threaded already uses SIGIO itself.
+    const lease_signal = 34; // SIGRTMIN + 2
     /// The most a reply the client asks to have cached may be; ca_maxresponsesize_cached is granted no higher.
     const reply_cache_bytes = 4096;
     const ChannelAttrs = struct {
@@ -382,7 +393,9 @@ const Nfs4 = struct {
         next_clientid: u64 = 1,
         clients: [max_clients]?Client = @splat(null),
         opens: [max_opens]?Open = @splat(null),
+        delegs: [max_delegs]?Deleg = @splat(null),
         next_gen: u32 = 1,
+        next_cb_xid: u32 = 0x6200_0000,
         mutex: Io.Mutex = .init,
 
         /// One client the server knows: the owner it named in EXCHANGE_ID,
@@ -415,6 +428,17 @@ const Nfs4 = struct {
             csr_flags: u32,
             back_attrs: ChannelAttrs,
             slots: [max_slots]Slot = @splat(.{}),
+            back: Backchannel = .{},
+        };
+
+        /// The connection the client offered for callbacks (§2.10.3.1), the
+        /// program to call there, and the one slot barge uses on it: its
+        /// sequence id and whether a callback is out on it now.
+        const Backchannel = struct {
+            conn: ?*Connection = null,
+            program: u32 = 0,
+            seq: u32 = 0,
+            busy: bool = false,
         };
 
         /// One slot of the session's reply cache: the last sequence id seen on
@@ -434,12 +458,27 @@ const Nfs4 = struct {
         const Open = struct { fh: Export.Fh, gen: u32, access: u32, clientid: u64 };
         const max_opens = 64;
 
+        /// One read delegation: the file, the client holding it, the
+        /// descriptor that carries barge's kernel lease on the file, and where
+        /// the recall has got to. Its stateids count from max_opens, so one
+        /// lookup tells an open's stateid from a delegation's.
+        const Deleg = struct {
+            fh: Export.Fh,
+            gen: u32,
+            clientid: u64,
+            file: Io.File,
+            state: enum { held, breaking, recalled } = .held,
+            since: i64 = 0,
+        };
+        const max_delegs = 64;
+
         /// What a compound carries from its SEQUENCE to its end: the slot it
         /// runs on, whether the client asked for the whole reply to be kept,
         /// and where in the reply the SEQUENCE result ends.
         const Sequenced = struct {
             body_at: usize,
             count_at: usize,
+            conn: *Connection,
             sessionid: [16]u8 = undefined,
             clientid: u64 = 0,
             slot: ?u32 = null,
@@ -451,7 +490,7 @@ const Nfs4 = struct {
             trailer: ?Trailer = null,
         };
 
-        fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer) !?Trailer {
+        fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !?Trailer {
             var r: Xdr.Reader = .{ .buf = call.args };
             const tag = try r.bytes();
             const minorversion = try r.word();
@@ -467,8 +506,8 @@ const Nfs4 = struct {
                 return null;
             }
 
-            var seq: Sequenced = .{ .body_at = status_at, .count_at = count_at };
-            errdefer if (seq.slot) |slot| s.forget(seq.sessionid, slot);
+            var seq: Sequenced = .{ .body_at = status_at, .count_at = count_at, .conn = conn };
+            errdefer if (seq.slot) |slot| s.forgetSlot(seq.sessionid, slot);
             var done: u32 = 0;
             var status: Status = .ok;
             var current: ?Export.Fh = null;
@@ -511,7 +550,7 @@ const Nfs4 = struct {
         /// one at a time; the rest only read the export, and run together.
         fn changesState(op: Op) bool {
             return switch (op) {
-                .exchange_id, .create_session, .destroy_session, .destroy_clientid, .open, .close => true,
+                .exchange_id, .create_session, .destroy_session, .destroy_clientid, .open, .close, .delegreturn => true,
                 else => false,
             };
         }
@@ -522,7 +561,7 @@ const Nfs4 = struct {
             defer if (guarded) s.release();
             switch (op) {
                 .exchange_id => return s.exchangeId(r, w),
-                .create_session => return s.createSession(r, w),
+                .create_session => return s.createSession(r, w, seq.conn),
                 .savefh => {
                     const fh = current.* orelse return result(w, op, .nofilehandle);
                     saved.* = fh;
@@ -537,6 +576,7 @@ const Nfs4 = struct {
                 },
                 .open => return s.open(r, w, current, seq),
                 .close => return s.close(r, w, current.*, seq),
+                .delegreturn => return s.delegreturn(r, w, current.*, seq),
                 .read => return s.read(r, w, current.*, seq),
                 .putrootfh => {
                     current.* = Export.Fh.root;
@@ -643,6 +683,14 @@ const Nfs4 = struct {
                                 log("  DESTROY_CLIENTID {x} with opens -> clientid_busy", .{id});
                                 return result(w, op, .clientid_busy);
                             }
+                            const delegs = for (s.delegs) |d| {
+                                if (d) |held| if (held.clientid == id) break true;
+                            } else false;
+                            if (delegs) {
+                                // and §18.50.3 names delegations too: the client returns them first
+                                log("  DESTROY_CLIENTID {x} with delegations -> clientid_busy", .{id});
+                                return result(w, op, .clientid_busy);
+                            }
                             log("  DESTROY_CLIENTID {x}", .{id});
                             entry.* = null;
                             return result(w, op, .ok);
@@ -712,6 +760,7 @@ const Nfs4 = struct {
                     };
                 }
                 log("lease of clientid {x} (record {d}) expired after {d} s idle: {d} open(s) released, session {s}", .{ c.clientid, i, idle, opens, if (c.session != null) "dropped" else "none" });
+                s.dropDelegs(c.clientid, "lease expired");
                 entry.* = null;
                 freed += 1;
             }
@@ -767,6 +816,7 @@ const Nfs4 = struct {
                 }
                 if (released > 0) log("    the old clientid {x}'s {d} open(s) released", .{ client.clientid, released });
                 @memcpy(&client.verifier, verifier);
+                if (client.clientid != 0) s.dropDelegs(client.clientid, "client rebooted");
                 client.clientid = (s.boot << 32) | s.next_clientid;
                 s.next_clientid += 1;
                 client.create_seq = 1;
@@ -791,7 +841,7 @@ const Nfs4 = struct {
             try w.word(0);
             return .ok;
         }
-        fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
+        fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection) !Status {
             const clientid = try r.hyper();
             const seq = try r.word();
             const flags = try r.word();
@@ -856,16 +906,35 @@ const Nfs4 = struct {
             var sessionid: [16]u8 = undefined;
             std.mem.writeInt(u64, sessionid[0..8], clientid, .big);
             std.mem.writeInt(u64, sessionid[8..16], seq, .big);
-            client.session = .{ .id = sessionid, .clientid = clientid, .granted = granted, .csr_flags = flags & ~create_session_flag_conn_back_chan & ~@as(u32, 1), .back_attrs = back };
+            client.session = .{ .id = sessionid, .clientid = clientid, .granted = granted, .csr_flags = sessionFlags(flags), .back_attrs = backGranted(back) };
+            if (sessionFlags(flags) & create_session_flag_conn_back_chan != 0) {
+                // §18.36.3: this connection is now also the session's backchannel
+                client.session.?.back = .{ .conn = conn, .program = cb_program };
+                log("    backchannel: this connection, program 0x{x}, 1 slot", .{cb_program});
+            }
             client.create_seq = seq + 1;
 
             _ = try result(w, .create_session, .ok);
             try w.fixed(&sessionid);
             try w.word(seq);
-            try w.word(flags & ~create_session_flag_conn_back_chan & ~@as(u32, 1));
+            try w.word(sessionFlags(flags));
             try granted.write(w);
-            try back.write(w);
+            try backGranted(back).write(w);
             return .ok;
+        }
+
+        /// The flags CREATE_SESSION answers: never PERSIST, since nothing is
+        /// on disk; CONN_BACK_CHAN if the client asked and barge can use it.
+        fn sessionFlags(asked: u32) u32 {
+            const back = if (delegations) create_session_flag_conn_back_chan else 0;
+            return asked & back;
+        }
+
+        /// One callback at a time, so one backchannel slot (§18.36.3).
+        fn backGranted(asked: ChannelAttrs) ChannelAttrs {
+            var a = asked;
+            a.maxrequests = 1;
+            return a;
         }
         fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
             const requested = try Attrs.readBitmap(r);
@@ -988,6 +1057,25 @@ const Nfs4 = struct {
             try w.word(s.opens[slot].?.gen);
         }
 
+        fn writeDelegStateid(s: *Server, w: *Xdr.Writer, i: usize) !void {
+            try w.word(1);
+            try w.word(@truncate(s.boot));
+            try w.word(@intCast(max_opens + i));
+            try w.word(s.delegs[i].?.gen);
+        }
+
+        /// The same four checks for a delegation's stateid.
+        fn lookupDeleg(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?usize {
+            const boot = std.mem.readInt(u32, sid.other[0..4], .big);
+            const slot = std.mem.readInt(u32, sid.other[4..8], .big);
+            const gen = std.mem.readInt(u32, sid.other[8..12], .big);
+            if (boot != @as(u32, @truncate(s.boot)) or slot < max_opens or slot >= max_opens + max_delegs) return null;
+            const d = s.delegs[slot - max_opens] orelse return null;
+            if (d.gen != gen or !std.mem.eql(u8, d.fh.path(), fh.path())) return null;
+            if (d.clientid != clientid) return null;
+            return slot - max_opens;
+        }
+
         /// §8.2.4's four checks on a stateid that is not special: the index
         /// is in the table, the generation matches, the filehandle matches,
         /// and the entry belongs to the client the session belongs to.
@@ -1028,11 +1116,21 @@ const Nfs4 = struct {
                     return result(w, .open, .no_grace);
                 },
                 4 => start, // CLAIM_FH: the current filehandle is the file itself
+                2, 5 => blk: { // CLAIM_DELEGATE_CUR, CLAIM_DELEG_CUR_FH: an open made under a delegation being returned
+                    const sid = try readStateid(r);
+                    const fh = if (claim == 2) start.child(try r.bytes()) catch return result(w, .open, .noent) else start;
+                    if (s.lookupDeleg(sid, fh, seq.clientid) == null) {
+                        log("  OPEN claim {d} \"{s}\" with a delegation that is not this client's -> bad_stateid", .{ claim, fh.path() });
+                        return result(w, .open, .bad_stateid);
+                    }
+                    break :blk fh;
+                },
                 else => {
                     log("  OPEN claim {d} -> notsupp", .{claim});
                     return result(w, .open, .notsupp);
                 },
             };
+            const want = share_access & 0xff00; // §18.16.3: OPEN4_SHARE_ACCESS_WANT_*
             if (share_access & 0x2 != 0) { // OPEN4_SHARE_ACCESS_WRITE
                 log("  OPEN \"{s}\" for write -> rofs", .{fh.path()});
                 return result(w, .open, .rofs);
@@ -1053,6 +1151,7 @@ const Nfs4 = struct {
             // §18.16.3: the owner's clientid field "MUST be ignored"; the client is the session's
             log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.path(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
             current.* = fh;
+            const deleg = if (claim == 2 or claim == 5) null else s.grant(fh, want, seq);
             _ = try result(w, .open, .ok);
             try s.writeStateid(w, slot);
             try w.word(1); // change_info4.atomic
@@ -1060,8 +1159,250 @@ const Nfs4 = struct {
             try w.hyper(dir_st.change()); // after: a read-only directory did not change
             try w.word(0); // rflags
             try w.word(0); // attrset: an empty bitmap, nothing was created
-            try w.word(0); // OPEN_DELEGATE_NONE
+            const i = deleg orelse {
+                try w.word(0); // OPEN_DELEGATE_NONE
+                return .ok;
+            };
+            try w.word(1); // OPEN_DELEGATE_READ
+            try s.writeDelegStateid(w, i);
+            try w.word(0); // recall: false, the delegation is the client's
+            // nfsace4: who may open the file without asking (§6.2.1)
+            try w.word(0); // ACE4_ACCESS_ALLOWED_ACE_TYPE
+            try w.word(0); // no flags
+            try w.word(0x0000_0001 | 0x0000_0080); // ACE4_READ_DATA | ACE4_READ_ATTRIBUTES
+            try w.bytes("EVERYONE@");
             return .ok;
+        }
+
+        /// A connection is closing: no session may call back on it any more.
+        fn forget(s: *Server, conn: *Connection) void {
+            for (&s.clients) |*entry| {
+                const c = &(entry.* orelse continue);
+                const session = &(c.session orelse continue);
+                if (session.back.conn == conn) session.back = .{};
+            }
+        }
+
+        /// A read delegation for `fh`, if the client wants one, has a
+        /// backchannel to recall it over, and the kernel grants barge a read
+        /// lease on the file, which it refuses while anyone has it open for
+        /// writing. A client holding one already gets the same one again.
+        fn grant(s: *Server, fh: Export.Fh, want: u32, seq: *Sequenced) ?usize {
+            if (!delegations) return null;
+            switch (want) {
+                0, 0x100, 0x300 => {}, // no preference, WANT_READ_DELEG, WANT_ANY_DELEG
+                else => return null, // WANT_NO_DELEG, WANT_WRITE_DELEG, WANT_CANCEL
+            }
+            const client = s.findClient(seq.clientid) orelse return null;
+            const back = &(client.session orelse return null).back;
+            if (back.conn == null) return null;
+            var free: ?usize = null;
+            for (&s.delegs, 0..) |*entry, i| {
+                const d = &(entry.* orelse {
+                    if (free == null) free = i;
+                    continue;
+                });
+                if (std.mem.eql(u8, d.fh.path(), fh.path())) {
+                    if (d.clientid == seq.clientid and d.state == .held) return i;
+                    if (d.state != .held) return null; // a recall is under way; no new delegations until it is done
+                }
+            }
+            const i = free orelse return null;
+            const file = s.export_dir.openFile(s.io, fh) catch return null;
+            if (!lease(file)) {
+                log("  OPEN \"{s}\": the kernel refused a read lease, someone has it open for writing -> no delegation", .{fh.path()});
+                file.close(s.io);
+                return null;
+            }
+            s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file };
+            s.next_gen += 1;
+            log("  OPEN \"{s}\": read delegation {d} for clientid {x}", .{ fh.path(), i, seq.clientid });
+            return i;
+        }
+
+        /// fcntl(F_SETLEASE, F_RDLCK): the kernel will now hold up anyone who
+        /// opens the file for writing or truncates it, and send lease_signal,
+        /// with this descriptor in the signal's info (F_SETSIG), until barge
+        /// lets go or lease-break-time runs out.
+        fn lease(file: Io.File) bool {
+            const linux = std.os.linux;
+            if (linux.errno(linux.fcntl(file.handle, linux.F.SETSIG, lease_signal)) != .SUCCESS) return false;
+            return linux.errno(linux.fcntl(file.handle, linux.F.SETLEASE, linux.F.RDLCK)) == .SUCCESS;
+        }
+
+        /// Give up delegation `i`: closing the descriptor ends the lease, and
+        /// the writer the kernel was holding up goes ahead.
+        fn freeDeleg(s: *Server, i: usize) void {
+            s.delegs[i].?.file.close(s.io);
+            s.delegs[i] = null;
+        }
+
+        /// A client that is gone takes its delegations with it (§10.2).
+        fn dropDelegs(s: *Server, clientid: u64, why: []const u8) void {
+            for (&s.delegs, 0..) |*entry, i| {
+                if (entry.*) |d| if (d.clientid == clientid) {
+                    log("  delegation {d} on \"{s}\" released: {s}", .{ i, d.fh.path(), why });
+                    s.freeDeleg(i);
+                };
+            }
+        }
+
+        fn delegreturn(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
+            const sid = try readStateid(r);
+            const fh = current orelse return result(w, .delegreturn, .nofilehandle);
+            const i = s.lookupDeleg(sid, fh, seq.clientid) orelse {
+                log("  DELEGRETURN \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.path()});
+                return result(w, .delegreturn, .bad_stateid);
+            };
+            const d = s.delegs[i].?;
+            switch (d.state) {
+                .held => log("  DELEGRETURN \"{s}\" delegation {d}, not recalled", .{ fh.path(), i }),
+                else => log("  DELEGRETURN \"{s}\" delegation {d}, {d} ms after the kernel broke the lease", .{ fh.path(), i, s.millis() - d.since }),
+            }
+            s.freeDeleg(i);
+            return result(w, .delegreturn, .ok);
+        }
+
+        /// Milliseconds on the monotonic clock, for timing a recall.
+        fn millis(s: *Server) i64 {
+            return @intCast(@divTrunc(Io.Clock.Timestamp.now(s.io, .awake).raw.nanoseconds, std.time.ns_per_ms));
+        }
+
+        /// The kernel broke the lease on `fd`: someone wants to write the
+        /// file. Recall the delegation it belongs to. Called under the lock.
+        fn leaseBroken(s: *Server, fd: i32) void {
+            for (&s.delegs, 0..) |*entry, i| {
+                const d = &(entry.* orelse continue);
+                if (d.file.handle != fd or d.state != .held) continue;
+                d.state = .breaking;
+                d.since = s.millis();
+                log("lease on \"{s}\" broken: someone opened it for writing; recalling delegation {d}", .{ d.fh.path(), i });
+                s.sendRecalls(d.clientid);
+                return;
+            }
+        }
+
+        /// CB_COMPOUND { CB_SEQUENCE, CB_RECALL } on the session's
+        /// backchannel: an RPC call from the server, on the client's own
+        /// connection, written between the replies to its requests.
+        fn callRecall(s: *Server, session: *Session, d: *Deleg, i: usize) !void {
+            const back = &session.back;
+            const conn = back.conn.?;
+            var buf: [512]u8 = undefined;
+            var w: Xdr.Writer = .{ .buf = &buf };
+            s.next_cb_xid += 1;
+            try w.word(s.next_cb_xid);
+            try w.word(@intFromEnum(Rpc.MsgType.call));
+            try w.word(Rpc.version);
+            try w.word(back.program);
+            try w.word(cb_version);
+            try w.word(1); // CB_COMPOUND
+            // AUTH_SYS, as CREATE_SESSION's callback security offered: the
+            // Linux client denies any callback but CB_NULL that comes with AUTH_NONE.
+            try w.word(@intFromEnum(Rpc.AuthFlavor.sys));
+            try w.word(28); // body: stamp, name, uid, gid, gids
+            try w.word(0); // stamp
+            try w.bytes("barge"); // machine name, 5 bytes and 3 of padding
+            try w.word(0); // uid
+            try w.word(0); // gid
+            try w.word(0); // no other groups
+            try w.word(@intFromEnum(Rpc.AuthFlavor.none));
+            try w.word(0);
+            try w.bytes("barge recall");
+            try w.word(minor);
+            try w.word(0); // callback_ident: "MUST be ignored" in 4.1 (§2.10.2.1)
+            try w.word(2);
+            try w.word(cb_sequence);
+            try w.fixed(&session.id);
+            try w.word(back.seq +% 1);
+            try w.word(0); // slot
+            try w.word(0); // highest slot
+            try w.word(0); // cachethis
+            try w.word(0); // no referring calls
+            try w.word(cb_recall);
+            try s.writeDelegStateid(&w, i);
+            try w.word(0); // truncate: false
+            try w.bytes(d.fh.path());
+            conn.write_mutex.lockUncancelable(s.io);
+            defer conn.write_mutex.unlock(s.io);
+            try Rpc.writeRecord(&conn.writer.interface, w.written());
+            back.seq +%= 1;
+            back.busy = true;
+            d.state = .recalled;
+            log("  CB_RECALL delegation {d} \"{s}\" -> clientid {x}, backchannel seq {d}, xid {x}", .{ i, d.fh.path(), d.clientid, back.seq, s.next_cb_xid });
+        }
+
+        /// Send the next recall this client is owed, if its backchannel slot
+        /// is free. A client with no backchannel cannot be asked, so its
+        /// delegation is revoked on the spot (§10.4.5). Called under the lock.
+        fn sendRecalls(s: *Server, clientid: u64) void {
+            const client = s.findClient(clientid);
+            const session = if (client) |c| (if (c.session) |*session| session else null) else null;
+            for (&s.delegs, 0..) |*entry, i| {
+                const d = &(entry.* orelse continue);
+                if (d.clientid != clientid or d.state != .breaking) continue;
+                const back = if (session) |x| &x.back else null;
+                if (back == null or back.?.conn == null) {
+                    log("  delegation {d} revoked: clientid {x} has no backchannel", .{ i, clientid });
+                    s.freeDeleg(i);
+                    continue;
+                }
+                if (back.?.busy) return; // the reply to the last callback sends the next one
+                s.callRecall(session.?, d, i) catch |err| {
+                    log("  CB_RECALL for delegation {d} not sent ({t}); revoked", .{ i, err });
+                    s.freeDeleg(i);
+                    continue;
+                };
+                return;
+            }
+        }
+
+        /// A reply on a connection is the client answering a callback: free
+        /// the backchannel slot and send whatever recall is waiting for it.
+        fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
+            s.hold();
+            defer s.release();
+            var r: Xdr.Reader = .{ .buf = record };
+            const xid = r.word() catch 0;
+            _ = r.word() catch 0; // REPLY
+            if (r.word() catch 1 != @intFromEnum(Rpc.ReplyStat.accepted)) {
+                const why = r.word() catch 0; // reject_stat
+                const auth = r.word() catch 0; // auth_stat, for AUTH_ERROR
+                log("callback reply xid {x}: denied, reject_stat {d} auth_stat {d}", .{ xid, why, auth });
+            } else {
+                _ = r.word() catch 0; // verifier flavor
+                _ = r.bytes() catch "";
+                const accept = r.word() catch 1;
+                const status = if (accept == 0) r.word() catch 0 else 0;
+                log("callback reply xid {x}: accept_stat {d}, CB_COMPOUND status {d}", .{ xid, accept, status });
+            }
+            for (&s.clients) |*entry| {
+                const c = &(entry.* orelse continue);
+                const session = &(c.session orelse continue);
+                if (session.back.conn != conn) continue;
+                session.back.busy = false;
+                s.sendRecalls(c.clientid);
+            }
+        }
+
+        /// The laundromat's other job. A lease the kernel is breaking whose
+        /// signal never arrived (the real-time queue has a limit) is recalled
+        /// now; a recall unanswered for a whole lease is revoked (§10.4.5).
+        /// Called under the lock.
+        fn sweepDelegs(s: *Server) void {
+            const linux = std.os.linux;
+            const t = s.millis();
+            for (&s.delegs, 0..) |*entry, i| {
+                const d = entry.* orelse continue;
+                if (d.state == .held) {
+                    // F_GETLEASE answers F_UNLCK for a lease that is being broken
+                    if (linux.fcntl(d.file.handle, linux.F.GETLEASE, 0) == linux.F.UNLCK) s.leaseBroken(d.file.handle);
+                    continue;
+                }
+                if (t - d.since <= @as(i64, s.limits.lease) * 1000) continue;
+                log("  delegation {d} on \"{s}\" revoked: recalled {d} ms ago and not returned", .{ i, d.fh.path(), t - d.since });
+                s.freeDeleg(i);
+            }
         }
 
         fn allocOpen(s: *Server, fh: Export.Fh, access: u32, clientid: u64) ?usize {
@@ -1100,7 +1441,7 @@ const Nfs4 = struct {
             const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
             const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
             s.hold();
-            const known = s.lookupOpen(sid, fh, seq.clientid) != null;
+            const known = s.lookupOpen(sid, fh, seq.clientid) != null or s.lookupDeleg(sid, fh, seq.clientid) != null;
             s.release();
             if (!anonymous and !bypass and !known) {
                 log("  READ \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.path()});
@@ -1229,7 +1570,7 @@ const Nfs4 = struct {
 
         /// The compound failed after its SEQUENCE, so there is no reply to
         /// keep: give the slot back as it was before this request.
-        fn forget(s: *Server, sessionid: [16]u8, slotid: u32) void {
+        fn forgetSlot(s: *Server, sessionid: [16]u8, slotid: u32) void {
             s.hold();
             defer s.release();
             // Destroyed while the compound ran: there is no slot to give back.
@@ -1596,7 +1937,7 @@ fn log(comptime fmt: []const u8, args: anytype) void {
 }
 
 /// Answer one RPC record into `w`: the reply header, then the procedure's result.
-fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer) !?Nfs4.Trailer {
+fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer, conn: *Connection) !?Nfs4.Trailer {
     const call = Rpc.parseCall(record) catch |err| switch (err) {
         error.RpcVersion => {
             const xid = std.mem.readInt(u32, record[0..4], .big);
@@ -1623,7 +1964,7 @@ fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer) !?Nfs4.Trailer {
         .compound => {
             try Rpc.accepted(w, call.xid, .success);
             const before = w.pos;
-            return server.compound(call, w) catch |err| switch (err) {
+            return server.compound(call, w, conn) catch |err| switch (err) {
                 error.Truncated, error.BadLength => {
                     log("  arguments did not decode ({t}) -> garbage_args", .{err});
                     w.pos = before - 4;
@@ -1664,8 +2005,12 @@ const Connection = struct {
                 return c.fail(err);
             };
             c.read_mutex.unlock(c.io);
+            if (record.len >= 8 and std.mem.readInt(u32, record[4..8], .big) == @intFromEnum(Rpc.MsgType.reply)) {
+                c.server.callbackReply(c, record);
+                continue;
+            }
             var w: Xdr.Writer = .{ .buf = out_buf };
-            const trailer = answer(c.server, record, &w) catch |err| return c.fail(err);
+            const trailer = answer(c.server, record, &w, c) catch |err| return c.fail(err);
             defer if (trailer) |t| t.file.close(c.io);
             c.write_mutex.lockUncancelable(c.io);
             defer c.write_mutex.unlock(c.io);
@@ -1742,9 +2087,28 @@ const Connection = struct {
 /// what clients that fell silent for a whole lease were holding.
 fn laundromat(io: Io, server: *Nfs4.Server) void {
     while (true) {
-        io.sleep(.fromSeconds(@max(1, server.limits.lease / 3)), .awake) catch return;
+        // a third of a lease, and at most 10 s, so that a lease break whose
+        // signal was lost waits at most that long for sweepDelegs
+        io.sleep(.fromSeconds(@min(10, @max(1, server.limits.lease / 3))), .awake) catch return;
         server.hold();
         _ = server.expire();
+        if (Nfs4.delegations) server.sweepDelegs();
+        server.release();
+    }
+}
+
+/// The kernel says a lease is broken with lease_signal. main blocks the
+/// signal in every thread, so it waits here in a signalfd, as data, instead
+/// of interrupting whatever thread it would otherwise land on.
+fn recaller(server: *Nfs4.Server, signals: i32) void {
+    const linux = std.os.linux;
+    while (true) {
+        var info: linux.signalfd_siginfo = undefined;
+        const n = linux.read(signals, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));
+        if (linux.errno(n) == .INTR) continue;
+        if (linux.errno(n) != .SUCCESS) return log("recaller: {t}", .{linux.errno(n)});
+        server.hold();
+        server.leaseBroken(info.fd);
         server.release();
     }
 }
@@ -1770,11 +2134,22 @@ fn connection(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, workers: u32)
         };
     }
     group.await(io) catch {};
+    server.hold();
+    server.forget(&c);
+    server.release();
     stream.close(io);
     log("connection closed", .{});
 }
 
 pub fn main(init: std.process.Init.Minimal) !void {
+    // Before any thread exists, so every thread inherits the mask.
+    const signals: i32 = if (Nfs4.delegations) blk: {
+        const linux = std.os.linux;
+        var set = linux.sigemptyset();
+        linux.sigaddset(&set, @enumFromInt(Nfs4.lease_signal));
+        _ = linux.sigprocmask(linux.SIG.BLOCK, &set, null);
+        break :blk @intCast(linux.signalfd(-1, &set, linux.SFD.CLOEXEC));
+    } else -1;
     var threaded: Io.Threaded = .init(std.heap.page_allocator, .{});
     defer threaded.deinit();
     const io = threaded.io();
@@ -1804,9 +2179,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try addr.listen(io, .{ .reuse_address = false });
     defer listener.deinit(io);
-    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} s lease", .{ addr, export_path, limits.max_request, limits.slots, workers, limits.lease });
+    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} s lease, read delegations {s}", .{ addr, export_path, limits.max_request, limits.slots, workers, limits.lease, if (Nfs4.delegations) "on" else "off" });
     var connections: Io.Group = .init;
     try connections.concurrent(io, laundromat, .{ io, &server });
+    if (Nfs4.delegations) try connections.concurrent(io, recaller, .{ &server, signals });
     while (true) {
         const stream = try listener.accept(io);
         log("connection from {f}", .{stream.socket.address});
