@@ -31,10 +31,11 @@ Every argument is optional and positional.
 sudo mount -t nfs -o vers=4.2,port=20490 HOST:/ /mnt/barge
 ```
 
-barge writes beside its binary, not in the export: `barge.key` (handle MAC key, created
-on first start; a new key makes every client's handles STALE), `barge.clients/` (one record
-per client, drives the grace period after a restart), `barge.deny` (present while a grace
-period is in force). Keep the key and the records across restarts.
+barge writes into the directory it is started from, not into the export: `barge.key`
+(handle MAC key, created on first start; a new key makes every client's handles STALE),
+`barge.clients/` (one record per client, drives the grace period after a restart),
+`barge.deny` (present while a grace period is in force). Start it from the same directory
+every time, so the key and the records survive restarts.
 
 Delegations need Linux (inotify, `open_by_handle_at`); on macOS the server runs without
 them. Throughput is single-core bound per connection.
