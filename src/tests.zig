@@ -596,3 +596,483 @@ test "a ninth EXCHANGE_ID takes the record of the courtesy client holding the fe
     try std.testing.expect(server.freeRecord().? == &server.clients[0]);
     for (server.opens) |o| try std.testing.expect(o == null);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #2: barge as the NAS's primary server -- CREATE, REMOVE, RENAME,
+// LINK, OPEN's create attributes, locks, stateid housekeeping, ACCESS
+// for writers, and all_squash's rights.
+
+/// A compound on the test session's slot 0: SEQUENCE, then what `ops`
+/// writes. Returns the reply's reader past the SEQUENCE result.
+const Comp = struct {
+    args: [4096]u8 = undefined,
+    out: [8192]u8 = undefined,
+    a: Xdr.Writer = undefined,
+
+    fn begin(c: *Comp, srv: *Nfs4.Server, nops: u32) !*Xdr.Writer {
+        c.a = .{ .buf = &c.args };
+        try c.a.bytes("t");
+        try c.a.word(1);
+        try c.a.word(nops + 1);
+        try c.a.word(@backingInt(Nfs4.Op.sequence));
+        try c.a.fixed(&srv.clients[0].?.session.?.id);
+        try c.a.word(nextSeq(srv));
+        for ([_]u32{ 0, 0, 0 }) |v| try c.a.word(v);
+        return &c.a;
+    }
+
+    /// Run it; the reader is at the first result after SEQUENCE, and the
+    /// compound's status is returned with it.
+    fn run(c: *Comp, srv: *Nfs4.Server, conn: *Connection) !struct { status: u32, r: Xdr.Reader } {
+        var w: Xdr.Writer = .{ .buf = &c.out };
+        const trailer = try srv.compound(testCall(c.a.written()), &w, conn);
+        if (trailer) |t| t.file.close(srv.io);
+        var r: Xdr.Reader = .{ .buf = w.written() };
+        const status = try r.word();
+        _ = try r.bytes();
+        _ = try r.word();
+        try std.testing.expectEqual(@backingInt(Nfs4.Op.sequence), try r.word());
+        try std.testing.expectEqual(0, try r.word());
+        _ = try r.fixed(16 + 5 * 4);
+        return .{ .status = status, .r = r };
+    }
+};
+
+fn expectOp(r: *Xdr.Reader, op: Nfs4.Op, status: Nfs4.Status) !void {
+    try std.testing.expectEqual(@backingInt(op), try r.word());
+    try std.testing.expectEqual(@backingInt(status), try r.word());
+}
+
+fn emptyAttrs(a: *Xdr.Writer) !void {
+    try a.word(0); // bitmap4 of no words
+    try a.bytes("");
+}
+
+fn modeAttrs(a: *Xdr.Writer, mode: u32) !void {
+    try a.word(2);
+    try a.word(0);
+    try a.word(1 << 1); // bit 33: mode
+    var v: [4]u8 = undefined;
+    std.mem.writeInt(u32, &v, mode, .big);
+    try a.bytes(&v);
+}
+
+fn lookupPath(a: *Xdr.Writer, names: []const []const u8) !void {
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    for (names) |n| {
+        try a.word(@backingInt(Nfs4.Op.lookup));
+        try a.bytes(n);
+    }
+}
+
+test "CREATE makes directories and symlinks, LINK and RENAME move names, REMOVE takes them away" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "data" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+
+    // CREATE d (mode 0750), then a symlink in it; the current fh follows each
+    var a = try c.begin(&server, 3);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.create));
+    try a.word(2); // NF4DIR
+    try a.bytes("d");
+    try modeAttrs(a, 0o750);
+    try a.word(@backingInt(Nfs4.Op.create));
+    try a.word(5); // NF4LNK
+    try a.bytes("../f");
+    try a.bytes("l");
+    try emptyAttrs(a);
+    var res = try c.run(&server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .create, .ok);
+    _ = try res.r.fixed(4 + 16); // change_info4
+    try std.testing.expectEqual(3, try res.r.word()); // attrset: barge writes three words
+    _ = try res.r.word();
+    try std.testing.expectEqual(1 << 1, try res.r.word()); // mode was applied
+    _ = try res.r.word();
+    const dst = Export.statAt(tmp.dir.handle, "d") catch unreachable;
+    try std.testing.expectEqual(.directory, dst.kind);
+    try std.testing.expectEqual(0o750, dst.mode);
+    var buf: [64]u8 = undefined;
+    const n = try tmp.dir.readLink(io, "d/l", &buf);
+    try std.testing.expectEqualStrings("../f", buf[0..n]);
+
+    // LINK f as d/f2: SAVEFH the file, then the directory
+    a = try c.begin(&server, 6);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.savefh));
+    try lookupPath(a, &.{"d"});
+    try a.word(@backingInt(Nfs4.Op.link));
+    try a.bytes("f2");
+    res = try c.run(&server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try std.testing.expectEqual(2, (Export.statAt(tmp.dir.handle, "f") catch unreachable).nlink);
+
+    // RENAME f in the root to d/g
+    a = try c.begin(&server, 5);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.savefh));
+    try lookupPath(a, &.{"d"});
+    try a.word(@backingInt(Nfs4.Op.rename));
+    try a.bytes("f");
+    try a.bytes("g");
+    res = try c.run(&server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try std.testing.expectError(error.NoEnt, Export.statAt(tmp.dir.handle, "f"));
+    try std.testing.expectEqual(2, (Export.statAt(tmp.dir.handle, "d/g") catch unreachable).nlink);
+
+    // REMOVE d while it has entries: NOTEMPTY, and nothing goes
+    a = try c.begin(&server, 2);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.remove));
+    try a.bytes("d");
+    res = try c.run(&server, &conn);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.notempty), res.status);
+
+    // empty it, then REMOVE d
+    a = try c.begin(&server, 7); // lookupPath is two ops
+    try lookupPath(a, &.{"d"});
+    for ([_][]const u8{ "g", "f2", "l" }) |name| {
+        try a.word(@backingInt(Nfs4.Op.remove));
+        try a.bytes(name);
+    }
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.remove));
+    try a.bytes("d");
+    res = try c.run(&server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try std.testing.expectError(error.NoEnt, Export.statAt(tmp.dir.handle, "d"));
+
+    // on a read-only export each is NFS4ERR_ROFS
+    server.writable = false;
+    a = try c.begin(&server, 2);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.create));
+    try a.word(2);
+    try a.bytes("e");
+    try emptyAttrs(a);
+    res = try c.run(&server, &conn);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.rofs), res.status);
+}
+
+/// OPEN in the root by `owner`, with `access`; create (UNCHECKED) with
+/// `attrs` when given. Returns the status, the stateid and the attrset's
+/// first two words.
+fn openAs(c: *Comp, srv: *Nfs4.Server, conn: *Connection, owner: []const u8, name: []const u8, access: u32, create: ?*const fn (*Xdr.Writer) anyerror!void) !struct { status: u32, sid: Nfs4.Server.Stateid, rflags: u32, attrset: [2]u32 } {
+    var a = try c.begin(srv, 2);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.open));
+    try a.word(0);
+    try a.word(access);
+    try a.word(0);
+    try a.hyper(1);
+    try a.bytes(owner);
+    if (create) |f| {
+        try a.word(1); // OPEN4_CREATE
+        try a.word(0); // UNCHECKED4
+        try f(a);
+    } else try a.word(0);
+    try a.word(0); // CLAIM_NULL
+    try a.bytes(name);
+    var res = try c.run(srv, conn);
+    if (res.status != 0) return .{ .status = res.status, .sid = undefined, .rflags = 0, .attrset = .{ 0, 0 } };
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .open, .ok);
+    const sid = try Nfs4.Server.readStateid(&res.r);
+    _ = try res.r.fixed(4 + 16);
+    const rflags = try res.r.word();
+    const words = try res.r.word();
+    var set: [2]u32 = .{ 0, 0 };
+    for (0..words) |i| {
+        const x = try res.r.word();
+        if (i < 2) set[i] = x;
+    }
+    return .{ .status = 0, .sid = sid, .rflags = rflags, .attrset = set };
+}
+
+test "OPEN with create applies the mode and a size of 0, says so in attrset, and offers POSIX locks" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "old", .data = "twelve bytes" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+
+    const Attrs = struct {
+        fn mode600(a: *Xdr.Writer) anyerror!void {
+            try modeAttrs(a, 0o600);
+        }
+        fn size0(a: *Xdr.Writer) anyerror!void {
+            try a.word(1);
+            try a.word(1 << 4); // bit 4: size
+            try a.bytes(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
+        }
+    };
+    const made = try openAs(&c, &server, &conn, "o", "new", 3, &Attrs.mode600);
+    try std.testing.expectEqual(0, made.status);
+    try std.testing.expectEqual(0x4, made.rflags & 0x4);
+    try std.testing.expectEqual(1 << 1, made.attrset[1]);
+    try std.testing.expectEqual(0o600, (Export.statAt(tmp.dir.handle, "new") catch unreachable).mode);
+
+    const cut = try openAs(&c, &server, &conn, "o", "old", 3, &Attrs.size0);
+    try std.testing.expectEqual(0, cut.status);
+    try std.testing.expectEqual(1 << 4, cut.attrset[0]);
+    try std.testing.expectEqual(0, (Export.statAt(tmp.dir.handle, "old") catch unreachable).size);
+}
+
+fn lockNew(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, open_sid: Nfs4.Server.Stateid, owner: []const u8, write: bool, offset: u64, length: u64) !struct { status: u32, r: Xdr.Reader } {
+    var a = try c.begin(srv, 3);
+    try lookupPath(a, &.{name});
+    try a.word(@backingInt(Nfs4.Op.lock));
+    try a.word(if (write) 2 else 1);
+    try a.word(0); // reclaim
+    try a.hyper(offset);
+    try a.hyper(length);
+    try a.word(1); // new lock owner
+    try a.word(0);
+    try a.word(open_sid.seqid);
+    try a.fixed(&open_sid.other);
+    try a.word(0);
+    try a.hyper(1);
+    try a.bytes(owner);
+    var res = try c.run(srv, conn);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .lookup, .ok);
+    try std.testing.expectEqual(@backingInt(Nfs4.Op.lock), try res.r.word());
+    _ = try res.r.word();
+    return .{ .status = res.status, .r = res.r };
+}
+
+fn sidOp(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, op: Nfs4.Op, sid: Nfs4.Server.Stateid) !u32 {
+    var a = try c.begin(srv, 3);
+    try lookupPath(a, &.{name});
+    try a.word(@backingInt(op));
+    switch (op) {
+        .close => try a.word(0),
+        .locku => {
+            try a.word(2);
+            try a.word(0);
+        },
+        else => {},
+    }
+    try a.word(sid.seqid);
+    try a.fixed(&sid.other);
+    if (op == .locku) {
+        try a.hyper(0);
+        try a.hyper(std.math.maxInt(u64));
+    }
+    return (try c.run(srv, conn)).status;
+}
+
+test "a write lock refuses another owner's overlapping lock, LOCKT tests without holding, LOCKU frees, CLOSE and FREE_STATEID wait for the ranges to go" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789abcdef" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+
+    const oa = try openAs(&c, &server, &conn, "open-a", "f", 3, null);
+    const ob = try openAs(&c, &server, &conn, "open-b", "f", 3, null);
+    try std.testing.expectEqual(0, oa.status);
+    try std.testing.expectEqual(0, ob.status);
+
+    var got = try lockNew(&c, &server, &conn, "f", oa.sid, "lock-a", true, 0, 10);
+    try std.testing.expectEqual(0, got.status);
+    const la = try Nfs4.Server.readStateid(&got.r);
+    try std.testing.expectEqual(1, la.seqid);
+
+    // lock-b's read lock overlaps: DENIED, and the denial names lock-a's range
+    got = try lockNew(&c, &server, &conn, "f", ob.sid, "lock-b", false, 5, 1);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.denied), got.status);
+    try std.testing.expectEqual(0, try got.r.hyper());
+    try std.testing.expectEqual(10, try got.r.hyper());
+    try std.testing.expectEqual(2, try got.r.word());
+    _ = try got.r.hyper();
+    try std.testing.expectEqualStrings("lock-a", try got.r.bytes());
+
+    // LOCKT past the range: free
+    var a = try c.begin(&server, 3);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.lockt));
+    try a.word(2);
+    try a.hyper(10);
+    try a.hyper(5);
+    try a.hyper(1);
+    try a.bytes("lock-b");
+    try std.testing.expectEqual(0, (try c.run(&server, &conn)).status);
+
+    // CLOSE of open-a while lock-a holds a range: LOCKS_HELD; FREE_STATEID too
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.locks_held), try sidOp(&c, &server, &conn, "f", .close, oa.sid));
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.locks_held), try sidOp(&c, &server, &conn, "f", .free_stateid, la));
+
+    // LOCKU, and lock-b gets its lock
+    try std.testing.expectEqual(0, try sidOp(&c, &server, &conn, "f", .locku, la));
+    got = try lockNew(&c, &server, &conn, "f", ob.sid, "lock-b", false, 5, 1);
+    try std.testing.expectEqual(0, got.status);
+    const lb = try Nfs4.Server.readStateid(&got.r);
+
+    // TEST_STATEID: lock-b's is good, lock-a's old seqid is old, a made-up one bad
+    a = try c.begin(&server, 1);
+    try a.word(@backingInt(Nfs4.Op.test_stateid));
+    try a.word(3);
+    for ([_]Nfs4.Server.Stateid{ lb, la, .{ .seqid = 1, .other = @splat(7) } }) |x| {
+        try a.word(x.seqid);
+        try a.fixed(&x.other);
+    }
+    var res = try c.run(&server, &conn);
+    try expectOp(&res.r, .test_stateid, .ok);
+    try std.testing.expectEqual(3, try res.r.word());
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.ok), try res.r.word());
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.old_stateid), try res.r.word());
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), try res.r.word());
+
+    // lock-a holds nothing now: FREE_STATEID ends it, and CLOSE of open-a goes through
+    try std.testing.expectEqual(0, try sidOp(&c, &server, &conn, "f", .free_stateid, .{ .seqid = 0, .other = la.other }));
+    try std.testing.expectEqual(0, try sidOp(&c, &server, &conn, "f", .close, oa.sid));
+    // a lease that runs out takes lock-b's state with the client's opens
+    _ = server.dropOpens(1);
+    for (server.locks) |l| try std.testing.expect(l == null);
+    for (server.ranges) |r| try std.testing.expect(r == null);
+}
+
+test "ACCESS grants modify, extend and delete on a writable export only" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "x" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir) };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+    for ([_]bool{ false, true }) |writable| {
+        server.writable = writable;
+        var a = try c.begin(&server, 3);
+        try lookupPath(a, &.{"f"});
+        try a.word(@backingInt(Nfs4.Op.access));
+        try a.word(0x1f);
+        var res = try c.run(&server, &conn);
+        try expectOp(&res.r, .putrootfh, .ok);
+        try expectOp(&res.r, .lookup, .ok);
+        try expectOp(&res.r, .access, .ok);
+        try std.testing.expectEqual(0x1f, try res.r.word());
+        try std.testing.expectEqual(@as(u32, if (writable) 0x1d else 0x01), try res.r.word());
+    }
+}
+
+test "all_squash: the squashed ids' class of the mode decides the rights" {
+    var e: Export = .{ .dir = undefined, .name = "", .key = @splat(0), .squash = .{ .uid = 501, .gid = 1000 } };
+    const base: Export.Stat = .{ .kind = .file, .ino = 1, .mode = 0o754, .nlink = 1, .uid = 501, .gid = 1000, .size = 0, .atime = .{ .sec = 0, .nsec = 0 }, .mtime = .{ .sec = 0, .nsec = 0 }, .ctime = .{ .sec = 0, .nsec = 0 } };
+    try std.testing.expectEqual(7, e.rights(base));
+    var st = base;
+    st.uid = 1002;
+    try std.testing.expectEqual(5, e.rights(st)); // group class
+    st.gid = 0;
+    try std.testing.expectEqual(4, e.rights(st)); // other class
+    e.squash = null;
+    st.mode = 0o600;
+    try std.testing.expectEqual(6, e.rights(st)); // barge's own ids: root reads and writes
+}
+
+test "WRITE and READ with a lock stateid go to the open it was made under (the Linux client's choice once a process locks)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+    const o = try openAs(&c, &server, &conn, "o", "f", 3, null);
+    var got = try lockNew(&c, &server, &conn, "f", o.sid, "l", true, 0, 4);
+    try std.testing.expectEqual(0, got.status);
+    const lsid = try Nfs4.Server.readStateid(&got.r);
+
+    var a = try c.begin(&server, 4);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.write));
+    try a.word(lsid.seqid);
+    try a.fixed(&lsid.other);
+    try a.hyper(0);
+    try a.word(2); // FILE_SYNC
+    try a.bytes("AB");
+    try a.word(@backingInt(Nfs4.Op.read));
+    try a.word(lsid.seqid);
+    try a.fixed(&lsid.other);
+    try a.hyper(0);
+    try a.word(4);
+    const res = try c.run(&server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("AB23456789", try tmp.dir.readFile(io, "f", &buf));
+}
+
+test "SETATTR truncates under a write open, changes mode and times, and reports what it set" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+    const o = try openAs(&c, &server, &conn, "o", "f", 3, null);
+
+    // size 4 (bit 4), mode 0600 (bit 33), time_modify_set to the client's 1000000000.5 (bit 54)
+    var vals: [64]u8 = undefined;
+    var v: Xdr.Writer = .{ .buf = &vals };
+    try v.hyper(4);
+    try v.word(0o600);
+    try v.word(1);
+    try v.hyper(1_000_000_000);
+    try v.word(500_000_000);
+    const Run = struct {
+        fn setattr(cc: *Comp, srv: *Nfs4.Server, cn: *Connection, st: Nfs4.Server.Stateid, values: []const u8) !struct { status: u32, set: [2]u32 } {
+            var a = try cc.begin(srv, 3);
+            try lookupPath(a, &.{"f"});
+            try a.word(@backingInt(Nfs4.Op.setattr));
+            try a.word(st.seqid);
+            try a.fixed(&st.other);
+            try a.word(2);
+            try a.word(1 << 4);
+            try a.word((1 << 1) | (1 << 22));
+            try a.bytes(values);
+            var res = try cc.run(srv, cn);
+            try expectOp(&res.r, .putrootfh, .ok);
+            try expectOp(&res.r, .lookup, .ok);
+            try std.testing.expectEqual(@backingInt(Nfs4.Op.setattr), try res.r.word());
+            _ = try res.r.word();
+            try std.testing.expectEqual(3, try res.r.word());
+            return .{ .status = res.status, .set = .{ try res.r.word(), try res.r.word() } };
+        }
+    };
+    // a made-up stateid may not change the size, and nothing is set
+    const bad = try Run.setattr(&c, &server, &conn, .{ .seqid = 1, .other = @splat(7) }, v.written());
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), bad.status);
+    try std.testing.expectEqual([2]u32{ 0, 0 }, bad.set);
+
+    const good = try Run.setattr(&c, &server, &conn, o.sid, v.written());
+    try std.testing.expectEqual(0, good.status);
+    try std.testing.expectEqual([2]u32{ 1 << 4, (1 << 1) | (1 << 22) }, good.set);
+    const st = Export.statAt(tmp.dir.handle, "f") catch unreachable;
+    try std.testing.expectEqual(4, st.size);
+    try std.testing.expectEqual(0o600, st.mode);
+    try std.testing.expectEqual(1_000_000_000, st.mtime.sec);
+    try std.testing.expectEqual(500_000_000, st.mtime.nsec);
+}

@@ -11,6 +11,7 @@ const Server = @import("server.zig");
 const Status = protocol.Status;
 const Sequenced = Server.Sequenced;
 const result = @import("compound.zig").result;
+const fsStatus = @import("compound.zig").fsStatus;
 const resolve = @import("opens.zig").resolve;
 const readStateid = @import("opens.zig").readStateid;
 
@@ -21,21 +22,33 @@ pub fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) 
         log("  GETATTR \"{s}\" -> {t}", .{ fh.label(), err });
         return result(w, .getattr, .noent);
     };
+    const fs = fsFor(s, requested);
     _ = try result(w, .getattr, .ok);
-    const written = try Attrs.write(w, requested, fh, st, s.limits);
+    const written = try Attrs.write(w, requested, fh, st, fs, s.limits);
     log("  GETATTR \"{s}\": {d} of {d} requested attributes", .{ fh.label(), written, requested.count() });
     return .ok;
+}
+
+/// The filesystem's numbers, when the bitmap asks for one of them.
+fn fsFor(s: *Server, requested: Attrs.Bitmap) Export.StatFs {
+    if (!Attrs.wantsFs(requested)) return .{};
+    return s.export_dir.statfs() catch |err| {
+        log("  statfs -> {t}", .{err});
+        return .{};
+    };
 }
 
 pub fn accessOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
     const asked = try r.word();
     const fh = current orelse return result(w, .access, .nofilehandle);
     const st = s.export_dir.stat(s.io, fh) catch return result(w, .access, .noent);
-    // Read-only by construction: nothing past READ, LOOKUP and EXECUTE is
-    // ever granted, and those follow the mode's r and x bits, any class.
+    // The squashed client's class of the mode decides (barge's own ids
+    // with no squash); the write rights only on a writable export.
+    const may = s.export_dir.rights(st);
     var rights: u32 = 0;
-    if (st.mode & 0o444 != 0) rights |= Attrs.access_read;
-    if (st.mode & 0o111 != 0) rights |= if (st.kind == .directory) Attrs.access_lookup else Attrs.access_execute;
+    if (may & 4 != 0) rights |= Attrs.access_read;
+    if (may & 1 != 0) rights |= if (st.kind == .directory) Attrs.access_lookup else Attrs.access_execute;
+    if (s.writable and may & 2 != 0) rights |= Attrs.access_modify | Attrs.access_extend | Attrs.access_delete;
     const granted = asked & rights;
     log("  ACCESS \"{s}\" asked 0x{x:0>2} -> 0x{x:0>2}", .{ fh.label(), asked, granted });
     _ = try result(w, .access, .ok);
@@ -46,7 +59,7 @@ pub fn accessOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh)
 
 pub fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
     const cookie = try r.hyper();
-    _ = try r.fixed(8); // cookieverf, ignored: our cookies are positions
+    _ = try r.fixed(8); // cookieverf, ignored: our cookies are the directory's own offsets
     const dircount = try r.word();
     const maxcount = try r.word();
     const requested = try Attrs.readBitmap(r);
@@ -60,70 +73,131 @@ pub fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) 
     };
     defer dir.close(s.io);
 
-    const start = w.pos;
+    var l: Lister = .{ .s = s, .w = w, .dir = dir.handle, .fh = fh, .requested = requested, .fs = fsFor(s, requested), .start = w.pos, .maxcount = maxcount };
     _ = try result(w, .readdir, .ok);
     try w.fixed(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }); // cookieverf
-    var it = dir.iterate();
-    var position: u64 = 3; // 0 starts over; 1 and 2 are reserved by the spec
-    var listed: u32 = 0;
     var eof = true;
-    while (try it.next(s.io)) |entry| : (position += 1) {
-        if (position <= cookie) continue;
+    if (builtin.os.tag == .linux) {
+        // The cookie is the entry's d_off, the filesystem's own position
+        // for the entry after it (ext4: a hash of the name). A position
+        // counted by barge would shift under a client that removes what
+        // it lists (rm -r), and the next READDIR would skip entries.
+        const linux = std.os.linux;
+        if (cookie != 0) {
+            var at: i64 = 0;
+            const rc = linux.llseek(dir.handle, @bitCast(cookie), &at, linux.SEEK.SET);
+            if (linux.errno(rc) != .SUCCESS) return l.fail(.bad_cookie);
+        }
+        var buf: [8192]u8 align(8) = undefined;
+        outer: while (true) {
+            const n = linux.getdents64(dir.handle, &buf, buf.len);
+            if (linux.errno(n) != .SUCCESS) return l.fail(.io);
+            if (n == 0) break;
+            var at: usize = 0;
+            while (at < n) {
+                const rec = at;
+                const d: *align(1) const linux.dirent64 = @ptrCast(&buf[rec]);
+                at += d.reclen;
+                const name = std.mem.sliceTo(@as([*:0]const u8, @ptrCast(&buf[rec + @offsetOf(linux.dirent64, "name")])), 0);
+                if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) continue;
+                switch (try l.add(name, d.off)) {
+                    .listed, .gone => {},
+                    .full => {
+                        eof = false;
+                        break :outer;
+                    },
+                    .failed => |status| return l.fail(status),
+                }
+            }
+        }
+    } else {
+        var it = dir.iterate();
+        var position: u64 = 3; // 0 starts over; 1 and 2 are reserved by the spec
+        while (try it.next(s.io)) |entry| : (position += 1) {
+            if (position <= cookie) continue;
+            switch (try l.add(entry.name, position)) {
+                .listed, .gone => {},
+                .full => {
+                    eof = false;
+                    break;
+                },
+                .failed => |status| return l.fail(status),
+            }
+        }
+    }
+    if (!eof and l.listed == 0) return l.fail(.toosmall);
+    try w.word(0); // no more entries
+    try w.word(@intFromBool(eof));
+    log("    {d} entries, eof={}", .{ l.listed, eof });
+    return .ok;
+}
+
+/// One READDIR reply being filled, an entry at a time.
+const Lister = struct {
+    s: *Server,
+    w: *Xdr.Writer,
+    dir: i32,
+    fh: Export.Fh,
+    requested: Attrs.Bitmap,
+    fs: Export.StatFs,
+    start: usize,
+    maxcount: u32,
+    listed: u32 = 0,
+
+    const Added = union(enum) { listed, gone, full, failed: Status };
+
+    /// The whole READDIR fails: the reply goes back to where it started.
+    fn fail(l: *Lister, status: Status) !Status {
+        l.w.pos = l.start;
+        return result(l.w, .readdir, status);
+    }
+
+    fn add(l: *Lister, name: []const u8, cookie: u64) !Added {
+        const w = l.w;
         const mark = w.pos;
         try w.word(1); // another entry follows
-        try w.hyper(position);
-        try w.bytes(entry.name);
+        try w.hyper(cookie);
+        try w.bytes(name);
         const failed: ?Status = entry: {
             var z: [256]u8 = undefined;
-            if (entry.name.len >= z.len) break :entry .nametoolong;
-            @memcpy(z[0..entry.name.len], entry.name);
-            z[entry.name.len] = 0;
-            const st = Export.statAt(dir.handle, @ptrCast(&z)) catch |err| switch (err) {
-                error.NoEnt, error.NotDir => { // gone since the iterator saw it
+            if (name.len >= z.len) break :entry .nametoolong;
+            @memcpy(z[0..name.len], name);
+            z[name.len] = 0;
+            const st = Export.statAt(l.dir, @ptrCast(&z)) catch |err| switch (err) {
+                error.NoEnt, error.NotDir => { // gone since the listing saw it
                     w.pos = mark;
-                    continue;
+                    return .gone;
                 },
                 error.Access => break :entry .access,
                 else => break :entry .serverfault,
             };
-            var child = s.export_dir.handleAt(dir.handle, @ptrCast(&z)) catch |err| switch (err) {
+            var child = l.s.export_dir.handleAt(l.dir, @ptrCast(&z)) catch |err| switch (err) {
                 error.NoEnt, error.NotDir => {
                     w.pos = mark;
-                    continue;
+                    return .gone;
                 },
                 error.Access => break :entry .access,
                 else => break :entry .serverfault,
             };
-            child.setLabel(fh.label(), entry.name);
-            _ = try Attrs.write(w, requested, child, st, s.limits);
+            child.setLabel(l.fh.label(), name);
+            _ = try Attrs.write(w, l.requested, child, st, l.fs, l.s.limits);
             break :entry null;
         };
         if (failed) |status| {
-            log("    \"{s}\" -> {t}", .{ entry.name, status });
-            if (!requested.has(11)) {
-                // Nowhere to put the error, so the whole READDIR fails, with
-                // an error READDIR may return (RFC 8881 §15.2).
-                w.pos = start;
-                return result(w, .readdir, if (status == .nametoolong) .serverfault else status);
-            }
+            log("    \"{s}\" -> {t}", .{ name, status });
+            // Nowhere to put the error, so the whole READDIR fails, with
+            // an error READDIR may return (RFC 8881 §15.2).
+            if (!l.requested.has(11)) return .{ .failed = if (status == .nametoolong) .serverfault else status };
             try Attrs.writeError(w, status);
         }
-        if (w.pos - start > maxcount) {
+        if (w.pos - l.start > l.maxcount) {
             w.pos = mark;
-            eof = false;
-            if (listed == 0) {
-                w.pos = start;
-                return result(w, .readdir, .toosmall);
-            }
-            break;
+            return .full;
         }
-        listed += 1;
+        l.listed += 1;
+        return .listed;
     }
-    try w.word(0); // no more entries
-    try w.word(@intFromBool(eof));
-    log("    {d} entries, eof={}", .{ listed, eof });
-    return .ok;
-}
+};
 
 pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
     const given = try readStateid(r);
@@ -137,9 +211,9 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
     const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
     s.hold();
-    const held = s.lookupOpen(sid, fh, seq.clientid);
+    const held = s.ioOpen(sid, fh, seq.clientid);
     const known = held != null or s.lookupDeleg(sid, fh, seq.clientid) != null;
-    const generation: Status = if (held) |slot| s.checkSeqid(sid, slot) else .ok;
+    const generation: Status = if (held) |h| h.status else .ok;
     s.release();
     if (generation != .ok) {
         log("  READ \"{s}\" with seqid {d} of an open that has moved on -> {t}", .{ fh.label(), sid.seqid, generation });
@@ -220,10 +294,17 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     }
     const sid = resolve(given, seq) orelse return result(w, .write, .bad_stateid);
     s.hold();
-    const slot = s.lookupOpen(sid, fh, seq.clientid);
-    const may_write = if (slot) |sl| (s.opens[sl].?.access & 0x2 != 0) else false;
+    const held = s.ioOpen(sid, fh, seq.clientid);
+    const may_write = if (held) |h| (s.opens[h.slot].?.access & 0x2 != 0) else false;
     s.release();
-    if (slot == null) return result(w, .write, .bad_stateid);
+    const h = held orelse {
+        log("  WRITE \"{s}\" with a stateid that is not an open or lock of this client's -> bad_stateid", .{fh.label()});
+        return result(w, .write, .bad_stateid);
+    };
+    if (h.status != .ok) {
+        log("  WRITE \"{s}\" with seqid {d} -> {t}", .{ fh.label(), sid.seqid, h.status });
+        return result(w, .write, h.status);
+    }
     if (!may_write) {
         // §8.2.5: a valid stateid whose open did not ask for write
         log("  WRITE \"{s}\" with a stateid not open for write -> openmode", .{fh.label()});
@@ -300,8 +381,8 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     // the destination stateid must be a write-capable open of CURRENT_FH
     const dsid = resolve(dst_sid, seq) orelse return result(w, .copy, .bad_stateid);
     s.hold();
-    const dslot = s.lookupOpen(dsid, dst, seq.clientid);
-    const may_write = if (dslot) |sl| (s.opens[sl].?.access & 0x2 != 0) else false;
+    const dslot = s.ioOpen(dsid, dst, seq.clientid);
+    const may_write = if (dslot) |d| (s.opens[d.slot].?.access & 0x2 != 0) else false;
     s.release();
     if (dslot == null) return result(w, .copy, .bad_stateid);
     if (!may_write) return result(w, .copy, .openmode);
@@ -312,7 +393,7 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     const bypass = ssid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &ssid.other, 0xff);
     if (!anon and !bypass) {
         s.hold();
-        const known = s.lookupOpen(ssid, src, seq.clientid) != null or s.lookupDeleg(ssid, src, seq.clientid) != null;
+        const known = s.ioOpen(ssid, src, seq.clientid) != null or s.lookupDeleg(ssid, src, seq.clientid) != null;
         s.release();
         if (!known) return result(w, .copy, .bad_stateid);
     }
@@ -388,4 +469,187 @@ pub fn copyRange(s: *Server, in: Io.File, out: Io.File, src_off: u64, dst_off: u
         if (got < want) break; // short read: end of source
     }
     return total;
+}
+
+fn writeCinfo(w: *Xdr.Writer, before: u64, after: u64) !void {
+    try w.word(0); // atomic: false, barge does not hold the directory still
+    try w.hyper(before);
+    try w.hyper(after);
+}
+
+fn dirChange(s: *Server, dir: Export.Fh) u64 {
+    return (s.export_dir.stat(s.io, dir) catch return 0).change();
+}
+
+/// CREATE (§18.4): a directory or a symlink in the current directory,
+/// which becomes the current filehandle. Regular files are OPEN's;
+/// devices, sockets and fifos barge does not make.
+pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) !Status {
+    const kind = try r.word(); // nfs_ftype4
+    var target: []const u8 = "";
+    switch (kind) {
+        5 => target = try r.bytes(), // NF4LNK: linkdata
+        3, 4 => _ = try r.fixed(8), // NF4BLK, NF4CHR: specdata4
+        else => {},
+    }
+    const name = try r.bytes();
+    const attrs = Attrs.readSettable(r) catch |err| switch (err) {
+        error.AttrNotSupp => return result(w, .create, .attrnotsupp),
+        error.BadOwner => return result(w, .create, .badowner),
+        else => return err,
+    };
+    const dir = current.* orelse return result(w, .create, .nofilehandle);
+    if (!s.writable) return result(w, .create, .rofs);
+    if (kind != 2 and kind != 5) {
+        log("  CREATE \"{s}\" type {d} -> badtype", .{ name, kind });
+        return result(w, .create, .badtype);
+    }
+    const before = dirChange(s, dir);
+    const fh = (if (kind == 2)
+        s.export_dir.mkdirChild(dir, name, attrs.mode orelse 0o755)
+    else
+        s.export_dir.symlinkChild(dir, name, target)) catch |err| {
+        log("  CREATE \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), err });
+        return result(w, .create, fsStatus(err));
+    };
+    const after = dirChange(s, dir);
+    log("  CREATE {s} \"{s}\"", .{ if (kind == 2) "directory" else "symlink", fh.label() });
+    current.* = fh;
+    _ = try result(w, .create, .ok);
+    try writeCinfo(w, before, after);
+    var attrset: Attrs.Bitmap = .{};
+    if (kind == 2 and attrs.mode != null) attrset.set(33);
+    try attrset.write(w);
+    return .ok;
+}
+
+/// REMOVE (§18.25): a name in the current directory, file or empty
+/// directory alike.
+pub fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+    const name = try r.bytes();
+    const dir = current orelse return result(w, .remove, .nofilehandle);
+    if (!s.writable) return result(w, .remove, .rofs);
+    const before = dirChange(s, dir);
+    s.export_dir.removeChild(dir, name) catch |err| {
+        log("  REMOVE \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), err });
+        return result(w, .remove, fsStatus(err));
+    };
+    const after = dirChange(s, dir);
+    log("  REMOVE \"{s}\" in \"{s}\"", .{ name, dir.label() });
+    _ = try result(w, .remove, .ok);
+    try writeCinfo(w, before, after);
+    return .ok;
+}
+
+/// RENAME (§18.26): SAVED_FH's `old` becomes CURRENT_FH's `new`.
+pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh) !Status {
+    const old = try r.bytes();
+    const new = try r.bytes();
+    const dst = current orelse return result(w, .rename, .nofilehandle);
+    const src = saved orelse return result(w, .rename, .nofilehandle);
+    if (!s.writable) return result(w, .rename, .rofs);
+    const src_before = dirChange(s, src);
+    const dst_before = dirChange(s, dst);
+    s.export_dir.renameChild(src, old, dst, new) catch |err| {
+        log("  RENAME \"{s}\" in \"{s}\" to \"{s}\" in \"{s}\" -> {t}", .{ old, src.label(), new, dst.label(), err });
+        return result(w, .rename, fsStatus(err));
+    };
+    log("  RENAME \"{s}\" in \"{s}\" to \"{s}\" in \"{s}\"", .{ old, src.label(), new, dst.label() });
+    _ = try result(w, .rename, .ok);
+    try writeCinfo(w, src_before, dirChange(s, src));
+    try writeCinfo(w, dst_before, dirChange(s, dst));
+    return .ok;
+}
+
+/// LINK (§18.9): a new name `new` in CURRENT_FH for the file SAVED_FH
+/// names. The current filehandle stays the directory.
+pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh) !Status {
+    const name = try r.bytes();
+    const dir = current orelse return result(w, .link, .nofilehandle);
+    const file = saved orelse return result(w, .link, .nofilehandle);
+    if (!s.writable) return result(w, .link, .rofs);
+    const st = s.export_dir.stat(s.io, file) catch return result(w, .link, .stale);
+    if (st.kind == .directory) return result(w, .link, .isdir);
+    const before = dirChange(s, dir);
+    _ = s.export_dir.linkChild(file, dir, name) catch |err| {
+        log("  LINK \"{s}\" as \"{s}\" in \"{s}\" -> {t}", .{ file.label(), name, dir.label(), err });
+        return result(w, .link, fsStatus(err));
+    };
+    log("  LINK \"{s}\" as \"{s}\" in \"{s}\"", .{ file.label(), name, dir.label() });
+    _ = try result(w, .link, .ok);
+    try writeCinfo(w, before, dirChange(s, dir));
+    return .ok;
+}
+
+/// SETATTR (§18.30): size, mode, owner, group and the two times, in
+/// that order, each as the squashed client (Export.Setter). A size
+/// change names a stateid that may write the file, or the anonymous or
+/// bypass one. The reply carries the attributes set, on failure too.
+pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
+    const given = try readStateid(r);
+    var done: Attrs.Bitmap = .{};
+    const attrs = Attrs.readSettable(r) catch |err| switch (err) {
+        error.AttrNotSupp => return setattrResult(w, .attrnotsupp, done),
+        error.BadOwner => return setattrResult(w, .badowner, done),
+        else => return err,
+    };
+    const fh = current orelse return setattrResult(w, .nofilehandle, done);
+    if (!s.writable) return setattrResult(w, .rofs, done);
+    if (attrs.size != null) {
+        const sid = resolve(given, seq) orelse return setattrResult(w, .bad_stateid, done);
+        const special = std.mem.allEqual(u8, &sid.other, 0) or std.mem.allEqual(u8, &sid.other, 0xff);
+        if (!special) {
+            s.hold();
+            const held = s.ioOpen(sid, fh, seq.clientid);
+            const may_write = if (held) |h| (s.opens[h.slot].?.access & 0x2 != 0) else false;
+            s.release();
+            const h = held orelse {
+                log("  SETATTR \"{s}\" size with a stateid that is not this client's -> bad_stateid", .{fh.label()});
+                return setattrResult(w, .bad_stateid, done);
+            };
+            if (h.status != .ok) return setattrResult(w, h.status, done);
+            if (!may_write) return setattrResult(w, .openmode, done);
+        }
+    }
+    const st = s.export_dir.stat(s.io, fh) catch |err| return setattrResult(w, fsStatus(err), done);
+    if (attrs.size != null and st.kind != .file) return setattrResult(w, if (st.kind == .directory) .isdir else .inval, done);
+    var setter = Export.Setter.init(&s.export_dir, fh) catch |err| return setattrResult(w, fsStatus(err), done);
+    defer setter.deinit();
+    const failed: ?anyerror = blk: {
+        if (attrs.size) |size| {
+            setter.truncate(size) catch |err| break :blk err;
+            done.set(4);
+        }
+        if (attrs.mode) |mode| {
+            setter.chmod(mode) catch |err| break :blk err;
+            done.set(33);
+        }
+        if (attrs.uid != null or attrs.gid != null) {
+            // giving a file the ids it has is no change, and needs no right
+            const uid = if (attrs.uid) |u| (if (u == st.uid) null else u) else null;
+            const gid = if (attrs.gid) |g| (if (g == st.gid) null else g) else null;
+            if (uid != null or gid != null) setter.chown(uid, gid) catch |err| break :blk err;
+            if (attrs.uid != null) done.set(36);
+            if (attrs.gid != null) done.set(37);
+        }
+        if (attrs.atime != null or attrs.mtime != null) {
+            setter.utimes(attrs.atime, attrs.mtime) catch |err| break :blk err;
+            if (attrs.atime != null) done.set(48);
+            if (attrs.mtime != null) done.set(54);
+        }
+        break :blk null;
+    };
+    if (failed) |err| {
+        const status: Status = if (err == error.Access and (attrs.uid != null or attrs.gid != null) and !done.has(36)) .perm else fsStatus(err);
+        log("  SETATTR \"{s}\" -> {t} ({t})", .{ fh.label(), status, err });
+        return setattrResult(w, status, done);
+    }
+    log("  SETATTR \"{s}\": {d} attribute(s)", .{ fh.label(), done.count() });
+    return setattrResult(w, .ok, done);
+}
+
+fn setattrResult(w: *Xdr.Writer, status: Status, done: Attrs.Bitmap) !Status {
+    _ = try result(w, .setattr, status);
+    try done.write(w);
+    return status;
 }
