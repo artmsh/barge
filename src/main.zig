@@ -477,8 +477,6 @@ const Nfs4 = struct {
             /// the delegation was granted.
             watch: i32 = -1,
             ctime: Export.Stat.Time = .{ .sec = 0, .nsec = 0 },
-            /// The inode number in the client's handle, for CB_RECALL.
-            ino: u64 = 0,
             /// What started the recall, for the DELEGRETURN log line.
             why: []const u8 = "",
         };
@@ -577,13 +575,13 @@ const Nfs4 = struct {
                 .savefh => {
                     const fh = current.* orelse return result(w, op, .nofilehandle);
                     saved.* = fh;
-                    log("  SAVEFH \"{s}\"", .{fh.path()});
+                    log("  SAVEFH \"{s}\"", .{fh.label()});
                     return result(w, op, .ok);
                 },
                 .restorefh => {
                     const fh = saved.* orelse return result(w, op, .restorefh);
                     current.* = fh;
-                    log("  RESTOREFH \"{s}\"", .{fh.path()});
+                    log("  RESTOREFH \"{s}\"", .{fh.label()});
                     return result(w, op, .ok);
                 },
                 .open => return s.open(r, w, current, seq),
@@ -591,38 +589,37 @@ const Nfs4 = struct {
                 .delegreturn => return s.delegreturn(r, w, current.*, seq),
                 .read => return s.read(r, w, current.*, seq),
                 .putrootfh => {
-                    current.* = Export.Fh.root;
+                    current.* = s.export_dir.root;
                     log("  PUTROOTFH", .{});
                     return result(w, op, .ok);
                 },
                 .putfh => {
                     const raw = try r.bytes();
-                    const handle = Export.Fh.decode(raw) orelse {
-                        log("  PUTFH {d} bytes -> badhandle", .{raw.len});
-                        return result(w, op, .badhandle);
+                    var fh = s.export_dir.decode(raw) catch |err| switch (err) {
+                        error.BadHandle => {
+                            log("  PUTFH {d} bytes -> badhandle", .{raw.len});
+                            return result(w, op, .badhandle);
+                        },
+                        // what nfsd's sign_fh answers for a tag that does not match
+                        error.Forged => {
+                            log("  PUTFH {d} bytes, a tag barge did not write -> stale", .{raw.len});
+                            return result(w, op, .stale);
+                        },
                     };
-                    const fh = handle.fh;
-                    // a handle whose path names nothing now, or another inode,
-                    // is dead: NFS4ERR_STALE, what kernel nfsd answers for a
-                    // deleted inode, and the client looks the name up again
-                    const st = s.export_dir.stat(s.io, fh) catch |err| {
-                        log("  PUTFH \"{s}\" -> stale ({t})", .{ fh.path(), err });
+                    // an inode that is gone, or has no name left, is dead:
+                    // NFS4ERR_STALE, and the client looks the name up again
+                    _ = s.export_dir.find(&fh) catch |err| {
+                        log("  PUTFH {x} -> stale ({t})", .{ fh.wire()[0 .. fh.len - Export.Fh.tag_len], err });
                         return result(w, op, .stale);
                     };
-                    if (@as(u32, @truncate(st.ino)) != handle.ino) {
-                        log("  PUTFH \"{s}\" inode {d}, the name is inode {d} now -> stale", .{ fh.path(), handle.ino, st.ino });
-                        return result(w, op, .stale);
-                    }
-                    log("  PUTFH \"{s}\"", .{fh.path()});
+                    log("  PUTFH \"{s}\"", .{fh.label()});
                     current.* = fh;
                     return result(w, op, .ok);
                 },
                 .getfh => {
                     const fh = current.* orelse return result(w, op, .nofilehandle);
-                    const st = s.export_dir.stat(s.io, fh) catch return result(w, op, .stale);
-                    var wire: [Export.Fh.wire_len]u8 = undefined;
                     _ = try result(w, op, .ok);
-                    try w.bytes(fh.encode(st.ino, &wire));
+                    try w.bytes(fh.wire());
                     return .ok;
                 },
                 .lookup => {
@@ -635,29 +632,31 @@ const Nfs4 = struct {
                         .symlink => return result(w, op, .symlink),
                         else => return result(w, op, .notdir),
                     }
-                    const child = dir.child(name) catch |err| {
+                    const child = s.export_dir.child(dir, name) catch |err| {
                         const st: Status = switch (err) {
                             error.NameTooLong => .nametoolong,
-                            error.BadName => .noent,
+                            error.NotDir => .notdir,
+                            error.Stale => .stale,
+                            error.HandleTooBig => .serverfault,
+                            else => .noent,
                         };
-                        log("  LOOKUP \"{s}\" -> {t}", .{ name, st });
+                        log("  LOOKUP \"{s}\" -> {t} ({t})", .{ name, st, err });
                         return result(w, op, st);
                     };
-                    _ = s.export_dir.stat(s.io, child) catch |err| {
-                        log("  LOOKUP \"{s}\" -> {t}", .{ name, err });
-                        return result(w, op, .noent);
-                    };
-                    log("  LOOKUP \"{s}\" -> \"{s}\"", .{ name, child.path() });
+                    log("  LOOKUP \"{s}\" -> \"{s}\"", .{ name, child.label() });
                     current.* = child;
                     return result(w, op, .ok);
                 },
                 .lookupp => {
                     const fh = current.* orelse return result(w, op, .nofilehandle);
-                    const parent = fh.parent() orelse {
+                    const parent = s.export_dir.parent(fh) catch |err| {
+                        log("  LOOKUPP from \"{s}\" -> {t}", .{ fh.label(), err });
+                        return result(w, op, if (err == error.NotDir) .notdir else if (err == error.Stale) .stale else .noent);
+                    } orelse {
                         log("  LOOKUPP at the root -> noent", .{});
                         return result(w, op, .noent);
                     };
-                    log("  LOOKUPP -> \"{s}\"", .{parent.path()});
+                    log("  LOOKUPP -> \"{s}\"", .{parent.label()});
                     current.* = parent;
                     return result(w, op, .ok);
                 },
@@ -966,12 +965,12 @@ const Nfs4 = struct {
             const requested = try Attrs.readBitmap(r);
             const fh = current orelse return result(w, .getattr, .nofilehandle);
             const st = s.export_dir.stat(s.io, fh) catch |err| {
-                log("  GETATTR \"{s}\" -> {t}", .{ fh.path(), err });
+                log("  GETATTR \"{s}\" -> {t}", .{ fh.label(), err });
                 return result(w, .getattr, .noent);
             };
             _ = try result(w, .getattr, .ok);
             const written = try Attrs.write(w, requested, fh, st, s.limits);
-            log("  GETATTR \"{s}\": {d} of {d} requested attributes", .{ fh.path(), written, requested.count() });
+            log("  GETATTR \"{s}\": {d} of {d} requested attributes", .{ fh.label(), written, requested.count() });
             return .ok;
         }
         fn accessOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
@@ -984,7 +983,7 @@ const Nfs4 = struct {
             if (st.mode & 0o444 != 0) rights |= Attrs.access_read;
             if (st.mode & 0o111 != 0) rights |= if (st.kind == .directory) Attrs.access_lookup else Attrs.access_execute;
             const granted = asked & rights;
-            log("  ACCESS \"{s}\" asked 0x{x:0>2} -> 0x{x:0>2}", .{ fh.path(), asked, granted });
+            log("  ACCESS \"{s}\" asked 0x{x:0>2} -> 0x{x:0>2}", .{ fh.label(), asked, granted });
             _ = try result(w, .access, .ok);
             try w.word(asked & Attrs.access_all);
             try w.word(granted);
@@ -998,7 +997,7 @@ const Nfs4 = struct {
             const requested = try Attrs.readBitmap(r);
             const fh = current orelse return result(w, .readdir, .nofilehandle);
             if (cookie == 1 or cookie == 2) return result(w, .readdir, .bad_cookie);
-            log("  READDIR \"{s}\" from cookie {d}, dircount {d} maxcount {d}", .{ fh.path(), cookie, dircount, maxcount });
+            log("  READDIR \"{s}\" from cookie {d}, dircount {d} maxcount {d}", .{ fh.label(), cookie, dircount, maxcount });
 
             var dir = s.export_dir.open(s.io, fh) catch |err| {
                 log("    -> {t}", .{err});
@@ -1020,21 +1019,27 @@ const Nfs4 = struct {
                 try w.hyper(position);
                 try w.bytes(entry.name);
                 const failed: ?Status = entry: {
-                    const child = fh.child(entry.name) catch |err| switch (err) {
-                        error.NameTooLong => break :entry .nametoolong,
-                        error.BadName => {
-                            w.pos = mark;
-                            continue;
-                        },
-                    };
-                    const st = s.export_dir.stat(s.io, child) catch |err| switch (err) {
+                    var z: [256]u8 = undefined;
+                    if (entry.name.len >= z.len) break :entry .nametoolong;
+                    @memcpy(z[0..entry.name.len], entry.name);
+                    z[entry.name.len] = 0;
+                    const st = Export.statAt(dir.handle, @ptrCast(&z)) catch |err| switch (err) {
                         error.NoEnt, error.NotDir => { // gone since the iterator saw it
                             w.pos = mark;
                             continue;
                         },
                         error.Access => break :entry .access,
-                        error.Unexpected => break :entry .serverfault,
+                        else => break :entry .serverfault,
                     };
+                    var child = s.export_dir.handleAt(dir.handle, @ptrCast(&z)) catch |err| switch (err) {
+                        error.NoEnt, error.NotDir => {
+                            w.pos = mark;
+                            continue;
+                        },
+                        error.Access => break :entry .access,
+                        else => break :entry .serverfault,
+                    };
+                    child.setLabel(fh.label(), entry.name);
                     _ = try Attrs.write(w, requested, child, st, s.limits);
                     break :entry null;
                 };
@@ -1097,7 +1102,7 @@ const Nfs4 = struct {
             const gen = std.mem.readInt(u32, sid.other[8..12], .big);
             if (boot != @as(u32, @truncate(s.boot)) or slot < max_opens or slot >= max_opens + max_delegs) return null;
             const d = s.delegs[slot - max_opens] orelse return null;
-            if (d.gen != gen or !std.mem.eql(u8, d.fh.path(), fh.path())) return null;
+            if (d.gen != gen or !d.fh.eql(&fh)) return null;
             if (d.clientid != clientid) return null;
             return slot - max_opens;
         }
@@ -1111,7 +1116,7 @@ const Nfs4 = struct {
             const gen = std.mem.readInt(u32, sid.other[8..12], .big);
             if (boot != @as(u32, @truncate(s.boot)) or slot >= max_opens) return null;
             const o = s.opens[slot] orelse return null;
-            if (o.gen != gen or !std.mem.eql(u8, o.fh.path(), fh.path())) return null;
+            if (o.gen != gen or !o.fh.eql(&fh)) return null;
             if (o.clientid != clientid) return null;
             return slot;
         }
@@ -1133,7 +1138,7 @@ const Nfs4 = struct {
                 0 => blk: { // CLAIM_NULL: a name in the current directory
                     const name = try r.bytes();
                     if (name.len == 0) return result(w, .open, .inval);
-                    break :blk start.child(name) catch |err|
+                    break :blk s.export_dir.child(start, name) catch |err|
                         return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
                 },
                 1 => { // CLAIM_PREVIOUS: a reclaim after a restart; barge has no grace period (§15.1.9.3)
@@ -1144,9 +1149,9 @@ const Nfs4 = struct {
                 4 => start, // CLAIM_FH: the current filehandle is the file itself
                 2, 5 => blk: { // CLAIM_DELEGATE_CUR, CLAIM_DELEG_CUR_FH: an open made under a delegation being returned
                     const sid = try readStateid(r);
-                    const fh = if (claim == 2) start.child(try r.bytes()) catch return result(w, .open, .noent) else start;
+                    const fh = if (claim == 2) s.export_dir.child(start, try r.bytes()) catch return result(w, .open, .noent) else start;
                     if (s.lookupDeleg(sid, fh, seq.clientid) == null) {
-                        log("  OPEN claim {d} \"{s}\" with a delegation that is not this client's -> bad_stateid", .{ claim, fh.path() });
+                        log("  OPEN claim {d} \"{s}\" with a delegation that is not this client's -> bad_stateid", .{ claim, fh.label() });
                         return result(w, .open, .bad_stateid);
                     }
                     break :blk fh;
@@ -1158,7 +1163,7 @@ const Nfs4 = struct {
             };
             const want = share_access & 0xff00; // §18.16.3: OPEN4_SHARE_ACCESS_WANT_*
             if (share_access & 0x2 != 0) { // OPEN4_SHARE_ACCESS_WRITE
-                log("  OPEN \"{s}\" for write -> rofs", .{fh.path()});
+                log("  OPEN \"{s}\" for write -> rofs", .{fh.label()});
                 return result(w, .open, .rofs);
             }
             const st = s.export_dir.stat(s.io, fh) catch return result(w, .open, .noent);
@@ -1169,20 +1174,25 @@ const Nfs4 = struct {
                 .other => return result(w, .open, .wrong_type),
             }
             if (st.mode & 0o444 == 0) return result(w, .open, .access);
-            const dir_st = s.export_dir.stat(s.io, fh.parent() orelse Export.Fh.root) catch return result(w, .open, .noent);
+            // the directory the file was opened in, for change_info: CLAIM_NULL
+            // names it; a claim by handle has none, and nfsd answers zeros
+            const dir_change: u64 = if (claim == 0 or claim == 2)
+                (s.export_dir.stat(s.io, start) catch return result(w, .open, .noent)).change()
+            else
+                0;
             const slot = s.allocOpen(fh, share_access, seq.clientid) orelse {
-                log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.path(), max_opens });
+                log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.label(), max_opens });
                 return result(w, .open, .resource);
             };
             // §18.16.3: the owner's clientid field "MUST be ignored"; the client is the session's
-            log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.path(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
+            log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.label(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
             current.* = fh;
             const deleg = if (claim == 2 or claim == 5) null else s.grant(fh, want, seq);
             _ = try result(w, .open, .ok);
             try s.writeStateid(w, slot);
             try w.word(1); // change_info4.atomic
-            try w.hyper(dir_st.change()); // before
-            try w.hyper(dir_st.change()); // after: a read-only directory did not change
+            try w.hyper(dir_change); // before
+            try w.hyper(dir_change); // after: a read-only directory did not change
             try w.word(0); // rflags
             try w.word(0); // attrset: an empty bitmap, nothing was created
             const i = deleg orelse {
@@ -1222,14 +1232,13 @@ const Nfs4 = struct {
             const client = s.findClient(seq.clientid) orelse return null;
             const back = &(client.session orelse return null).back;
             if (back.conn == null) return null;
-            const st = s.export_dir.stat(s.io, fh) catch return null;
             var free: ?usize = null;
             for (&s.delegs, 0..) |*entry, i| {
                 const d = &(entry.* orelse {
                     if (free == null) free = i;
                     continue;
                 });
-                if (std.mem.eql(u8, d.fh.path(), fh.path()) and d.ino == st.ino) {
+                if (d.fh.eql(&fh)) {
                     if (d.clientid == seq.clientid and d.state == .held) return i;
                     if (d.state != .held) return null; // a recall is under way; no new delegations until it is done
                 }
@@ -1237,20 +1246,20 @@ const Nfs4 = struct {
             const i = free orelse return null;
             const file = s.export_dir.openFile(s.io, fh) catch return null;
             if (!lease(file)) {
-                log("  OPEN \"{s}\": the kernel refused a read lease, someone has it open for writing -> no delegation", .{fh.path()});
+                log("  OPEN \"{s}\": the kernel refused a read lease, someone has it open for writing -> no delegation", .{fh.label()});
                 file.close(s.io);
                 return null;
             }
             const inode = inodeOf(file);
             const watch = s.watchInode(file);
             if (inode == null or watch == null) {
-                log("  OPEN \"{s}\": no inotify watch on the file -> no delegation", .{fh.path()});
+                log("  OPEN \"{s}\": no inotify watch on the file -> no delegation", .{fh.label()});
                 file.close(s.io);
                 return null;
             }
-            s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .watch = watch.?, .ctime = inode.?.ctime, .ino = inode.?.ino };
+            s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .watch = watch.?, .ctime = inode.?.ctime };
             s.next_gen += 1;
-            log("  OPEN \"{s}\": read delegation {d} for clientid {x}", .{ fh.path(), i, seq.clientid });
+            log("  OPEN \"{s}\": read delegation {d} for clientid {x}", .{ fh.label(), i, seq.clientid });
             return i;
         }
 
@@ -1306,7 +1315,7 @@ const Nfs4 = struct {
         fn dropDelegs(s: *Server, clientid: u64, why: []const u8) void {
             for (&s.delegs, 0..) |*entry, i| {
                 if (entry.*) |d| if (d.clientid == clientid) {
-                    log("  delegation {d} on \"{s}\" released: {s}", .{ i, d.fh.path(), why });
+                    log("  delegation {d} on \"{s}\" released: {s}", .{ i, d.fh.label(), why });
                     s.freeDeleg(i);
                 };
             }
@@ -1316,13 +1325,13 @@ const Nfs4 = struct {
             const sid = try readStateid(r);
             const fh = current orelse return result(w, .delegreturn, .nofilehandle);
             const i = s.lookupDeleg(sid, fh, seq.clientid) orelse {
-                log("  DELEGRETURN \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.path()});
+                log("  DELEGRETURN \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
                 return result(w, .delegreturn, .bad_stateid);
             };
             const d = s.delegs[i].?;
             switch (d.state) {
-                .held => log("  DELEGRETURN \"{s}\" delegation {d}, not recalled", .{ fh.path(), i }),
-                else => log("  DELEGRETURN \"{s}\" delegation {d}, {d} ms after {s}", .{ fh.path(), i, s.millis() - d.since, d.why }),
+                .held => log("  DELEGRETURN \"{s}\" delegation {d}, not recalled", .{ fh.label(), i }),
+                else => log("  DELEGRETURN \"{s}\" delegation {d}, {d} ms after {s}", .{ fh.label(), i, s.millis() - d.since, d.why }),
             }
             s.freeDeleg(i);
             return result(w, .delegreturn, .ok);
@@ -1342,7 +1351,7 @@ const Nfs4 = struct {
                 d.state = .breaking;
                 d.since = s.millis();
                 d.why = "the kernel broke the lease";
-                log("lease on \"{s}\" broken: someone opened it for writing; recalling delegation {d}", .{ d.fh.path(), i });
+                log("lease on \"{s}\" broken: someone opened it for writing; recalling delegation {d}", .{ d.fh.label(), i });
                 s.sendRecalls(d.clientid);
                 return;
             }
@@ -1359,7 +1368,7 @@ const Nfs4 = struct {
                 d.state = .breaking;
                 d.since = s.millis();
                 d.why = "the file changed";
-                log("\"{s}\" {s}; recalling delegation {d}", .{ d.fh.path(), what, i });
+                log("\"{s}\" {s}; recalling delegation {d}", .{ d.fh.label(), what, i });
                 s.sendRecalls(d.clientid);
             }
         }
@@ -1404,15 +1413,14 @@ const Nfs4 = struct {
             try w.word(cb_recall);
             try s.writeDelegStateid(&w, i);
             try w.word(0); // truncate: false
-            var wire: [Export.Fh.wire_len]u8 = undefined;
-            try w.bytes(d.fh.encode(d.ino, &wire));
+            try w.bytes(d.fh.wire());
             conn.write_mutex.lockUncancelable(s.io);
             defer conn.write_mutex.unlock(s.io);
             try Rpc.writeRecord(&conn.writer.interface, w.written());
             back.seq +%= 1;
             back.busy = true;
             d.state = .recalled;
-            log("  CB_RECALL delegation {d} \"{s}\" -> clientid {x}, backchannel seq {d}, xid {x}", .{ i, d.fh.path(), d.clientid, back.seq, s.next_cb_xid });
+            log("  CB_RECALL delegation {d} \"{s}\" -> clientid {x}, backchannel seq {d}, xid {x}", .{ i, d.fh.label(), d.clientid, back.seq, s.next_cb_xid });
         }
 
         /// Send the next recall this client is owed, if its backchannel slot
@@ -1473,25 +1481,21 @@ const Nfs4 = struct {
             }
         }
 
-        /// A recalled delegation whose handle no longer resolves cannot come
+        /// A recalled delegation on an inode with no name left cannot come
         /// back: the client returns a delegation with PUTFH of its handle,
-        /// GETATTR and DELEGRETURN, and PUTFH answers NFS4ERR_STALE when the
-        /// name is gone (unlinked, renamed away) or names another inode
-        /// (renamed over), so DELEGRETURN never runs. The client has answered
-        /// the recall, so barge lets go now.
+        /// GETATTR and DELEGRETURN, and PUTFH answers NFS4ERR_STALE for an
+        /// inode whose link count is 0 (unlinked, or renamed over), so
+        /// DELEGRETURN never runs. The client has answered the recall, so
+        /// barge lets go now. A rename away, of the file or a folder above it,
+        /// keeps the handle good, and the return arrives as usual.
         fn releaseNameless(s: *Server, clientid: u64) void {
             for (&s.delegs, 0..) |*entry, i| {
                 const d = entry.* orelse continue;
                 if (d.clientid != clientid or d.state != .recalled) continue;
-                const st = s.export_dir.stat(s.io, d.fh) catch {
-                    log("  delegation {d} on \"{s}\" released, {d} ms after {s}: the name is gone, so the client cannot return it", .{ i, d.fh.path(), s.millis() - d.since, d.why });
-                    s.freeDeleg(i);
-                    continue;
-                };
-                if (st.ino != d.ino) {
-                    log("  delegation {d} on \"{s}\" released, {d} ms after {s}: the name is another inode now, so the client cannot return it", .{ i, d.fh.path(), s.millis() - d.since, d.why });
-                    s.freeDeleg(i);
-                }
+                const st = Export.statAt(d.file.handle, "") catch continue;
+                if (st.nlink != 0) continue;
+                log("  delegation {d} on \"{s}\" released, {d} ms after {s}: the inode has no name left, so the client cannot return it", .{ i, d.fh.label(), s.millis() - d.since, d.why });
+                s.freeDeleg(i);
             }
         }
 
@@ -1515,7 +1519,7 @@ const Nfs4 = struct {
                     continue;
                 }
                 if (t - d.since <= @as(i64, s.limits.lease) * 1000) continue;
-                log("  delegation {d} on \"{s}\" revoked: recalled {d} ms ago and not returned", .{ i, d.fh.path(), t - d.since });
+                log("  delegation {d} on \"{s}\" revoked: recalled {d} ms ago and not returned", .{ i, d.fh.label(), t - d.since });
                 s.freeDeleg(i);
             }
         }
@@ -1535,10 +1539,10 @@ const Nfs4 = struct {
             const sid = try readStateid(r);
             const fh = current orelse return result(w, .close, .nofilehandle);
             const slot = s.lookupOpen(sid, fh, seq.clientid) orelse {
-                log("  CLOSE \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.path()});
+                log("  CLOSE \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
                 return result(w, .close, .bad_stateid);
             };
-            log("  CLOSE \"{s}\" slot {d}", .{ fh.path(), slot });
+            log("  CLOSE \"{s}\" slot {d}", .{ fh.label(), slot });
             s.opens[slot] = null;
             _ = try result(w, .close, .ok);
             // §18.2.4: the returned stateid is deprecated, and the server SHOULD
@@ -1559,21 +1563,29 @@ const Nfs4 = struct {
             const known = s.lookupOpen(sid, fh, seq.clientid) != null or s.lookupDeleg(sid, fh, seq.clientid) != null;
             s.release();
             if (!anonymous and !bypass and !known) {
-                log("  READ \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.path()});
+                log("  READ \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
                 return result(w, .read, .bad_stateid);
             }
-            const st = s.export_dir.stat(s.io, fh) catch return result(w, .read, .noent);
-            switch (st.kind) {
-                .file => {},
-                .directory => return result(w, .read, .isdir),
-                .symlink => return result(w, .read, .symlink),
-                .other => return result(w, .read, .wrong_type),
+            var file = s.export_dir.openFile(s.io, fh) catch |err| {
+                log("  READ \"{s}\" -> {t}", .{ fh.label(), err });
+                // a symlink opened by handle without O_PATH is ELOOP
+                const st: Status = switch (err) {
+                    error.Access => .access,
+                    error.Stale => .stale,
+                    error.Symlink => .symlink,
+                    else => .noent,
+                };
+                return result(w, .read, st);
+            };
+            const st = Export.statAt(file.handle, "") catch {
+                file.close(s.io);
+                return result(w, .read, .noent);
+            };
+            if (st.kind != .file) {
+                file.close(s.io);
+                return result(w, .read, if (st.kind == .directory) .isdir else .wrong_type);
             }
             const count: u32 = @min(asked, s.limits.max_response - 4096);
-            var file = s.export_dir.openFile(s.io, fh) catch |err| {
-                log("  READ \"{s}\" -> {t}", .{ fh.path(), err });
-                return result(w, .read, if (err == error.Access) .access else .noent);
-            };
             if (seq.last_op and !seq.cachethis) {
                 // The reply ends with this operation and nobody will ask for it
                 // again, so the bytes need not pass through the buffer at all.
@@ -1583,7 +1595,7 @@ const Nfs4 = struct {
                 try w.word(@intFromBool(eof));
                 try w.word(have);
                 seq.trailer = .{ .file = file, .offset = offset, .count = have };
-                log("  READ \"{s}\" offset {d} count {d} -> {d} bytes from the file, eof={}", .{ fh.path(), offset, asked, have, eof });
+                log("  READ \"{s}\" offset {d} count {d} -> {d} bytes from the file, eof={}", .{ fh.label(), offset, asked, have, eof });
                 return .ok;
             }
             defer file.close(s.io);
@@ -1597,7 +1609,7 @@ const Nfs4 = struct {
             const eof = offset + n >= st.size;
             w.patch(eof_at, @intFromBool(eof));
             w.patch(len_at, @intCast(n));
-            log("  READ \"{s}\" offset {d} count {d} -> {d} bytes, eof={}", .{ fh.path(), offset, asked, n, eof });
+            log("  READ \"{s}\" offset {d} count {d} -> {d} bytes, eof={}", .{ fh.label(), offset, asked, n, eof });
             return .ok;
         }
 
@@ -1706,84 +1718,283 @@ const Nfs4 = struct {
 };
 // ---------------------------------------------------------------- the export
 
-/// One directory, served read-only. A filehandle is the path below it.
+/// One directory, served read-only. A filehandle is the filesystem's own
+/// handle for the file, signed with a key only barge has, and a path is only
+/// ever a label in the log.
 const Export = struct {
     dir: Io.Dir,
     name: []const u8,
+    /// The SipHash-2-4 key every handle is signed with, from barge.key.
+    key: [16]u8,
+    /// The export directory's handle, and the path the kernel has for it,
+    /// which every path barge is shown later must start with.
+    root: Fh = .{},
+    prefix: [1024]u8 = undefined,
+    prefix_len: usize = 0,
+    /// macOS: the filesystem the export is on, for fsgetpath.
+    fsid: [2]i32 = .{ 0, 0 },
 
     const Fh = struct {
         buf: [max_len]u8 = undefined,
         len: u8 = 0,
+        /// The path below the export the handle had when barge last
+        /// resolved it, for the log only.
+        text: [max_label]u8 = undefined,
+        text_len: u8 = 0,
 
-        /// The path's share of NFS4_FHSIZE, 128: the last 4 bytes of a
-        /// handle on the wire are an inode number.
-        const max_len = 124;
-        const wire_len = max_len + 4;
-        const root: Fh = blk: {
-            var fh: Fh = .{ .len = 1 };
-            fh.buf[0] = '/';
-            break :blk fh;
-        };
+        const max_len = 128; // NFS4_FHSIZE
+        const tag_len = 8;
+        const max_label = 96;
 
-        /// The path: "/" for the root, "/a/b" below it.
-        fn path(fh: *const Fh) []const u8 {
+        /// The handle as sent on the wire: the kernel's handle type in one
+        /// byte, the kernel's handle, and the tag.
+        fn wire(fh: *const Fh) []const u8 {
             return fh.buf[0..fh.len];
         }
 
-        /// The same handle as a path relative to the export directory.
-        fn relative(fh: *const Fh) []const u8 {
-            return if (fh.len == 1) "." else fh.buf[1..fh.len];
-        }
-        /// The handle as sent on the wire: the path, then the low 32 bits of
-        /// the inode number the path names, little-endian. ext4's inode
-        /// numbers are 32-bit, so on the NAS that is all of it.
-        fn encode(fh: *const Fh, ino: u64, out: *[wire_len]u8) []const u8 {
-            @memcpy(out[0..fh.len], fh.path());
-            std.mem.writeInt(u32, out[fh.len..][0..4], @truncate(ino), .little);
-            return out[0 .. fh.len + 4];
+        fn label(fh: *const Fh) []const u8 {
+            return fh.text[0..fh.text_len];
         }
 
-        /// A handle from the wire: the path, checked as before, and the inode
-        /// number PUTFH compares with what the path names now.
-        fn decode(raw: []const u8) ?struct { fh: Fh, ino: u32 } {
-            if (raw.len < 5 or raw.len > wire_len) return null;
-            const text = raw[0 .. raw.len - 4];
-            if (text[0] != '/') return null;
-            if (text.len > 1) {
-                if (text[text.len - 1] == '/') return null;
-                var it = std.mem.splitScalar(u8, text[1..], '/');
-                while (it.next()) |part| if (!validName(part)) return null;
+        /// Equal handles name one inode, through every name it has.
+        fn eql(a: *const Fh, b: *const Fh) bool {
+            return std.mem.eql(u8, a.wire(), b.wire());
+        }
+
+        /// The label: `dir` and `name` joined, or `dir` alone when `name` is
+        /// empty, cut to max_label bytes.
+        fn setLabel(fh: *Fh, dir: []const u8, name: []const u8) void {
+            const sep: []const u8 = if (name.len == 0 or std.mem.eql(u8, dir, "/")) "" else "/";
+            var at: usize = 0;
+            for ([_][]const u8{ dir, sep, name }) |part| {
+                const n = @min(part.len, max_label - at);
+                @memcpy(fh.text[at..][0..n], part[0..n]);
+                at += n;
             }
-            var fh: Fh = .{ .len = @intCast(text.len) };
-            @memcpy(fh.buf[0..text.len], text);
-            return .{ .fh = fh, .ino = std.mem.readInt(u32, raw[raw.len - 4 ..][0..4], .little) };
-        }
-
-        fn child(dir: Fh, name: []const u8) error{ BadName, NameTooLong }!Fh {
-            if (!validName(name)) return error.BadName;
-            const sep: usize = if (dir.len == 1) 0 else 1;
-            if (dir.len + sep + name.len > max_len) return error.NameTooLong;
-            var fh = dir;
-            if (sep == 1) fh.buf[fh.len] = '/';
-            @memcpy(fh.buf[fh.len + sep ..][0..name.len], name);
-            fh.len += @intCast(sep + name.len);
-            return fh;
-        }
-
-        fn parent(fh: Fh) ?Fh {
-            if (fh.len == 1) return null;
-            const cut = std.mem.lastIndexOfScalar(u8, fh.path(), '/').?;
-            var p = fh;
-            p.len = @intCast(@max(cut, 1));
-            return p;
-        }
-
-        fn validName(name: []const u8) bool {
-            if (name.len == 0) return false;
-            if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
-            return std.mem.indexOfAny(u8, name, "/\x00") == null;
+            fh.text_len = @intCast(at);
         }
     };
+
+    fn validName(name: []const u8) bool {
+        if (name.len == 0) return false;
+        if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return false;
+        return std.mem.indexOfAny(u8, name, "/\x00") == null;
+    }
+
+    const Tag = std.crypto.auth.siphash.SipHash64(2, 4);
+
+    /// struct file_handle from name_to_handle_at(2), with room for the
+    /// largest kernel handle that fits once the type byte and the tag are
+    /// added.
+    const KernelHandle = extern struct {
+        bytes: u32,
+        kind: i32,
+        fid: [Fh.max_len - 1 - Fh.tag_len]u8,
+    };
+
+    /// The filehandle for a kernel handle: its type, its bytes, and a
+    /// SipHash-2-4 of the two under barge's key.
+    fn sign(e: *const Export, kind: u8, fid: []const u8) Fh {
+        var fh: Fh = .{ .len = @intCast(1 + fid.len + Fh.tag_len) };
+        fh.buf[0] = kind;
+        @memcpy(fh.buf[1..][0..fid.len], fid);
+        Tag.create(fh.buf[1 + fid.len ..][0..Fh.tag_len], fh.buf[0 .. 1 + fid.len], &e.key);
+        return fh;
+    }
+
+    /// A filehandle from the wire. One of the wrong size is malformed; one
+    /// whose tag is not the one barge would write is not barge's.
+    fn decode(e: *const Export, raw: []const u8) error{ BadHandle, Forged }!Fh {
+        if (raw.len < 1 + 4 + Fh.tag_len or raw.len > Fh.max_len) return error.BadHandle;
+        const body = raw[0 .. raw.len - Fh.tag_len];
+        var tag: [Fh.tag_len]u8 = undefined;
+        Tag.create(&tag, body, &e.key);
+        if (!std.crypto.timing_safe.eql([Fh.tag_len]u8, tag, raw[body.len..][0..Fh.tag_len].*)) return error.Forged;
+        var fh: Fh = .{ .len = @intCast(raw.len) };
+        @memcpy(fh.buf[0..raw.len], raw);
+        return fh;
+    }
+
+    fn check(errno: std.posix.E) !void {
+        return switch (errno) {
+            .SUCCESS => {},
+            .NOENT => error.NoEnt,
+            .NOTDIR => error.NotDir,
+            .ACCES, .PERM => error.Access,
+            .STALE => error.Stale,
+            .LOOP => error.Symlink,
+            .OVERFLOW => error.HandleTooBig,
+            else => |other| std.posix.unexpectedErrno(other),
+        };
+    }
+
+    /// The handle for `name` in the directory `dirfd`, or for `dirfd`
+    /// itself when `name` is "". A symlink gets a handle of its own.
+    fn handleAt(e: *const Export, dirfd: i32, name: [*:0]const u8) !Fh {
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var h: KernelHandle = .{ .bytes = @sizeOf(@FieldType(KernelHandle, "fid")), .kind = 0, .fid = undefined };
+            var mount_id: i32 = 0;
+            const flags: u32 = if (name[0] == 0) linux.AT.EMPTY_PATH else 0;
+            try check(linux.errno(linux.name_to_handle_at(dirfd, name, @ptrCast(&h), &mount_id, flags)));
+            if (h.kind < 0 or h.kind > 255) return error.HandleTooBig;
+            return e.sign(@intCast(h.kind), h.fid[0..h.bytes]);
+        }
+        // macOS has no name_to_handle_at; the inode number is the handle,
+        // and fsgetpath turns it back into a path
+        const st = try statAt(dirfd, name);
+        var ino: [8]u8 = undefined;
+        std.mem.writeInt(u64, &ino, st.ino, .little);
+        return e.sign(0, &ino);
+    }
+
+    extern "c" fn fsgetpath(buf: [*]u8, size: usize, fsid: *const [2]i32, obj_id: u64) isize;
+
+    const How = enum { look, read, list };
+
+    /// A descriptor on the file `fh` names, found by its handle and not by
+    /// a path. On Linux that is open_by_handle_at against the export's
+    /// filesystem, with O_PATH to look, which needs no permission on the file
+    /// and works on a symlink. On macOS it is the path fsgetpath gives for
+    /// the inode, which has to be inside the export.
+    fn resolve(e: *const Export, fh: *const Fh, how: How) !i32 {
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            var h: KernelHandle = .{ .bytes = fh.len - 1 - Fh.tag_len, .kind = fh.buf[0], .fid = undefined };
+            @memcpy(h.fid[0..h.bytes], fh.buf[1..][0..h.bytes]);
+            const flags: linux.O = switch (how) {
+                .look => .{ .PATH = true, .CLOEXEC = true },
+                .read => .{ .CLOEXEC = true },
+                .list => .{ .DIRECTORY = true, .CLOEXEC = true },
+            };
+            const rc = linux.syscall3(.open_by_handle_at, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&h), @as(u32, @bitCast(flags)));
+            try check(linux.errno(rc));
+            return @intCast(rc);
+        }
+        if (fh.len != 1 + 8 + Fh.tag_len or fh.buf[0] != 0) return error.Stale;
+        var path: [1024]u8 = undefined;
+        const n = fsgetpath(&path, path.len, &e.fsid, std.mem.readInt(u64, fh.buf[1..9], .little));
+        if (n <= 0) return error.Stale;
+        if (e.below(std.mem.sliceTo(&path, 0)) == null) return error.Stale;
+        const flags: std.c.O = switch (how) {
+            .look => .{ .SYMLINK = true, .CLOEXEC = true },
+            .read => .{ .NOFOLLOW = true, .CLOEXEC = true },
+            .list => .{ .DIRECTORY = true, .CLOEXEC = true },
+        };
+        const fd = std.c.open(@ptrCast(&path), flags);
+        if (fd < 0) try check(std.posix.errno(fd));
+        return fd;
+    }
+
+    fn close(fd: i32) void {
+        _ = std.posix.system.close(fd);
+    }
+
+    /// The path the kernel has for `fd` now: /proc/self/fd on Linux,
+    /// F_GETPATH on macOS.
+    fn pathOf(fd: i32, buf: *[1024]u8) ?[]const u8 {
+        if (builtin.os.tag == .linux) {
+            var link: [32]u8 = undefined;
+            const z = std.mem.printSentinel(&link, "/proc/self/fd/{d}", .{fd}, 0) catch return null;
+            const n = std.os.linux.readlink(z, buf, buf.len);
+            if (std.os.linux.errno(n) != .SUCCESS) return null;
+            return buf[0..n];
+        }
+        if (std.c.fcntl(fd, std.c.F.GETPATH, buf) < 0) return null;
+        return std.mem.sliceTo(buf, 0);
+    }
+
+    /// `path` below the export, "/" for the export itself, or null when it
+    /// is not inside the export.
+    fn below(e: *const Export, path: []const u8) ?[]const u8 {
+        const prefix = e.prefix[0..e.prefix_len];
+        if (!std.mem.startsWith(u8, path, prefix)) return null;
+        if (path.len == prefix.len) return "/";
+        if (path[prefix.len] != '/') return null;
+        return path[prefix.len..];
+    }
+
+    /// The label for `fh`, from the descriptor `fd` on it. A file the kernel
+    /// found by handle with nothing in the dentry cache has no parent, and
+    /// /proc/self/fd names it "/"; the label is then its inode number.
+    fn describe(e: *const Export, fh: *Fh, fd: i32, ino: u64) void {
+        var buf: [1024]u8 = undefined;
+        if (pathOf(fd, &buf)) |path| if (e.below(path)) |rest| return fh.setLabel(rest, "");
+        var num: [24]u8 = undefined;
+        fh.setLabel(std.fmt.bufPrint(&num, "inode {d}", .{ino}) catch "?", "");
+    }
+
+    /// The export: its handle and the path every other must start with.
+    fn init(dir: Io.Dir, name: []const u8, key: [16]u8) !Export {
+        var e: Export = .{ .dir = dir, .name = name, .key = key };
+        var buf: [1024]u8 = undefined;
+        const path = pathOf(dir.handle, &buf) orelse return error.NoPath;
+        @memcpy(e.prefix[0..path.len], path);
+        e.prefix_len = path.len;
+        if (builtin.os.tag != .linux) {
+            var fs: Statfs = undefined;
+            if (fstatfs(dir.handle, &fs) != 0) return error.NoFsid;
+            e.fsid = fs.fsid;
+        }
+        e.root = try e.handleAt(dir.handle, "");
+        e.root.setLabel("/", "");
+        return e;
+    }
+
+    /// macOS's struct statfs, as far as f_fsid, and the rest of its 2,168 bytes.
+    const Statfs = extern struct { bsize: u32, iosize: i32, blocks: u64, bfree: u64, bavail: u64, files: u64, ffree: u64, fsid: [2]i32, rest: [2112]u8 };
+    extern "c" fn fstatfs(fd: c_int, buf: *Statfs) c_int;
+
+    /// The handle for `name` in the directory `dir`.
+    fn child(e: *const Export, dir: Fh, name: []const u8) !Fh {
+        if (!validName(name)) return error.BadName;
+        var z: [256]u8 = undefined;
+        if (name.len >= z.len) return error.NameTooLong;
+        @memcpy(z[0..name.len], name);
+        z[name.len] = 0;
+        const fd = try e.resolve(&dir, .look);
+        defer close(fd);
+        var fh = try e.handleAt(fd, @ptrCast(&z));
+        fh.setLabel(dir.label(), name);
+        return fh;
+    }
+
+    /// The directory above `fh`, or null at the export's root. The kernel
+    /// gives every directory it finds by handle a path, and a parent whose
+    /// path is not inside the export is refused.
+    fn parent(e: *const Export, fh: Fh) !?Fh {
+        if (fh.eql(&e.root)) return null;
+        const fd = try e.resolve(&fh, .look);
+        defer close(fd);
+        const up: i32 = if (builtin.os.tag == .linux) blk: {
+            const rc = std.os.linux.openat(fd, "..", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+            try check(std.os.linux.errno(rc));
+            break :blk @intCast(rc);
+        } else blk: {
+            const rc = std.c.openat(fd, "..", .{ .DIRECTORY = true, .CLOEXEC = true });
+            if (rc < 0) try check(std.posix.errno(rc));
+            break :blk rc;
+        };
+        defer close(up);
+        var buf: [1024]u8 = undefined;
+        const rest = e.below(pathOf(up, &buf) orelse return error.Stale) orelse return error.Outside;
+        var p = try e.handleAt(up, "");
+        p.setLabel(rest, "");
+        return p;
+    }
+
+    /// PUTFH's check: the inode the handle names, if it still has a name.
+    /// An inode that is still open somewhere, as a delegated file is in
+    /// barge, outlives its last name, and open_by_handle_at still finds it;
+    /// a link count of 0 is NFS4ERR_STALE as surely as ESTALE is.
+    fn find(e: *const Export, fh: *Fh) !Stat {
+        const fd = try e.resolve(fh, .look);
+        defer close(fd);
+        const st = try statAt(fd, "");
+        if (st.nlink == 0) return error.Unlinked;
+        e.describe(fh, fd, st.ino);
+        return st;
+    }
 
     const Stat = struct {
         kind: enum { file, directory, symlink, other },
@@ -1837,41 +2048,23 @@ const Export = struct {
 
     fn stat(e: *const Export, io: Io, fh: Fh) !Stat {
         _ = io;
-        try e.beneath(fh);
-        return e.lstat(fh.relative());
+        const fd = try e.resolve(&fh, .look);
+        defer close(fd);
+        return statAt(fd, "");
     }
 
-    /// Every directory on the way to `fh` must really be a directory.
-    /// fstatat and openat follow a symlink in the middle of a path, so a
-    /// forged handle "/link/passwd" (decode accepts it: it is a well-formed
-    /// path) would be resolved outside the export. A link as the last
-    /// component is fine; it is reported as a link.
-    fn beneath(e: *const Export, fh: Fh) !void {
-        const rel = fh.relative();
-        var i: usize = 0;
-        while (std.mem.indexOfScalarPos(u8, rel, i, '/')) |cut| : (i = cut + 1) {
-            const st = try e.lstat(rel[0..cut]);
-            if (st.kind != .directory) return error.NotDir;
-        }
-    }
-
-    /// One fstatat with AT_SYMLINK_NOFOLLOW, on a path relative to the export.
-    fn lstat(e: *const Export, rel: []const u8) !Stat {
-        var z: [Fh.max_len + 2:0]u8 = undefined;
-        @memcpy(z[0..rel.len], rel);
-        z[rel.len] = 0;
+    /// `name` in the directory `dirfd`, not following a symlink, or `dirfd`
+    /// itself when `name` is "": fstatat64 with AT_EMPTY_PATH, which works
+    /// on an O_PATH descriptor.
+    fn statAt(dirfd: i32, name: [*:0]const u8) !Stat {
         var st: Raw = undefined;
         const rc = if (builtin.os.tag == .linux)
-            std.os.linux.syscall4(.fstatat64, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&z), @intFromPtr(&st), 0x100) // AT_SYMLINK_NOFOLLOW
+            std.os.linux.syscall4(.fstatat64, @as(usize, @bitCast(@as(isize, dirfd))), @intFromPtr(name), @intFromPtr(&st), if (name[0] == 0) 0x1100 else 0x100) // AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW
+        else if (name[0] == 0)
+            std.c.fstat(dirfd, &st)
         else
-            std.c.fstatat(e.dir.handle, &z, &st, std.c.AT.SYMLINK_NOFOLLOW);
-        switch (std.posix.errno(rc)) {
-            .SUCCESS => {},
-            .NOENT => return error.NoEnt,
-            .NOTDIR => return error.NotDir,
-            .ACCES => return error.Access,
-            else => |errno| return std.posix.unexpectedErrno(errno),
-        }
+            std.c.fstatat(dirfd, name, &st, std.c.AT.SYMLINK_NOFOLLOW);
+        try check(std.posix.errno(rc));
         const mode: u32 = @intCast(st.mode);
         return .{
             .kind = switch (mode & std.posix.S.IFMT) {
@@ -1897,23 +2090,33 @@ const Export = struct {
     }
 
     fn openFile(e: *const Export, io: Io, fh: Fh) !Io.File {
-        try e.beneath(fh);
-        return e.dir.openFile(io, fh.relative(), .{}) catch |err| switch (err) {
-            error.FileNotFound => error.NoEnt,
-            error.AccessDenied => error.Access,
-            else => |x| x,
-        };
+        _ = io;
+        return .{ .handle = try e.resolve(&fh, .read), .flags = .{ .nonblocking = false } };
     }
 
     fn open(e: *const Export, io: Io, fh: Fh) !Io.Dir {
-        try e.beneath(fh);
-        return e.dir.openDir(io, fh.relative(), .{ .iterate = true }) catch |err| switch (err) {
-            error.NotDir => error.NotDir,
-            error.FileNotFound => error.NoEnt,
-            else => |x| x,
-        };
+        _ = io;
+        return .{ .handle = try e.resolve(&fh, .list) };
     }
 };
+
+/// The key barge signs handles with: 16 bytes in barge.key, in the directory
+/// barge runs from, which is not the export, made 0600 on the first run and
+/// kept. A new key makes every handle a client holds stale.
+fn loadKey(io: Io) ![16]u8 {
+    var key: [16]u8 = undefined;
+    const cwd = Io.Dir.cwd();
+    if (cwd.openFile(io, "barge.key", .{})) |file| {
+        defer file.close(io);
+        if (try file.readPositionalAll(io, &key, 0) != key.len) return error.ShortKey;
+        return key;
+    } else |err| if (err != error.FileNotFound) return err;
+    try io.randomSecure(&key);
+    const file = try cwd.createFile(io, "barge.key", .{ .exclusive = true, .permissions = .fromMode(0o600) });
+    defer file.close(io);
+    try file.writePositionalAll(io, &key, 0);
+    return key;
+}
 
 /// The attributes this server answers, by their numbers in RFC 8881 §5.6/§5.7.
 const Attrs = struct {
@@ -2011,17 +2214,14 @@ const Attrs = struct {
                 try v.hyper(0x6261_7267); // "barg"
                 try v.hyper(0);
             },
-            9 => try v.word(0), // unique_handles: false, a hard link has a handle per name
+            9 => try v.word(1), // unique_handles: true, one handle per inode
             10 => try v.word(limits.lease),
             11 => try v.word(0), // rdattr_error: NFS4_OK, except in a READDIR entry that failed
             13 => try v.word(0), // aclsupport: none
             16 => try v.word(0), // case_insensitive
             17 => try v.word(1), // case_preserving
             18 => try v.word(1), // chown_restricted
-            19 => { // filehandle
-                var wire: [Export.Fh.wire_len]u8 = undefined;
-                try v.bytes(fh.encode(st.ino, &wire));
-            },
+            19 => try v.bytes(fh.wire()), // filehandle
             20 => try v.hyper(st.ino), // fileid
             25 => try v.word(0), // hidden
             26 => try v.word(1), // homogeneous
@@ -2333,11 +2533,12 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const now = Io.Clock.Timestamp.now(io, .real);
     const seconds: u64 = @intCast(@divTrunc(now.raw.nanoseconds, std.time.ns_per_s));
     const export_dir = try Io.Dir.cwd().openDir(io, export_path, .{ .iterate = true });
+    const key = try loadKey(io);
     var server: Nfs4.Server = .{
         .limits = limits,
         .boot = seconds & 0xffff_ffff,
         .io = io,
-        .export_dir = .{ .dir = export_dir, .name = export_path },
+        .export_dir = try Export.init(export_dir, export_path, key),
     };
     if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC));
 
