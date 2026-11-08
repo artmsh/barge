@@ -987,3 +987,37 @@ test "all_squash: the squashed ids' class of the mode decides the rights" {
     st.mode = 0o600;
     try std.testing.expectEqual(6, e.rights(st)); // barge's own ids: root reads and writes
 }
+
+test "WRITE and READ with a lock stateid go to the open it was made under (the Linux client's choice once a process locks)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+    const o = try openAs(&c, &server, &conn, "o", "f", 3, null);
+    var got = try lockNew(&c, &server, &conn, "f", o.sid, "l", true, 0, 4);
+    try std.testing.expectEqual(0, got.status);
+    const lsid = try Nfs4.Server.readStateid(&got.r);
+
+    var a = try c.begin(&server, 4);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.write));
+    try a.word(lsid.seqid);
+    try a.fixed(&lsid.other);
+    try a.hyper(0);
+    try a.word(2); // FILE_SYNC
+    try a.bytes("AB");
+    try a.word(@backingInt(Nfs4.Op.read));
+    try a.word(lsid.seqid);
+    try a.fixed(&lsid.other);
+    try a.hyper(0);
+    try a.word(4);
+    const res = try c.run(&server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("AB23456789", try tmp.dir.readFile(io, "f", &buf));
+}

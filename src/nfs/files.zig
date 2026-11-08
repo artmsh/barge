@@ -211,9 +211,9 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
     const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
     s.hold();
-    const held = s.lookupOpen(sid, fh, seq.clientid);
+    const held = s.ioOpen(sid, fh, seq.clientid);
     const known = held != null or s.lookupDeleg(sid, fh, seq.clientid) != null;
-    const generation: Status = if (held) |slot| s.checkSeqid(sid, slot) else .ok;
+    const generation: Status = if (held) |h| h.status else .ok;
     s.release();
     if (generation != .ok) {
         log("  READ \"{s}\" with seqid {d} of an open that has moved on -> {t}", .{ fh.label(), sid.seqid, generation });
@@ -294,10 +294,17 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     }
     const sid = resolve(given, seq) orelse return result(w, .write, .bad_stateid);
     s.hold();
-    const slot = s.lookupOpen(sid, fh, seq.clientid);
-    const may_write = if (slot) |sl| (s.opens[sl].?.access & 0x2 != 0) else false;
+    const held = s.ioOpen(sid, fh, seq.clientid);
+    const may_write = if (held) |h| (s.opens[h.slot].?.access & 0x2 != 0) else false;
     s.release();
-    if (slot == null) return result(w, .write, .bad_stateid);
+    const h = held orelse {
+        log("  WRITE \"{s}\" with a stateid that is not an open or lock of this client's -> bad_stateid", .{fh.label()});
+        return result(w, .write, .bad_stateid);
+    };
+    if (h.status != .ok) {
+        log("  WRITE \"{s}\" with seqid {d} -> {t}", .{ fh.label(), sid.seqid, h.status });
+        return result(w, .write, h.status);
+    }
     if (!may_write) {
         // §8.2.5: a valid stateid whose open did not ask for write
         log("  WRITE \"{s}\" with a stateid not open for write -> openmode", .{fh.label()});
@@ -374,8 +381,8 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     // the destination stateid must be a write-capable open of CURRENT_FH
     const dsid = resolve(dst_sid, seq) orelse return result(w, .copy, .bad_stateid);
     s.hold();
-    const dslot = s.lookupOpen(dsid, dst, seq.clientid);
-    const may_write = if (dslot) |sl| (s.opens[sl].?.access & 0x2 != 0) else false;
+    const dslot = s.ioOpen(dsid, dst, seq.clientid);
+    const may_write = if (dslot) |d| (s.opens[d.slot].?.access & 0x2 != 0) else false;
     s.release();
     if (dslot == null) return result(w, .copy, .bad_stateid);
     if (!may_write) return result(w, .copy, .openmode);
@@ -386,7 +393,7 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     const bypass = ssid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &ssid.other, 0xff);
     if (!anon and !bypass) {
         s.hold();
-        const known = s.lookupOpen(ssid, src, seq.clientid) != null or s.lookupDeleg(ssid, src, seq.clientid) != null;
+        const known = s.ioOpen(ssid, src, seq.clientid) != null or s.lookupDeleg(ssid, src, seq.clientid) != null;
         s.release();
         if (!known) return result(w, .copy, .bad_stateid);
     }

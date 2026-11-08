@@ -273,6 +273,7 @@ pub const writeDelegStateid = opens_ops.writeDelegStateid;
 pub const lookupDeleg = opens_ops.lookupDeleg;
 pub const lookupOpen = opens_ops.lookupOpen;
 pub const checkSeqid = opens_ops.checkSeqid;
+pub const ioOpen = opens_ops.ioOpen;
 pub const open = opens_ops.open;
 pub const allocOpen = opens_ops.allocOpen;
 pub const upgradeOpen = opens_ops.upgradeOpen;
