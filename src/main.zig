@@ -299,6 +299,7 @@ const Nfs4 = struct {
         bad_stateid = 10025,
         symlink = 10029,
         restorefh = 10030,
+        no_grace = 10033,
         badxdr = 10036,
         op_illegal = 10044,
         badsession = 10052,
@@ -368,6 +369,9 @@ const Nfs4 = struct {
         max_cached: u32 = reply_cache_bytes,
         max_ops: u32 = 32,
         slots: u32 = 64,
+        /// The lease_time attribute, and how long a client may be silent
+        /// before its record, session and opens are released (§8.3).
+        lease: u32 = 90,
     };
 
     const Server = struct {
@@ -383,7 +387,8 @@ const Nfs4 = struct {
 
         /// One client the server knows: the owner it named in EXCHANGE_ID,
         /// the client id it was given, the sequence number its next
-        /// CREATE_SESSION must carry, and its session, if it has made one.
+        /// CREATE_SESSION must carry, its session, if it has made one, and
+        /// when it last renewed its lease.
         const Client = struct {
             verifier: [8]u8,
             owner: [max_owner]u8,
@@ -391,6 +396,7 @@ const Nfs4 = struct {
             clientid: u64,
             create_seq: u32,
             session: ?Session = null,
+            renewed: i64,
 
             fn ownedBy(c: *const Client, owner: []const u8) bool {
                 return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
@@ -399,10 +405,12 @@ const Nfs4 = struct {
         const max_clients = 8;
         const max_owner = 128;
 
-        /// One session: its id, what CREATE_SESSION granted it, the flags and
-        /// back channel it answered with, kept for a retry, and its slots.
+        /// One session: its id, the client it belongs to, what CREATE_SESSION
+        /// granted it, the flags and back channel it answered with, kept for
+        /// a retry, and its slots.
         const Session = struct {
             id: [16]u8,
+            clientid: u64,
             granted: ChannelAttrs,
             csr_flags: u32,
             back_attrs: ChannelAttrs,
@@ -421,8 +429,9 @@ const Nfs4 = struct {
         };
         const max_slots = 64;
 
-        /// One OPEN the server has granted and not yet seen CLOSEd.
-        const Open = struct { fh: Export.Fh, gen: u32, access: u32 };
+        /// One OPEN the server has granted and not yet seen CLOSEd, and the
+        /// client whose session made it.
+        const Open = struct { fh: Export.Fh, gen: u32, access: u32, clientid: u64 };
         const max_opens = 64;
 
         /// What a compound carries from its SEQUENCE to its end: the slot it
@@ -432,6 +441,7 @@ const Nfs4 = struct {
             body_at: usize,
             count_at: usize,
             sessionid: [16]u8 = undefined,
+            clientid: u64 = 0,
             slot: ?u32 = null,
             cachethis: bool = false,
             replayed: bool = false,
@@ -525,8 +535,8 @@ const Nfs4 = struct {
                     log("  RESTOREFH \"{s}\"", .{fh.path()});
                     return result(w, op, .ok);
                 },
-                .open => return s.open(r, w, current),
-                .close => return s.close(r, w, current.*),
+                .open => return s.open(r, w, current, seq),
+                .close => return s.close(r, w, current.*, seq),
                 .read => return s.read(r, w, current.*, seq),
                 .putrootfh => {
                     current.* = Export.Fh.root;
@@ -625,6 +635,14 @@ const Nfs4 = struct {
                                 log("  DESTROY_CLIENTID {x} with a session -> clientid_busy", .{id});
                                 return result(w, op, .clientid_busy);
                             }
+                            const opens = for (s.opens) |o| {
+                                if (o) |held| if (held.clientid == id) break true;
+                            } else false;
+                            if (opens) {
+                                // §18.50.3 again: nor is one with an open it has not closed
+                                log("  DESTROY_CLIENTID {x} with opens -> clientid_busy", .{id});
+                                return result(w, op, .clientid_busy);
+                            }
                             log("  DESTROY_CLIENTID {x}", .{id});
                             entry.* = null;
                             return result(w, op, .ok);
@@ -664,12 +682,40 @@ const Nfs4 = struct {
             return null;
         }
 
-        /// The session with this id, whichever client owns it.
-        fn findSession(s: *Server, sessionid: []const u8) ?*Session {
+        /// The client whose session has this id, if any.
+        fn findSession(s: *Server, sessionid: []const u8) ?*Client {
             for (&s.clients) |*entry| {
-                if (entry.*) |*c| if (c.session) |*session| if (std.mem.eql(u8, &session.id, sessionid)) return session;
+                if (entry.*) |*c| if (c.session) |*session| if (std.mem.eql(u8, &session.id, sessionid)) return c;
             }
             return null;
+        }
+
+        /// Seconds on the monotonic clock; what leases are measured against.
+        fn now(s: *Server) i64 {
+            return Io.Clock.Timestamp.now(s.io, .awake).raw.toSeconds();
+        }
+
+        /// §8.4.1: a client whose lease has run out may have everything it
+        /// held released. Returns how many records went. Called under the lock.
+        fn expire(s: *Server) u32 {
+            const t = s.now();
+            var freed: u32 = 0;
+            for (&s.clients, 0..) |*entry, i| {
+                const c = &(entry.* orelse continue);
+                const idle = t - c.renewed;
+                if (idle <= s.limits.lease) continue;
+                var opens: u32 = 0;
+                for (&s.opens) |*o| {
+                    if (o.*) |held| if (held.clientid == c.clientid) {
+                        o.* = null;
+                        opens += 1;
+                    };
+                }
+                log("lease of clientid {x} (record {d}) expired after {d} s idle: {d} open(s) released, session {s}", .{ c.clientid, i, idle, opens, if (c.session != null) "dropped" else "none" });
+                entry.* = null;
+                freed += 1;
+            }
+            return freed;
         }
 
         fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
@@ -700,7 +746,7 @@ const Nfs4 = struct {
                     log("    all {d} client records in use -> resource", .{max_clients});
                     return result(w, .exchange_id, .resource);
                 };
-                free.* = .{ .verifier = @splat(0), .owner = undefined, .owner_len = @intCast(ownerid.len), .clientid = 0, .create_seq = 1 };
+                free.* = .{ .verifier = @splat(0), .owner = undefined, .owner_len = @intCast(ownerid.len), .clientid = 0, .create_seq = 1, .renewed = s.now() };
                 const record = &free.*.?;
                 @memcpy(record.owner[0..ownerid.len], ownerid);
                 break :blk record;
@@ -710,12 +756,22 @@ const Nfs4 = struct {
                 log("    known owner, same verifier -> clientid {x} again", .{client.clientid});
             } else {
                 // §18.35.4 case 5, or the new record above: a fresh client id, and whatever
-                // session the owner had is gone with the instance that made it
+                // session the owner had is gone with the instance that made it; so are its
+                // opens, whose client id no session will carry again
+                var released: u32 = 0;
+                for (&s.opens) |*o| {
+                    if (o.*) |held| if (held.clientid == client.clientid) {
+                        o.* = null;
+                        released += 1;
+                    };
+                }
+                if (released > 0) log("    the old clientid {x}'s {d} open(s) released", .{ client.clientid, released });
                 @memcpy(&client.verifier, verifier);
                 client.clientid = (s.boot << 32) | s.next_clientid;
                 s.next_clientid += 1;
                 client.create_seq = 1;
                 client.session = null;
+                client.renewed = s.now();
                 log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
             }
             const clientid = client.clientid;
@@ -800,7 +856,7 @@ const Nfs4 = struct {
             var sessionid: [16]u8 = undefined;
             std.mem.writeInt(u64, sessionid[0..8], clientid, .big);
             std.mem.writeInt(u64, sessionid[8..16], seq, .big);
-            client.session = .{ .id = sessionid, .granted = granted, .csr_flags = flags & ~create_session_flag_conn_back_chan & ~@as(u32, 1), .back_attrs = back };
+            client.session = .{ .id = sessionid, .clientid = clientid, .granted = granted, .csr_flags = flags & ~create_session_flag_conn_back_chan & ~@as(u32, 1), .back_attrs = back };
             client.create_seq = seq + 1;
 
             _ = try result(w, .create_session, .ok);
@@ -932,17 +988,21 @@ const Nfs4 = struct {
             try w.word(s.opens[slot].?.gen);
         }
 
-        fn lookupOpen(s: *Server, sid: Stateid, fh: Export.Fh) ?usize {
+        /// §8.2.4's four checks on a stateid that is not special: the index
+        /// is in the table, the generation matches, the filehandle matches,
+        /// and the entry belongs to the client the session belongs to.
+        fn lookupOpen(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?usize {
             const boot = std.mem.readInt(u32, sid.other[0..4], .big);
             const slot = std.mem.readInt(u32, sid.other[4..8], .big);
             const gen = std.mem.readInt(u32, sid.other[8..12], .big);
             if (boot != @as(u32, @truncate(s.boot)) or slot >= max_opens) return null;
             const o = s.opens[slot] orelse return null;
             if (o.gen != gen or !std.mem.eql(u8, o.fh.path(), fh.path())) return null;
+            if (o.clientid != clientid) return null;
             return slot;
         }
 
-        fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) !Status {
+        fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, seq: *Sequenced) !Status {
             _ = try r.word(); // seqid: "MAY have any value, and the server MUST ignore" it
             const share_access = try r.word();
             const share_deny = try r.word();
@@ -961,6 +1021,11 @@ const Nfs4 = struct {
                     if (name.len == 0) return result(w, .open, .inval);
                     break :blk start.child(name) catch |err|
                         return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
+                },
+                1 => { // CLAIM_PREVIOUS: a reclaim after a restart; barge has no grace period (§15.1.9.3)
+                    _ = try r.word(); // delegate_type
+                    log("  OPEN claim 1 (CLAIM_PREVIOUS) -> no_grace", .{});
+                    return result(w, .open, .no_grace);
                 },
                 4 => start, // CLAIM_FH: the current filehandle is the file itself
                 else => {
@@ -981,11 +1046,12 @@ const Nfs4 = struct {
             }
             if (st.mode & 0o444 == 0) return result(w, .open, .access);
             const dir_st = s.export_dir.stat(s.io, fh.parent() orelse Export.Fh.root) catch return result(w, .open, .noent);
-            const slot = s.allocOpen(fh, share_access) orelse {
+            const slot = s.allocOpen(fh, share_access, seq.clientid) orelse {
                 log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.path(), max_opens });
                 return result(w, .open, .resource);
             };
-            log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes -> slot {d}", .{ fh.path(), claim, share_access, share_deny, owner_clientid, owner.len, slot });
+            // §18.16.3: the owner's clientid field "MUST be ignored"; the client is the session's
+            log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.path(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
             current.* = fh;
             _ = try result(w, .open, .ok);
             try s.writeStateid(w, slot);
@@ -998,22 +1064,22 @@ const Nfs4 = struct {
             return .ok;
         }
 
-        fn allocOpen(s: *Server, fh: Export.Fh, access: u32) ?usize {
+        fn allocOpen(s: *Server, fh: Export.Fh, access: u32, clientid: u64) ?usize {
             for (&s.opens, 0..) |*slot, i| {
                 if (slot.* != null) continue;
-                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access };
+                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .clientid = clientid };
                 s.next_gen += 1;
                 return i;
             }
             return null;
         }
 
-        fn close(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+        fn close(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
             _ = try r.word(); // seqid, ignored like OPEN's
             const sid = try readStateid(r);
             const fh = current orelse return result(w, .close, .nofilehandle);
-            const slot = s.lookupOpen(sid, fh) orelse {
-                log("  CLOSE \"{s}\" with a stateid that is not ours -> bad_stateid", .{fh.path()});
+            const slot = s.lookupOpen(sid, fh, seq.clientid) orelse {
+                log("  CLOSE \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.path()});
                 return result(w, .close, .bad_stateid);
             };
             log("  CLOSE \"{s}\" slot {d}", .{ fh.path(), slot });
@@ -1034,10 +1100,10 @@ const Nfs4 = struct {
             const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
             const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
             s.hold();
-            const known = s.lookupOpen(sid, fh) != null;
+            const known = s.lookupOpen(sid, fh, seq.clientid) != null;
             s.release();
             if (!anonymous and !bypass and !known) {
-                log("  READ \"{s}\" with a stateid that is not ours -> bad_stateid", .{fh.path()});
+                log("  READ \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.path()});
                 return result(w, .read, .bad_stateid);
             }
             const st = s.export_dir.stat(s.io, fh) catch return result(w, .read, .noent);
@@ -1091,10 +1157,12 @@ const Nfs4 = struct {
             }
             s.hold();
             defer s.release();
-            const session = s.findSession(sessionid) orelse {
+            const client = s.findSession(sessionid) orelse {
                 log("  SEQUENCE for session {x}, which no client has -> badsession", .{sessionid[0..4]});
                 return result(w, .sequence, .badsession);
             };
+            const session = &client.session.?;
+            seq.clientid = client.clientid;
             const granted = session.granted;
             if (slotid >= granted.maxrequests) {
                 log("  SEQUENCE slot {d} of {d} granted -> badslot", .{ slotid, granted.maxrequests });
@@ -1111,6 +1179,7 @@ const Nfs4 = struct {
                 w.pos = seq.body_at;
                 try w.fixed(slot.reply[0..slot.len]);
                 seq.replayed = true;
+                client.renewed = s.now(); // §8.3: a reply from the cache renews too
                 return .ok;
             }
             if (sequenceid != slot.seq +% 1) {
@@ -1120,6 +1189,7 @@ const Nfs4 = struct {
             slot.seq = sequenceid;
             slot.state = .busy;
             slot.len = 0;
+            client.renewed = s.now(); // §18.46.3: SEQUENCE returning NFS4_OK renews the lease
             @memcpy(&seq.sessionid, sessionid);
             seq.slot = slotid;
             seq.cachethis = cachethis;
@@ -1142,8 +1212,8 @@ const Nfs4 = struct {
             s.hold();
             defer s.release();
             // The session may have been destroyed while the compound ran; then there is nothing to keep it in.
-            const session = s.findSession(&sessionid) orelse return;
-            const slot = &session.slots[slotid];
+            const client = s.findSession(&sessionid) orelse return;
+            const slot = &client.session.?.slots[slotid];
             var cw: Xdr.Writer = .{ .buf = &slot.reply };
             if (seq.cachethis or seq.second_op == null) {
                 try cw.fixed(body);
@@ -1163,8 +1233,8 @@ const Nfs4 = struct {
             s.hold();
             defer s.release();
             // Destroyed while the compound ran: there is no slot to give back.
-            const session = s.findSession(&sessionid) orelse return;
-            const slot = &session.slots[slotid];
+            const client = s.findSession(&sessionid) orelse return;
+            const slot = &client.session.?.slots[slotid];
             slot.seq -%= 1;
             slot.state = .idle;
         }
@@ -1470,7 +1540,7 @@ const Attrs = struct {
                 try v.hyper(0);
             },
             9 => try v.word(0), // unique_handles: false, a hard link has a handle per name
-            10 => try v.word(lease_seconds),
+            10 => try v.word(limits.lease),
             11 => try v.word(0), // rdattr_error: NFS4_OK, except in a READDIR entry that failed
             13 => try v.word(0), // aclsupport: none
             16 => try v.word(0), // case_insensitive
@@ -1502,8 +1572,6 @@ const Attrs = struct {
             else => unreachable,
         }
     }
-
-    const lease_seconds: u32 = 90;
 
     fn nfstime(v: *Xdr.Writer, t: Export.Stat.Time) !void {
         try v.hyper(@bitCast(t.sec));
@@ -1670,6 +1738,17 @@ const Connection = struct {
     }
 };
 
+/// nfsd calls its sweeper the laundromat. Every third of a lease, release
+/// what clients that fell silent for a whole lease were holding.
+fn laundromat(io: Io, server: *Nfs4.Server) void {
+    while (true) {
+        io.sleep(.fromSeconds(@max(1, server.limits.lease / 3)), .awake) catch return;
+        server.hold();
+        _ = server.expire();
+        server.release();
+    }
+}
+
 fn connection(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, workers: u32) void {
     var c: Connection = .{ .io = io, .server = server, .stream = stream, .reader = undefined, .writer = undefined };
     c.reader = stream.reader(io, &c.read_buf);
@@ -1710,6 +1789,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (args.next()) |arg| export_path = arg;
     if (args.next()) |arg| workers = @max(1, try std.fmt.parseInt(u32, arg, 10));
     if (args.next()) |arg| limits.slots = @min(@max(1, try std.fmt.parseInt(u32, arg, 10)), Nfs4.Server.max_slots);
+    if (args.next()) |arg| limits.lease = @max(1, try std.fmt.parseInt(u32, arg, 10));
 
     const now = Io.Clock.Timestamp.now(io, .real);
     const seconds: u64 = @intCast(@divTrunc(now.raw.nanoseconds, std.time.ns_per_s));
@@ -1724,8 +1804,9 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try addr.listen(io, .{ .reuse_address = false });
     defer listener.deinit(io);
-    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection", .{ addr, export_path, limits.max_request, limits.slots, workers });
+    log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} s lease", .{ addr, export_path, limits.max_request, limits.slots, workers, limits.lease });
     var connections: Io.Group = .init;
+    try connections.concurrent(io, laundromat, .{ io, &server });
     while (true) {
         const stream = try listener.accept(io);
         log("connection from {f}", .{stream.socket.address});
