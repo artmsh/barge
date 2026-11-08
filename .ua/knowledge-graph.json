@@ -12,7 +12,7 @@
     "frameworks": [],
     "description": "barge: a small Zig project (single src/main.zig built via build.zig) with Python and shell tooling for benchmarking, replaying sessions and verifying protocol behavior (READDIR, readlink, file handles, sendfile).",
     "analyzedAt": "2026-11-06T08:28:44.420629Z",
-    "gitCommitHash": "16453004121327e341c7c35ba09a3e59452d8c03"
+    "gitCommitHash": "e8674a551d67e27732b947e0e322bb4482bf70f7"
   },
   "nodes": [
     {
