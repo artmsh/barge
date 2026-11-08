@@ -147,6 +147,8 @@ pub fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export
             .file => 1,
             .directory => 2,
             .symlink => 5,
+            .attrdir => 4, // NF4ATTRDIR
+            .named => 9, // NF4NAMEDATTR
             .other => 7, // NF4SOCK, the least wrong of the rest
         }),
         2 => try v.word(0), // fh_expire_type: FH4_PERSISTENT
@@ -154,7 +156,7 @@ pub fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export
         4 => try v.hyper(st.size),
         5 => try v.word(1), // link_support
         6 => try v.word(1), // symlink_support
-        7 => try v.word(0), // named_attr
+        7 => try v.word(@intFromBool(st.has_named)), // named_attr: this object has some
         8 => { // fsid
             try v.hyper(0x6261_7267); // "barg"
             try v.hyper(0);

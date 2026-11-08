@@ -1076,3 +1076,102 @@ test "SETATTR truncates under a write open, changes mode and times, and reports 
     try std.testing.expectEqual(1_000_000_000, st.mtime.sec);
     try std.testing.expectEqual(500_000_000, st.mtime.nsec);
 }
+
+test "named attributes: OPENATTR, OPEN with create, WRITE, READ, READDIR and REMOVE keep a file's xattrs" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "data" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+
+    // PUTROOTFH LOOKUP f OPENATTR OPEN(create "com.test") WRITE READ
+    var a = try c.begin(&server, 6);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.openattr));
+    try a.word(0);
+    try a.word(@backingInt(Nfs4.Op.open));
+    try a.word(0);
+    try a.word(3);
+    try a.word(0);
+    try a.hyper(1);
+    try a.bytes("o");
+    try a.word(1);
+    try a.word(0);
+    try emptyAttrs(a);
+    try a.word(0);
+    try a.bytes("com.test");
+    try a.word(@backingInt(Nfs4.Op.write));
+    for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v); // the current stateid
+    try a.hyper(0);
+    try a.word(2);
+    try a.bytes("hello");
+    try a.word(@backingInt(Nfs4.Op.read));
+    for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v);
+    try a.hyper(1);
+    try a.word(100);
+    var res = try c.run(&server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .lookup, .ok);
+    try expectOp(&res.r, .openattr, .ok);
+    try expectOp(&res.r, .open, .ok);
+    _ = try Nfs4.Server.readStateid(&res.r);
+    _ = try res.r.fixed(4 + 16 + 4);
+    const words = try res.r.word();
+    _ = try res.r.fixed(4 * words);
+    try std.testing.expectEqual(0, try res.r.word()); // OPEN_DELEGATE_NONE
+    try expectOp(&res.r, .write, .ok);
+    _ = try res.r.fixed(4 + 4 + 8);
+    try expectOp(&res.r, .read, .ok);
+    try std.testing.expectEqual(1, try res.r.word()); // eof
+    try std.testing.expectEqualStrings("ello", try res.r.bytes());
+
+    // the value is the file's own xattr
+    var buf: [Export.xattr_max]u8 = undefined;
+    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const n = try server.export_dir.xattrGet(fh, "com.test", &buf);
+    try std.testing.expectEqualStrings("hello", buf[0..n]);
+
+    // READDIR of the attribute directory names it; REMOVE takes it away
+    a = try c.begin(&server, 4);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.openattr));
+    try a.word(0);
+    try a.word(@backingInt(Nfs4.Op.readdir));
+    try a.hyper(0);
+    try a.fixed(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
+    try a.word(4096);
+    try a.word(4096);
+    try a.word(0);
+    res = try c.run(&server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .lookup, .ok);
+    try expectOp(&res.r, .openattr, .ok);
+    try expectOp(&res.r, .readdir, .ok);
+    _ = try res.r.fixed(8);
+    // macOS gives files attributes of its own (com.apple.provenance): look among them
+    var seen = false;
+    while (try res.r.word() == 1) {
+        _ = try res.r.hyper();
+        if (std.mem.eql(u8, try res.r.bytes(), "com.test")) seen = true;
+        const nw = try res.r.word(); // fattr4: its bitmap, then its values
+        _ = try res.r.fixed(4 * nw);
+        _ = try res.r.bytes();
+    }
+    try std.testing.expect(seen);
+
+    a = try c.begin(&server, 4);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.openattr));
+    try a.word(0);
+    try a.word(@backingInt(Nfs4.Op.remove));
+    try a.bytes("com.test");
+    res = try c.run(&server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try std.testing.expectError(error.NoAttr, server.export_dir.xattrGet(fh, "com.test", &buf));
+}

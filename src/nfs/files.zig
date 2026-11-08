@@ -12,17 +12,19 @@ const Status = protocol.Status;
 const Sequenced = Server.Sequenced;
 const result = @import("compound.zig").result;
 const fsStatus = @import("compound.zig").fsStatus;
+const named = @import("named.zig");
 const resolve = @import("opens.zig").resolve;
 const readStateid = @import("opens.zig").readStateid;
 
 pub fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
     const requested = try Attrs.readBitmap(r);
     const fh = current orelse return result(w, .getattr, .nofilehandle);
-    const st = s.export_dir.stat(s.io, fh) catch |err| {
+    var st = named.statFh(s, fh) catch |err| {
         log("  GETATTR \"{s}\" -> {t}", .{ fh.label(), err });
         return result(w, .getattr, .noent);
     };
     const fs = fsFor(s, requested);
+    if (requested.has(7)) st.has_named = named.hasNamed(s, fh);
     _ = try result(w, .getattr, .ok);
     const written = try Attrs.write(w, requested, fh, st, fs, s.limits);
     log("  GETATTR \"{s}\": {d} of {d} requested attributes", .{ fh.label(), written, requested.count() });
@@ -41,13 +43,13 @@ fn fsFor(s: *Server, requested: Attrs.Bitmap) Export.StatFs {
 pub fn accessOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
     const asked = try r.word();
     const fh = current orelse return result(w, .access, .nofilehandle);
-    const st = s.export_dir.stat(s.io, fh) catch return result(w, .access, .noent);
+    const st = named.statFh(s, fh) catch return result(w, .access, .noent);
     // The squashed client's class of the mode decides (barge's own ids
     // with no squash); the write rights only on a writable export.
     const may = s.export_dir.rights(st);
     var rights: u32 = 0;
     if (may & 4 != 0) rights |= Attrs.access_read;
-    if (may & 1 != 0) rights |= if (st.kind == .directory) Attrs.access_lookup else Attrs.access_execute;
+    if (may & 1 != 0) rights |= if (st.kind == .directory or st.kind == .attrdir) Attrs.access_lookup else Attrs.access_execute;
     if (s.writable and may & 2 != 0) rights |= Attrs.access_modify | Attrs.access_extend | Attrs.access_delete;
     const granted = asked & rights;
     log("  ACCESS \"{s}\" asked 0x{x:0>2} -> 0x{x:0>2}", .{ fh.label(), asked, granted });
@@ -180,7 +182,9 @@ const Lister = struct {
                 else => break :entry .serverfault,
             };
             child.setLabel(l.fh.label(), name);
-            _ = try Attrs.write(w, l.requested, child, st, l.fs, l.s.limits);
+            var described = st;
+            if (l.requested.has(7)) described.has_named = named.hasNamed(l.s, child);
+            _ = try Attrs.write(w, l.requested, child, described, l.fs, l.s.limits);
             break :entry null;
         };
         if (failed) |status| {
