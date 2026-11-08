@@ -1021,3 +1021,58 @@ test "WRITE and READ with a lock stateid go to the open it was made under (the L
     var buf: [16]u8 = undefined;
     try std.testing.expectEqualStrings("AB23456789", try tmp.dir.readFile(io, "f", &buf));
 }
+
+test "SETATTR truncates under a write open, changes mode and times, and reports what it set" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789" });
+    const sid: [16]u8 = @splat(0xab);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+    const o = try openAs(&c, &server, &conn, "o", "f", 3, null);
+
+    // size 4 (bit 4), mode 0600 (bit 33), time_modify_set to the client's 1000000000.5 (bit 54)
+    var vals: [64]u8 = undefined;
+    var v: Xdr.Writer = .{ .buf = &vals };
+    try v.hyper(4);
+    try v.word(0o600);
+    try v.word(1);
+    try v.hyper(1_000_000_000);
+    try v.word(500_000_000);
+    const Run = struct {
+        fn setattr(cc: *Comp, srv: *Nfs4.Server, cn: *Connection, st: Nfs4.Server.Stateid, values: []const u8) !struct { status: u32, set: [2]u32 } {
+            var a = try cc.begin(srv, 3);
+            try lookupPath(a, &.{"f"});
+            try a.word(@backingInt(Nfs4.Op.setattr));
+            try a.word(st.seqid);
+            try a.fixed(&st.other);
+            try a.word(2);
+            try a.word(1 << 4);
+            try a.word((1 << 1) | (1 << 22));
+            try a.bytes(values);
+            var res = try cc.run(srv, cn);
+            try expectOp(&res.r, .putrootfh, .ok);
+            try expectOp(&res.r, .lookup, .ok);
+            try std.testing.expectEqual(@backingInt(Nfs4.Op.setattr), try res.r.word());
+            _ = try res.r.word();
+            try std.testing.expectEqual(3, try res.r.word());
+            return .{ .status = res.status, .set = .{ try res.r.word(), try res.r.word() } };
+        }
+    };
+    // a made-up stateid may not change the size, and nothing is set
+    const bad = try Run.setattr(&c, &server, &conn, .{ .seqid = 1, .other = @splat(7) }, v.written());
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), bad.status);
+    try std.testing.expectEqual([2]u32{ 0, 0 }, bad.set);
+
+    const good = try Run.setattr(&c, &server, &conn, o.sid, v.written());
+    try std.testing.expectEqual(0, good.status);
+    try std.testing.expectEqual([2]u32{ 1 << 4, (1 << 1) | (1 << 22) }, good.set);
+    const st = Export.statAt(tmp.dir.handle, "f") catch unreachable;
+    try std.testing.expectEqual(4, st.size);
+    try std.testing.expectEqual(0o600, st.mode);
+    try std.testing.expectEqual(1_000_000_000, st.mtime.sec);
+    try std.testing.expectEqual(500_000_000, st.mtime.nsec);
+}
