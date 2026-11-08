@@ -127,7 +127,18 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         log("  {t} is a minor-version-2 operation under minor version 1 -> op_illegal", .{op});
         return result(w, .illegal, .op_illegal);
     }
+    // a named attribute handle (OPENATTR) changes what some operations mean
+    if (current.*) |fh| if (fh.named() != .plain) {
+        if (try @import("named.zig").operation(s, op, r, w, current, saved, seq)) |st| return st;
+    };
+    if (op == .rename or op == .link) if (saved.*) |fh| if (fh.named() != .plain) {
+        // from an attribute directory into a real one, or the reverse
+        _ = try r.bytes();
+        if (op == .rename) _ = try r.bytes();
+        return result(w, op, .xdev);
+    };
     switch (op) {
+        .openattr => return @import("named.zig").openattr(s, r, w, current),
         .write => return s.writeOp(r, w, current.*, seq),
         .commit => return s.commitOp(r, w, current.*),
         .copy => return s.copyOp(r, w, current.*, saved.*, seq),

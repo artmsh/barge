@@ -15,6 +15,7 @@ const Stateid = Server.Stateid;
 const result = @import("compound.zig").result;
 const fsStatus = @import("compound.zig").fsStatus;
 const Attrs = @import("attributes.zig");
+const named = @import("named.zig");
 
 /// The special stateid that means "the current one" (§8.2.3).
 pub fn isCurrent(sid: Stateid) bool {
@@ -178,6 +179,20 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         0 => blk: { // CLAIM_NULL: a name in the current directory
             const name = try r.bytes();
             if (name.len == 0) return result(w, .open, .inval);
+            if (start.named() == .dir) { // a named attribute (OPENATTR)
+                dir_before = (named.statFh(s, start) catch return result(w, .open, .noent)).change();
+                if (creating and !s.writable) return result(w, .open, .rofs);
+                const got = named.openChild(s, start, name, creating, exclusive, attrs.size != null) catch |err| {
+                    log("  OPEN named \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
+                    return result(w, .open, switch (err) {
+                        error.NoAttr => .noent,
+                        error.TooBig, error.NoSpace => .nospc,
+                        else => fsStatus(err),
+                    });
+                };
+                created = got.created;
+                break :blk got.fh;
+            }
             const pst = s.export_dir.stat(s.io, start) catch return result(w, .open, .noent);
             if (pst.kind != .directory) return result(w, .open, .notdir); // nfsd: fh_verify(..., S_IFDIR, ...)
             dir_before = pst.change();
@@ -242,10 +257,10 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         log("  OPEN \"{s}\" for write on a read-only export -> rofs", .{fh.label()});
         return result(w, .open, .rofs);
     }
-    const st = s.export_dir.stat(s.io, fh) catch return result(w, .open, .noent);
+    const st = named.statFh(s, fh) catch return result(w, .open, .noent);
     switch (st.kind) {
-        .file => {},
-        .directory => return result(w, .open, .isdir),
+        .file, .named => {},
+        .directory, .attrdir => return result(w, .open, .isdir),
         .symlink => return result(w, .open, .symlink),
         .other => return result(w, .open, .wrong_type),
     }
@@ -259,7 +274,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     // the directory the file was opened in, for change_info: CLAIM_NULL
     // names it; a claim by handle has none, and nfsd answers zeros
     const dir_change: u64 = if (claim == 0 or claim == 2)
-        (s.export_dir.stat(s.io, start) catch return result(w, .open, .noent)).change()
+        (named.statFh(s, start) catch return result(w, .open, .noent)).change()
     else
         0;
     if (claim != 0) dir_before = dir_change;
@@ -281,7 +296,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.label(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
     if (upgraded != null) log("  OPEN \"{s}\": this owner had it open; slot {d} upgraded to seqid {d}", .{ fh.label(), slot, s.opens[slot].?.seqid });
     current.* = fh;
-    const deleg = switch (claim) {
+    const deleg = if (fh.named() != .plain) null else switch (claim) {
         1 => if (reclaim_deleg == 1) s.grantRecalled(fh, seq) else null,
         2, 5 => null,
         // a client that opened for write gets no read delegation: it would

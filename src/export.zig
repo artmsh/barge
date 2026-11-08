@@ -53,6 +53,28 @@ pub const Fh = struct {
         return fh.text[0..fh.text_len];
     }
 
+    /// A file's own handle, its named attribute directory (OPENATTR,
+    /// §5.3), or one named attribute in it. The two named forms carry
+    /// the file's handle body (kernel type and handle) after a marker
+    /// byte and its length, and the attribute's name after that; the
+    /// tag signs it all, as it signs a plain handle.
+    pub const Named = enum { plain, dir, attr };
+
+    pub fn named(fh: *const Fh) Named {
+        if (fh.len < 2 + tag_len) return .plain;
+        return switch (fh.buf[0]) {
+            named_dir => .dir,
+            named_attr => .attr,
+            else => .plain,
+        };
+    }
+
+    /// The attribute's name, for a named attribute's handle.
+    pub fn attrName(fh: *const Fh) []const u8 {
+        const blen = fh.buf[1];
+        return fh.buf[2 + blen .. fh.len - tag_len];
+    }
+
     /// Equal handles name one inode, through every name it has.
     pub fn eql(a: *const Fh, b: *const Fh) bool {
         return std.mem.eql(u8, a.wire(), b.wire());
@@ -71,6 +93,48 @@ pub const Fh = struct {
         fh.text_len = @intCast(at);
     }
 };
+
+pub const named_dir: u8 = 0xf0;
+pub const named_attr: u8 = 0xf1;
+
+/// The named attribute directory of the file `base` names.
+pub fn attrDir(e: *const Export, base: Fh) !Fh {
+    if (base.named() != .plain) return error.WrongType;
+    const body = base.buf[0 .. base.len - Fh.tag_len];
+    var fh: Fh = .{ .len = @intCast(2 + body.len + Fh.tag_len) };
+    fh.buf[0] = named_dir;
+    fh.buf[1] = @intCast(body.len);
+    @memcpy(fh.buf[2..][0..body.len], body);
+    Tag.create(fh.buf[2 + body.len ..][0..Fh.tag_len], fh.buf[0 .. 2 + body.len], &e.key);
+    fh.setLabel(base.label(), "@");
+    return fh;
+}
+
+/// The named attribute `name` in the attribute directory `dir`.
+pub fn attrFile(e: *const Export, dir: Fh, name: []const u8) !Fh {
+    if (dir.named() != .dir) return error.WrongType;
+    if (!validName(name)) return error.BadName;
+    const blen: usize = dir.buf[1];
+    if (2 + blen + name.len + Fh.tag_len > Fh.max_len) return error.NameTooLong;
+    var fh: Fh = .{ .len = @intCast(2 + blen + name.len + Fh.tag_len) };
+    fh.buf[0] = named_attr;
+    fh.buf[1] = @intCast(blen);
+    @memcpy(fh.buf[2..][0..blen], dir.buf[2..][0..blen]);
+    @memcpy(fh.buf[2 + blen ..][0..name.len], name);
+    Tag.create(fh.buf[2 + blen + name.len ..][0..Fh.tag_len], fh.buf[0 .. 2 + blen + name.len], &e.key);
+    fh.setLabel(dir.label(), name);
+    return fh;
+}
+
+/// The handle of the file a named handle belongs to.
+pub fn baseOf(e: *const Export, fh: Fh) Fh {
+    if (fh.named() == .plain) return fh;
+    const blen: usize = fh.buf[1];
+    const body = fh.buf[2..][0..blen];
+    var base = e.sign(body[0], body[1..]);
+    base.setLabel(fh.label(), "");
+    return base;
+}
 
 pub fn validName(name: []const u8) bool {
     if (name.len == 0) return false;
@@ -113,6 +177,7 @@ pub fn decode(e: *const Export, raw: []const u8) error{ BadHandle, Forged }!Fh {
 }
 
 pub fn check(errno: std.posix.E) !void {
+    if (builtin.os.tag != .linux and errno == .NOATTR) return error.NoAttr;
     return switch (errno) {
         .SUCCESS => {},
         .NOENT => error.NoEnt,
@@ -124,6 +189,8 @@ pub fn check(errno: std.posix.E) !void {
         .LOOP => error.Symlink,
         .OVERFLOW => error.HandleTooBig,
         .NOTEMPTY => error.NotEmpty,
+        .NODATA => error.NoAttr, // ENODATA on Linux is ENOATTR on macOS
+        .RANGE, .@"2BIG" => error.TooBig,
         .XDEV => error.CrossDevice,
         .ISDIR => error.IsDir,
         .NAMETOOLONG => error.NameTooLong,
@@ -206,7 +273,10 @@ pub const How = enum { look, read, write, list };
 /// filesystem, with O_PATH to look, which needs no permission on the file
 /// and works on a symlink. On macOS it is the path fsgetpath gives for
 /// the inode, which has to be inside the export.
-pub fn resolve(e: *const Export, fh: *const Fh, how: How) !i32 {
+pub fn resolve(e: *const Export, fh_in: *const Fh, how: How) !i32 {
+    // a named handle's descriptor is its file's; callers that care tell them apart
+    const base = if (fh_in.named() == .plain) fh_in.* else e.baseOf(fh_in.*);
+    const fh = &base;
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
         var h: KernelHandle = .{ .bytes = fh.len - 1 - Fh.tag_len, .kind = fh.buf[0], .fid = undefined };
@@ -383,7 +453,7 @@ pub fn find(e: *const Export, fh: *Fh) !Stat {
 }
 
 pub const Stat = struct {
-    kind: enum { file, directory, symlink, other },
+    kind: enum { file, directory, symlink, other, attrdir, named },
     ino: u64,
     mode: u32,
     nlink: u32,
@@ -392,6 +462,8 @@ pub const Stat = struct {
     size: u64,
     /// Bytes the file occupies on disk: st_blocks of 512 bytes.
     used: u64 = 0,
+    /// The file has named attributes (attribute 7), when asked.
+    has_named: bool = false,
     atime: Time,
     mtime: Time,
     ctime: Time,
@@ -816,4 +888,133 @@ pub fn statfs(e: *const Export) !StatFs {
 pub fn open(e: *const Export, io: Io, fh: Fh) !Io.Dir {
     _ = io;
     return .{ .handle = try e.resolve(&fh, .list) };
+}
+
+// ---------------------------------------------------------------------------
+// Named attributes as the file's extended attributes: "user.<name>" on
+// Linux, the name itself on macOS. Each call goes through the file's
+// /proc/self/fd entry (or its path on macOS) as the squashed client, so
+// reading needs read permission and changing needs write permission.
+
+/// The largest value Linux keeps (XATTR_SIZE_MAX).
+pub const xattr_max = 65536;
+
+const XattrPath = struct {
+    fd: i32,
+    path: [1025]u8 = undefined,
+    name: [300]u8 = undefined,
+
+    fn open(e: *const Export, base: Fh, attr: []const u8) !XattrPath {
+        var x: XattrPath = .{ .fd = try e.resolve(&base, .look) };
+        errdefer close(x.fd);
+        if (builtin.os.tag == .linux) {
+            _ = std.fmt.bufPrintSentinel(&x.path, "/proc/self/fd/{d}", .{x.fd}, 0) catch return error.NameTooLong;
+            _ = std.fmt.bufPrintSentinel(&x.name, "user.{s}", .{attr}, 0) catch return error.NameTooLong;
+        } else {
+            var buf: [1024]u8 = undefined;
+            const where = pathOf(x.fd, &buf) orelse return error.Stale;
+            @memcpy(x.path[0..where.len], where);
+            x.path[where.len] = 0;
+            _ = std.fmt.bufPrintSentinel(&x.name, "{s}", .{attr}, 0) catch return error.NameTooLong;
+        }
+        return x;
+    }
+
+    fn deinit(x: *XattrPath) void {
+        close(x.fd);
+    }
+
+    fn p(x: *const XattrPath) [*:0]const u8 {
+        return @ptrCast(&x.path);
+    }
+
+    fn n(x: *const XattrPath) [*:0]const u8 {
+        return @ptrCast(&x.name);
+    }
+};
+
+extern "c" fn getxattr(path: [*:0]const u8, name: [*:0]const u8, value: ?[*]u8, size: usize, position: u32, options: c_int) isize;
+extern "c" fn setxattr(path: [*:0]const u8, name: [*:0]const u8, value: [*]const u8, size: usize, position: u32, options: c_int) c_int;
+extern "c" fn removexattr(path: [*:0]const u8, name: [*:0]const u8, options: c_int) c_int;
+extern "c" fn listxattr(path: [*:0]const u8, names: ?[*]u8, size: usize, options: c_int) isize;
+const darwin_nofollow: c_int = 1;
+
+fn sizeResult(rc: anytype) !usize {
+    try rcCheck(rc);
+    return @intCast(rc);
+}
+
+/// The length of attribute `attr`'s value; error.NoAttr when it has none.
+pub fn xattrSize(e: *const Export, base: Fh, attr: []const u8) !usize {
+    var x = try XattrPath.open(e, base, attr);
+    defer x.deinit();
+    const as = e.enter();
+    defer e.leave(as);
+    if (builtin.os.tag == .linux) return sizeResult(std.os.linux.getxattr(x.p(), x.n(), undefined, 0));
+    return sizeResult(getxattr(x.p(), x.n(), null, 0, 0, darwin_nofollow));
+}
+
+/// The value of attribute `attr` of `base`, into `buf` (xattr_max bytes).
+pub fn xattrGet(e: *const Export, base: Fh, attr: []const u8, buf: []u8) !usize {
+    var x = try XattrPath.open(e, base, attr);
+    defer x.deinit();
+    const as = e.enter();
+    defer e.leave(as);
+    if (builtin.os.tag == .linux) return sizeResult(std.os.linux.getxattr(x.p(), x.n(), buf.ptr, buf.len));
+    return sizeResult(getxattr(x.p(), x.n(), buf.ptr, buf.len, 0, darwin_nofollow));
+}
+
+pub const SetHow = enum { any, create, replace };
+
+pub fn xattrSet(e: *const Export, base: Fh, attr: []const u8, value: []const u8, how: SetHow) !void {
+    var x = try XattrPath.open(e, base, attr);
+    defer x.deinit();
+    const as = e.enter();
+    defer e.leave(as);
+    if (builtin.os.tag == .linux) {
+        const flags: usize = switch (how) {
+            .any => 0,
+            .create => 1, // XATTR_CREATE
+            .replace => 2, // XATTR_REPLACE
+        };
+        return rcCheck(std.os.linux.setxattr(x.p(), x.n(), value.ptr, value.len, flags));
+    }
+    const flags: c_int = darwin_nofollow | @as(c_int, switch (how) {
+        .any => 0,
+        .create => 2,
+        .replace => 4,
+    });
+    return rcCheck(setxattr(x.p(), x.n(), value.ptr, value.len, 0, flags));
+}
+
+pub fn xattrRemove(e: *const Export, base: Fh, attr: []const u8) !void {
+    var x = try XattrPath.open(e, base, attr);
+    defer x.deinit();
+    const as = e.enter();
+    defer e.leave(as);
+    if (builtin.os.tag == .linux) return rcCheck(std.os.linux.removexattr(x.p(), x.n()));
+    return rcCheck(removexattr(x.p(), x.n(), darwin_nofollow));
+}
+
+/// The names of `base`'s attributes, NUL after each, the "user." prefix
+/// already taken off (Linux) and every other namespace left out.
+pub fn xattrList(e: *const Export, base: Fh, buf: []u8) ![]const u8 {
+    var x = try XattrPath.open(e, base, "");
+    defer x.deinit();
+    var raw: [xattr_max]u8 = undefined;
+    const len = if (builtin.os.tag == .linux)
+        try sizeResult(std.os.linux.listxattr(x.p(), &raw, raw.len))
+    else
+        try sizeResult(listxattr(x.p(), &raw, raw.len, darwin_nofollow));
+    var out: usize = 0;
+    var it = std.mem.splitScalar(u8, raw[0..len], 0);
+    while (it.next()) |name| {
+        if (name.len == 0) continue;
+        const shown = if (builtin.os.tag == .linux) (if (std.mem.startsWith(u8, name, "user.")) name[5..] else continue) else name;
+        if (shown.len == 0 or out + shown.len + 1 > buf.len) continue;
+        @memcpy(buf[out..][0..shown.len], shown);
+        buf[out + shown.len] = 0;
+        out += shown.len + 1;
+    }
+    return buf[0..out];
 }
