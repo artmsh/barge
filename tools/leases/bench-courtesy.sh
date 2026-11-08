@@ -3,10 +3,11 @@
 #   courtesy.py ninth, renew, ten (protocol clients), then a hard mount whose reader goes silent for 8 s (pause-reader.py).
 # Take /opt/tmp/.barge-bench-lock first. Build with  zig build -Doptimize=ReleaseSafe -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a --prefix DIR
 # and copy DIR/bin/barge to nas-root:/opt/tmp/BIN.
+script_dir=${0:A:h}
 set -e
 bin=$1; client=$2; lease=$3; mnt=/mnt/barge-courtesy; S=$(ssh $client "command -v sudo > /dev/null && echo sudo || true")
-scp -q pause-reader.py $client:/tmp/pause-reader-courtesy.py
-scp -q courtesy.py $client:/tmp/courtesy.py
+scp -q "$script_dir/pause-reader.py" $client:/tmp/pause-reader-courtesy.py
+scp -q "$script_dir/courtesy.py" $client:/tmp/courtesy.py
 pid=$(ssh nas-root "cd /opt/tmp && nohup ./$bin 20490 /mnt/HD/HD_a2/Public/barge-bench 1 64 $lease > $bin-courtesy.log 2>&1 & echo \$!")
 sleep 1.5
 for phase in ninth renew ten; do

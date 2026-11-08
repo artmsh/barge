@@ -1,0 +1,67 @@
+//! Lease sweeping and Linux kernel delegation notifications.
+const std = @import("std");
+const Io = std.Io;
+const Nfs4 = @import("protocol.zig");
+const log = @import("../log.zig").log;
+
+/// nfsd calls its sweeper the laundromat. Every third of a lease, release
+/// what clients that fell silent for a whole lease were holding.
+pub fn laundromat(io: Io, server: *Nfs4.Server) void {
+    while (true) {
+        // a third of a lease, and at most 10 s, so that a lease break whose
+        // signal was lost waits at most that long for sweepDelegs
+        io.sleep(.fromSeconds(@min(10, @max(1, server.limits.lease / 3))), .awake) catch return;
+        server.hold();
+        _ = server.expire();
+        if (Nfs4.delegations) server.sweepDelegs();
+        server.sweepDeny();
+        server.purgeRecords();
+        server.release();
+    }
+}
+
+/// The kernel says a lease is broken with lease_signal, which main blocks in
+/// every thread so that it waits in a signalfd, and that an inode changed
+/// with an inotify event. This thread waits on both and starts the recalls.
+pub fn recaller(server: *Nfs4.Server, signals: i32) void {
+    const linux = std.os.linux;
+    var fds = [_]linux.pollfd{
+        .{ .fd = signals, .events = linux.POLL.IN, .revents = 0 },
+        .{ .fd = server.notify, .events = linux.POLL.IN, .revents = 0 },
+    };
+    while (true) {
+        const ready = linux.poll(&fds, fds.len, -1);
+        if (linux.errno(ready) == .INTR) continue;
+        if (linux.errno(ready) != .SUCCESS) return log("recaller: {t}", .{linux.errno(ready)});
+        if (fds[0].revents != 0) {
+            var info: linux.signalfd_siginfo = undefined;
+            const n = linux.read(signals, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));
+            if (linux.errno(n) == .SUCCESS) {
+                server.hold();
+                server.leaseBroken(info.fd);
+                server.release();
+            }
+        }
+        if (fds[1].revents != 0) {
+            var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
+            const n = linux.read(server.notify, &buf, buf.len);
+            if (linux.errno(n) != .SUCCESS) continue;
+            server.hold();
+            defer server.release();
+            var at: usize = 0;
+            while (at < n) {
+                const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buf[at]));
+                at += @sizeOf(linux.inotify_event) + ev.len;
+                if (ev.mask & linux.IN.Q_OVERFLOW != 0) {
+                    log("inotify: the event queue overflowed; checking every delegation", .{});
+                    server.sweepDelegs();
+                } else if (ev.mask & linux.IN.MOVE_SELF != 0) {
+                    server.fileChanged(ev.wd, "was renamed");
+                } else if (ev.mask & linux.IN.ATTRIB != 0) {
+                    server.fileChanged(ev.wd, "had its links, mode or times changed");
+                }
+                // IN_IGNORED: a watch freeDeleg removed; nothing to do
+            }
+        }
+    }
+}

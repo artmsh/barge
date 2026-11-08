@@ -8,7 +8,7 @@ then continues with the old cookie and verifier (expect NOT_SAME) and again
 after a fresh listing from cookie 0 (expect OK). Exit status 0 on exactly
 that. Needs write access to <export>, and barge running on it.
 
-    python3 tools/readdir_verifier.py <export> [host] [port]
+    python3 tools/protocol/readdir_verifier.py <export> [host] [port]
 """
 
 import os

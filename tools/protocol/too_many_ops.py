@@ -7,7 +7,7 @@ The session asks for ca_maxoperations 20 (two_sequence.channel_attrs). RFC 8881
 that SEQUENCE's result, and nothing else runs. Exactly 20 operations must pass.
 Exit status 0 when 20 -> OK and 21 -> TOO_MANY_OPS, 1 otherwise.
 
-    python3 tools/too_many_ops.py [host] [port]
+    python3 tools/protocol/too_many_ops.py [host] [port]
 """
 
 import sys

@@ -6,7 +6,7 @@ RFC 8881 §15.1.6: a SEQUENCE in any position but the first is
 NFS4ERR_SEQUENCE_POS, and the compound stops there. Exit status 0 when the
 reply is exactly that, 1 otherwise.
 
-    python3 tools/two_sequence.py [host] [port]
+    python3 tools/protocol/two_sequence.py [host] [port]
 """
 
 import socket

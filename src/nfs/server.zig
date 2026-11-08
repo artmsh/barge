@@ -1,0 +1,284 @@
+//! Shared server state. Domain modules implement its operations.
+const std = @import("std");
+const Io = std.Io;
+const Export = @import("../export.zig");
+const Connection = @import("../transport.zig").Connection;
+const Server = @This();
+const protocol = @import("protocol.zig");
+const Limits = protocol.Limits;
+const Op = protocol.Op;
+const Trailer = protocol.Trailer;
+const reply_cache_bytes = protocol.reply_cache_bytes;
+const ChannelAttrs = protocol.ChannelAttrs;
+
+limits: Limits = .{},
+boot: u64,
+io: Io,
+export_dir: Export,
+/// Writes (OPEN with create, WRITE, COPY) are refused unless this is on,
+/// set by the last positional argument. Default off: barge is a
+/// read-only server until a run asks for writes.
+writable: bool = false,
+next_clientid: u64 = 1,
+clients: [max_clients]?Client = @splat(null),
+opens: [max_opens]?Open = @splat(null),
+delegs: [max_delegs]?Deleg = @splat(null),
+next_gen: u32 = 1,
+next_cb_xid: u32 = 0x6200_0000,
+/// The inotify instance that watches every delegated inode.
+notify: i32 = -1,
+mutex: Io.Mutex = .init,
+/// The grace period (§8.4.2.1): until this second on the monotonic
+/// clock, clients may reclaim what the last instance gave them.
+grace_end: i64 = 0,
+/// barge.deny was there at the start: the last instance may have held
+/// an open that denied reads, and every new open waits out the grace
+/// period. Whether barge.deny is there now.
+deny_grace: bool = false,
+deny_recorded: bool = false,
+/// §8.4.3's records: how many clients the last instance recorded,
+/// and how many of them have sent RECLAIM_COMPLETE since this start.
+/// When the second count reaches the first, the grace period is over.
+reclaimers: u32 = 0,
+completed: u32 = 0,
+/// The records of the clients that did not finish are removed once,
+/// when the grace period ends.
+purged: bool = false,
+
+/// One client the server knows: the owner it named in EXCHANGE_ID,
+/// the client id it was given, the sequence number its next
+/// CREATE_SESSION must carry, its session, if it has made one, and
+/// when it last renewed its lease.
+pub const Client = struct {
+    verifier: [8]u8,
+    owner: [max_owner]u8,
+    owner_len: u8,
+    clientid: u64,
+    create_seq: u32,
+    session: ?Session = null,
+    renewed: i64,
+    /// The client has sent its global RECLAIM_COMPLETE (§18.51.3): no
+    /// more reclaims from it, and only now may it open anything new.
+    reclaimed: bool = false,
+    /// The last instance recorded this owner, so it may reclaim what
+    /// it held from it.
+    recorded: bool = false,
+    /// The CREATE_SESSION reply cache of §18.36.4, one slot, as the bytes
+    /// of the operation's result that went out for sequence
+    /// `create_seq - 1`. Empty until the first success, and it outlives
+    /// the session: DESTROY_SESSION discards the session's reply cache
+    /// (§18.37.3), not this one. (Part 6, exercise 1)
+    create_reply: [create_reply_max]u8 = undefined,
+    create_reply_len: u8 = 0,
+    /// The lease ran out and nothing was released: the record, the
+    /// session, the opens and the delegations are kept until a ninth
+    /// EXCHANGE_ID needs the record or `courtesy_leases` leases have
+    /// passed (§8.4.3). (Part 7, exercise 1)
+    courtesy: bool = false,
+
+    pub fn ownedBy(c: *const Client, owner: []const u8) bool {
+        return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
+    }
+};
+pub const max_clients = 8;
+pub const max_records = 64;
+/// op + status + sessionid + sequenceid + flags + two channel attribute blocks of up to eight words
+pub const create_reply_max = 4 + 4 + 16 + 4 + 4 + 2 * 32;
+/// How many leases of silence a courtesy client keeps its state for.
+pub const courtesy_leases = 10;
+pub const max_owner = 128;
+
+/// One session: its id, the client it belongs to, what CREATE_SESSION
+/// granted it, the flags and back channel it answered with, kept for
+/// a retry, and its slots.
+pub const Session = struct {
+    id: [16]u8,
+    clientid: u64,
+    granted: ChannelAttrs,
+    csr_flags: u32,
+    back_attrs: ChannelAttrs,
+    slots: [max_slots]Slot = @splat(.{}),
+    back: Backchannel = .{},
+};
+
+/// The connection the client offered for callbacks (§2.10.3.1), the
+/// program to call there, and the one slot barge uses on it: its
+/// sequence id and whether a callback is out on it now.
+pub const Backchannel = struct {
+    conn: ?*Connection = null,
+    program: u32 = 0,
+    seq: u32 = 0,
+    busy: bool = false,
+};
+
+/// One slot of the session's reply cache: the last sequence id seen on
+/// it, whether that request is still running, and its reply. The reply
+/// may be the cache size plus the 8-byte result of the operation that
+/// did not fit (§2.10.6.4).
+pub const Slot = struct {
+    seq: u32 = 0,
+    /// Hash of the arguments of the request that owns `seq`: a retry
+    /// must match it (§2.10.6.1.3.1). Part 4, exercise 1.
+    hash: u64 = 0,
+    state: enum { idle, busy, done } = .idle,
+    len: u32 = 0,
+    reply: [reply_cache_bytes + 8]u8 = undefined,
+};
+pub const max_slots = 64;
+
+/// One OPEN the server has granted and not yet seen CLOSEd: what it
+/// denies others (§9.7), the client whose session made it and the
+/// open-owner it named, and its stateid's seqid, which an upgrade
+/// (§9.9) moves on.
+pub const Open = struct {
+    fh: Export.Fh,
+    gen: u32,
+    access: u32,
+    deny: u32,
+    clientid: u64,
+    owner: [max_owner]u8,
+    owner_len: u8,
+    seqid: u32 = 1,
+};
+pub const deny_read: u32 = 1; // OPEN4_SHARE_DENY_READ
+pub const max_opens = 64;
+
+/// One read delegation: the file, the client holding it, the
+/// descriptor that carries barge's kernel lease on the file, and where
+/// the recall has got to. Its stateids count from max_opens, so one
+/// lookup tells an open's stateid from a delegation's.
+pub const Deleg = struct {
+    fh: Export.Fh,
+    gen: u32,
+    clientid: u64,
+    file: Io.File,
+    state: enum { held, breaking, recalled } = .held,
+    since: i64 = 0,
+    /// The inotify watch on the file's inode, shared with every other
+    /// delegation on the same inode, and the inode's change time when
+    /// the delegation was granted.
+    watch: i32 = -1,
+    ctime: Export.Stat.Time = .{ .sec = 0, .nsec = 0 },
+    /// What started the recall, for the DELEGRETURN log line.
+    why: []const u8 = "",
+};
+pub const max_delegs = 64;
+
+/// What a compound carries from its SEQUENCE to its end: the slot it
+/// runs on, whether the client asked for the whole reply to be kept,
+/// and where in the reply the SEQUENCE result ends.
+pub const Sequenced = struct {
+    body_at: usize,
+    count_at: usize,
+    conn: *Connection,
+    sessionid: [16]u8 = undefined,
+    clientid: u64 = 0,
+    slot: ?u32 = null,
+    cachethis: bool = false,
+    replayed: bool = false,
+    seq_end: usize = 0,
+    second_op: ?Op = null,
+    last_op: bool = false,
+    trailer: ?Trailer = null,
+    /// §16.2.3.1.2: the stateid the last operation returned, which a
+    /// later one in the same compound may name with the special value
+    /// (seqid 1, other all zeros), and the copy SAVEFH keeps of it.
+    current_sid: ?Stateid = null,
+    saved_sid: ?Stateid = null,
+    /// The compound's minor version, 1 or 2. The 4.2 operations run
+    /// only when it is 2; under 1 each is NFS4ERR_OP_ILLEGAL, as nfsd's
+    /// decoder rejects an opnum past LAST_NFS41_OP (58).
+    minor: u32 = 1,
+};
+
+pub const records_dir = "barge.clients";
+
+pub const Stateid = struct { seqid: u32, other: [12]u8 };
+
+// Keep the server method API while implementations live with their domain.
+const compound_ops = @import("compound.zig");
+pub const compound = compound_ops.compound;
+pub const startsCompound = compound_ops.startsCompound;
+pub const changesState = compound_ops.changesState;
+pub const operation = compound_ops.operation;
+pub const result = compound_ops.result;
+const clients_ops = @import("clients.zig");
+pub const findOwner = clients_ops.findOwner;
+pub const findClient = clients_ops.findClient;
+pub const findSession = clients_ops.findSession;
+pub const now = clients_ops.now;
+pub const inGrace = clients_ops.inGrace;
+pub const dropOpens = clients_ops.dropOpens;
+pub const countOpens = clients_ops.countOpens;
+pub const releaseClient = clients_ops.releaseClient;
+pub const renew = clients_ops.renew;
+pub const expire = clients_ops.expire;
+pub const freeRecord = clients_ops.freeRecord;
+pub const exchangeId = clients_ops.exchangeId;
+pub const createSession = clients_ops.createSession;
+pub const sessionFlags = clients_ops.sessionFlags;
+pub const backGranted = clients_ops.backGranted;
+pub const sequenceOp = clients_ops.sequenceOp;
+pub const remember = clients_ops.remember;
+pub const forgetSlot = clients_ops.forgetSlot;
+const recovery_ops = @import("recovery.zig");
+pub const recordDeny = recovery_ops.recordDeny;
+pub const sweepDeny = recovery_ops.sweepDeny;
+pub const recordName = recovery_ops.recordName;
+pub const recordPath = recovery_ops.recordPath;
+pub const hasRecord = recovery_ops.hasRecord;
+pub const writeRecord = recovery_ops.writeRecord;
+pub const removeRecord = recovery_ops.removeRecord;
+pub const syncRecords = recovery_ops.syncRecords;
+pub const purgeRecords = recovery_ops.purgeRecords;
+const opens_ops = @import("opens.zig");
+pub const isCurrent = opens_ops.isCurrent;
+pub const resolve = opens_ops.resolve;
+pub const shareConflict = opens_ops.shareConflict;
+pub const readStateid = opens_ops.readStateid;
+pub const stateidOf = opens_ops.stateidOf;
+pub const writeStateid = opens_ops.writeStateid;
+pub const writeDelegStateid = opens_ops.writeDelegStateid;
+pub const lookupDeleg = opens_ops.lookupDeleg;
+pub const lookupOpen = opens_ops.lookupOpen;
+pub const checkSeqid = opens_ops.checkSeqid;
+pub const open = opens_ops.open;
+pub const allocOpen = opens_ops.allocOpen;
+pub const upgradeOpen = opens_ops.upgradeOpen;
+pub const close = opens_ops.close;
+const delegations_ops = @import("delegations.zig");
+pub const grantRecalled = delegations_ops.grantRecalled;
+pub const forget = delegations_ops.forget;
+pub const grant = delegations_ops.grant;
+pub const lease = delegations_ops.lease;
+pub const watchInode = delegations_ops.watchInode;
+pub const inodeOf = delegations_ops.inodeOf;
+pub const freeDeleg = delegations_ops.freeDeleg;
+pub const dropDelegs = delegations_ops.dropDelegs;
+pub const delegreturn = delegations_ops.delegreturn;
+pub const millis = delegations_ops.millis;
+pub const leaseBroken = delegations_ops.leaseBroken;
+pub const fileChanged = delegations_ops.fileChanged;
+pub const callRecall = delegations_ops.callRecall;
+pub const sendRecalls = delegations_ops.sendRecalls;
+pub const callbackReply = delegations_ops.callbackReply;
+pub const releaseNameless = delegations_ops.releaseNameless;
+pub const sweepDelegs = delegations_ops.sweepDelegs;
+const files_ops = @import("files.zig");
+pub const getattr = files_ops.getattr;
+pub const accessOp = files_ops.accessOp;
+pub const readdir = files_ops.readdir;
+pub const read = files_ops.read;
+pub const writeVerf = files_ops.writeVerf;
+pub const writeOp = files_ops.writeOp;
+pub const commitOp = files_ops.commitOp;
+pub const copyOp = files_ops.copyOp;
+pub const copyRange = files_ops.copyRange;
+
+pub fn hold(s: *Server) void {
+    s.mutex.lockUncancelable(s.io);
+}
+
+pub fn release(s: *Server) void {
+    s.mutex.unlock(s.io);
+}

@@ -5,7 +5,7 @@ Sends PUTROOTFH LOOKUP <name> GETFH for every name given and prints the handle
 as hex. RFC 8881 4.2.1: two names that are the same file SHOULD have the same
 handle. With path handles they never do.
 
-    python3 tools/hardlink_fh.py <host> <port> name...
+    python3 tools/protocol/hardlink_fh.py <host> <port> name...
 """
 
 import sys
