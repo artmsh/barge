@@ -299,10 +299,12 @@ const Nfs4 = struct {
         nofilehandle = 10020,
         minor_vers_mismatch = 10021,
         stale_clientid = 10022,
+        old_stateid = 10024,
         bad_stateid = 10025,
         symlink = 10029,
         restorefh = 10030,
         no_grace = 10033,
+        reclaim_bad = 10034,
         reclaim_conflict = 10035,
         badxdr = 10036,
         op_illegal = 10044,
@@ -412,6 +414,14 @@ const Nfs4 = struct {
         /// period. Whether barge.deny is there now.
         deny_grace: bool = false,
         deny_recorded: bool = false,
+        /// §8.4.3's records: how many clients the last instance recorded,
+        /// and how many of them have sent RECLAIM_COMPLETE since this start.
+        /// When the second count reaches the first, the grace period is over.
+        reclaimers: u32 = 0,
+        completed: u32 = 0,
+        /// The records of the clients that did not finish are removed once,
+        /// when the grace period ends.
+        purged: bool = false,
 
         /// One client the server knows: the owner it named in EXCHANGE_ID,
         /// the client id it was given, the sequence number its next
@@ -428,12 +438,16 @@ const Nfs4 = struct {
             /// The client has sent its global RECLAIM_COMPLETE (§18.51.3): no
             /// more reclaims from it, and only now may it open anything new.
             reclaimed: bool = false,
+            /// The last instance recorded this owner, so it may reclaim what
+            /// it held from it.
+            recorded: bool = false,
 
             fn ownedBy(c: *const Client, owner: []const u8) bool {
                 return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
             }
         };
         const max_clients = 8;
+        const max_records = 64;
         const max_owner = 128;
 
         /// One session: its id, the client it belongs to, what CREATE_SESSION
@@ -471,9 +485,20 @@ const Nfs4 = struct {
         };
         const max_slots = 64;
 
-        /// One OPEN the server has granted and not yet seen CLOSEd, what it
-        /// denies others (§9.7), and the client whose session made it.
-        const Open = struct { fh: Export.Fh, gen: u32, access: u32, deny: u32, clientid: u64 };
+        /// One OPEN the server has granted and not yet seen CLOSEd: what it
+        /// denies others (§9.7), the client whose session made it and the
+        /// open-owner it named, and its stateid's seqid, which an upgrade
+        /// (§9.9) moves on.
+        const Open = struct {
+            fh: Export.Fh,
+            gen: u32,
+            access: u32,
+            deny: u32,
+            clientid: u64,
+            owner: [max_owner]u8,
+            owner_len: u8,
+            seqid: u32 = 1,
+        };
         const deny_read: u32 = 1; // OPEN4_SHARE_DENY_READ
         const max_opens = 64;
 
@@ -703,6 +728,18 @@ const Nfs4 = struct {
                     }
                     client.reclaimed = true;
                     log("  RECLAIM_COMPLETE from clientid {x}: its reclaims are over", .{seq.clientid});
+                    s.writeRecord(client.owner[0..client.owner_len]) catch |err| {
+                        log("  RECLAIM_COMPLETE from clientid {x}: record not written ({t}) -> serverfault", .{ seq.clientid, err });
+                        return result(w, op, .serverfault);
+                    };
+                    if (client.recorded and s.inGrace()) {
+                        s.completed += 1;
+                        if (s.completed >= s.reclaimers) {
+                            log("  all {d} of the last instance's clients have finished reclaiming: the grace period ends {d} s early", .{ s.reclaimers, s.grace_end - s.now() });
+                            s.grace_end = s.now();
+                            s.purged = true; // nothing to remove: every record is a client that finished
+                        }
+                    }
                     return result(w, op, .ok);
                 },
                 .destroy_session => {
@@ -744,6 +781,7 @@ const Nfs4 = struct {
                                 return result(w, op, .clientid_busy);
                             }
                             log("  DESTROY_CLIENTID {x}", .{id});
+                            s.removeRecord(c.owner[0..c.owner_len], "DESTROY_CLIENTID");
                             entry.* = null;
                             return result(w, op, .ok);
                         };
@@ -853,6 +891,92 @@ const Nfs4 = struct {
             log("barge.deny removed: the grace period is over and no open denies reads", .{});
         }
 
+        const records_dir = "barge.clients";
+
+        /// A record's name: the owner's MD5 in hex, as nfsd names the
+        /// directories under /var/lib/nfs/v4recovery, so that a 128-byte
+        /// owner fits a file name.
+        fn recordName(owner: []const u8) [32]u8 {
+            var digest: [16]u8 = undefined;
+            std.crypto.hash.Md5.hash(owner, &digest, .{});
+            return std.fmt.bytesToHex(digest, .lower);
+        }
+
+        fn recordPath(buf: *[records_dir.len + 33]u8, owner: []const u8) []const u8 {
+            return std.fmt.bufPrint(buf, records_dir ++ "/{s}", .{recordName(owner)}) catch unreachable;
+        }
+
+        fn hasRecord(s: *Server, owner: []const u8) bool {
+            var buf: [records_dir.len + 33]u8 = undefined;
+            Io.Dir.cwd().access(s.io, recordPath(&buf, owner), .{}) catch return false;
+            return true;
+        }
+
+        /// §8.4.3's record, written when the client sends RECLAIM_COMPLETE,
+        /// as nfsd writes its: from here on, the next instance lets this
+        /// owner reclaim. The file holds the owner, for whoever lists the
+        /// directory; the name is what barge looks up.
+        fn writeRecord(s: *Server, owner: []const u8) !void {
+            var buf: [records_dir.len + 33]u8 = undefined;
+            const path = recordPath(&buf, owner);
+            const file = try Io.Dir.cwd().createFile(s.io, path, .{});
+            defer file.close(s.io);
+            try file.writePositionalAll(s.io, owner, 0);
+            try file.sync(s.io);
+            try s.syncRecords();
+            log("  record {s} written", .{path[records_dir.len + 1 ..]});
+        }
+
+        fn removeRecord(s: *Server, owner: []const u8, why: []const u8) void {
+            var buf: [records_dir.len + 33]u8 = undefined;
+            const path = recordPath(&buf, owner);
+            Io.Dir.cwd().deleteFile(s.io, path) catch |err| switch (err) {
+                error.FileNotFound => return,
+                else => return log("record {s} not removed: {t}", .{ path, err }),
+            };
+            s.syncRecords() catch {};
+            log("  record {s} removed: {s}", .{ path[records_dir.len + 1 ..], why });
+        }
+
+        /// The directory entry is what the next instance finds, so the
+        /// directory is synced after every record written or removed.
+        fn syncRecords(s: *Server) !void {
+            const dir = try Io.Dir.cwd().openDir(s.io, records_dir, .{});
+            defer dir.close(s.io);
+            _ = std.posix.system.fsync(dir.handle);
+        }
+
+        /// Once the grace period is over, the record of every client that has
+        /// not sent RECLAIM_COMPLETE since this start goes: what it held, a
+        /// client may have been granted since, and that is §8.4.3's second
+        /// edge condition. Runs once, in the laundromat, under the lock. The
+        /// names are read before anything is removed, as nfsd reads them.
+        fn purgeRecords(s: *Server) void {
+            if (s.purged or s.inGrace()) return;
+            s.purged = true;
+            var dir = Io.Dir.cwd().openDir(s.io, records_dir, .{ .iterate = true }) catch |err| return log("records not listed: {t}", .{err});
+            defer dir.close(s.io);
+            var names: [max_records][32]u8 = undefined;
+            var n: usize = 0;
+            var it = dir.iterate();
+            while (it.next(s.io) catch null) |entry| {
+                if (entry.name.len != 32 or n == max_records) continue;
+                names[n] = entry.name[0..32].*;
+                n += 1;
+            }
+            var removed: u32 = 0;
+            for (names[0..n]) |name| {
+                const finished = for (&s.clients) |*entry| {
+                    if (entry.*) |*c| if (c.reclaimed and std.mem.eql(u8, &recordName(c.owner[0..c.owner_len]), &name)) break true;
+                } else false;
+                if (finished) continue;
+                dir.deleteFile(s.io, &name) catch continue;
+                removed += 1;
+            }
+            if (removed > 0) s.syncRecords() catch {};
+            log("grace period over: {d} of the last instance's {d} client(s) did not finish reclaiming, their records removed", .{ removed, s.reclaimers });
+        }
+
         /// Seconds on the monotonic clock; what leases are measured against.
         fn now(s: *Server) i64 {
             return Io.Clock.Timestamp.now(s.io, .awake).raw.toSeconds();
@@ -880,6 +1004,7 @@ const Nfs4 = struct {
                 }
                 log("lease of clientid {x} (record {d}) expired after {d} s idle: {d} open(s) released, session {s}", .{ c.clientid, i, idle, opens, if (c.session != null) "dropped" else "none" });
                 s.dropDelegs(c.clientid, "lease expired");
+                s.removeRecord(c.owner[0..c.owner_len], "lease expired");
                 entry.* = null;
                 freed += 1;
             }
@@ -942,6 +1067,8 @@ const Nfs4 = struct {
                 client.session = null;
                 client.renewed = s.now();
                 client.reclaimed = false;
+                client.recorded = s.hasRecord(client.owner[0..client.owner_len]);
+                if (client.recorded) log("    the last instance recorded this owner: it may reclaim", .{});
                 log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
             }
             const clientid = client.clientid;
@@ -1177,7 +1304,7 @@ const Nfs4 = struct {
         /// time, the slot in `opens`, and that slot's generation, so a
         /// stateid from a previous run or a closed open is recognised as such.
         fn writeStateid(s: *Server, w: *Xdr.Writer, slot: usize) !void {
-            try w.word(1); // seqid: the first and only version of this open
+            try w.word(s.opens[slot].?.seqid);
             try w.word(@truncate(s.boot));
             try w.word(@intCast(slot));
             try w.word(s.opens[slot].?.gen);
@@ -1216,12 +1343,23 @@ const Nfs4 = struct {
             return slot;
         }
 
+        /// §8.2.2's rule for the seqid of an open's stateid: zero means the
+        /// current one; an older one is OLD_STATEID, a newer one BAD_STATEID.
+        /// The comparison wraps, as nfsd's does.
+        fn checkSeqid(s: *Server, sid: Stateid, slot: usize) Status {
+            const current = s.opens[slot].?.seqid;
+            if (sid.seqid == 0 or sid.seqid == current) return .ok;
+            const ahead: i32 = @bitCast(sid.seqid -% current);
+            return if (ahead < 0) .old_stateid else .bad_stateid;
+        }
+
         fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, seq: *Sequenced) !Status {
             _ = try r.word(); // seqid: "MAY have any value, and the server MUST ignore" it
             const share_access = try r.word();
             const share_deny = try r.word();
             const owner_clientid = try r.hyper();
             const owner = try r.bytes();
+            if (owner.len > max_owner) return result(w, .open, .resource);
             const opentype = try r.word();
             const start = current.* orelse return result(w, .open, .nofilehandle);
             if (opentype != 0) { // OPEN4_CREATE
@@ -1248,6 +1386,10 @@ const Nfs4 = struct {
                     if (!s.inGrace()) {
                         log("  OPEN claim 1 \"{s}\" after the grace period -> no_grace", .{start.label()});
                         return result(w, .open, .no_grace);
+                    }
+                    if (!client.recorded) {
+                        log("  OPEN claim 1 \"{s}\" from a client the last instance did not record -> reclaim_bad", .{start.label()});
+                        return result(w, .open, .reclaim_bad);
                     }
                     break :blk start;
                 },
@@ -1308,12 +1450,14 @@ const Nfs4 = struct {
                 log("  OPEN \"{s}\" deny {d}: barge.deny not written ({t}) -> serverfault", .{ fh.label(), share_deny, err });
                 return result(w, .open, .serverfault);
             };
-            const slot = s.allocOpen(fh, share_access, share_deny, seq.clientid) orelse {
+            const upgraded = s.upgradeOpen(fh, share_access, share_deny, seq.clientid, owner);
+            const slot = upgraded orelse s.allocOpen(fh, share_access, share_deny, seq.clientid, owner) orelse {
                 log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.label(), max_opens });
                 return result(w, .open, .resource);
             };
             // §18.16.3: the owner's clientid field "MUST be ignored"; the client is the session's
             log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.label(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
+            if (upgraded != null) log("  OPEN \"{s}\": this owner had it open; slot {d} upgraded to seqid {d}", .{ fh.label(), slot, s.opens[slot].?.seqid });
             current.* = fh;
             const deleg = switch (claim) {
                 1 => if (reclaim_deleg == 1) s.grantRecalled(fh, seq) else null,
@@ -1659,12 +1803,28 @@ const Nfs4 = struct {
             }
         }
 
-        fn allocOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64) ?usize {
+        fn allocOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
             for (&s.opens, 0..) |*slot, i| {
                 if (slot.* != null) continue;
-                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .deny = deny, .clientid = clientid };
+                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .deny = deny, .clientid = clientid, .owner = undefined, .owner_len = @intCast(owner.len) };
+                @memcpy(slot.*.?.owner[0..owner.len], owner);
                 s.next_gen += 1;
                 return i;
+            }
+            return null;
+        }
+
+        /// §9.9: an OPEN by an open-owner that has the file open already is
+        /// that open, upgraded: the same `other`, the next seqid, and the union
+        /// of the access and deny bits. One CLOSE ends both.
+        fn upgradeOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
+            for (&s.opens, 0..) |*entry, i| {
+                if (entry.*) |*o| if (o.clientid == clientid and o.fh.eql(&fh) and std.mem.eql(u8, o.owner[0..o.owner_len], owner)) {
+                    o.access |= access;
+                    o.deny |= deny;
+                    o.seqid = if (o.seqid == 0xffff_ffff) 1 else o.seqid + 1; // §8.2.2: after the largest, one
+                    return i;
+                };
             }
             return null;
         }
@@ -1677,6 +1837,11 @@ const Nfs4 = struct {
                 log("  CLOSE \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
                 return result(w, .close, .bad_stateid);
             };
+            const generation = s.checkSeqid(sid, slot);
+            if (generation != .ok) {
+                log("  CLOSE \"{s}\" slot {d} with seqid {d}, not its {d} -> {t}", .{ fh.label(), slot, sid.seqid, s.opens[slot].?.seqid, generation });
+                return result(w, .close, generation);
+            }
             log("  CLOSE \"{s}\" slot {d}", .{ fh.label(), slot });
             s.opens[slot] = null;
             _ = try result(w, .close, .ok);
@@ -1695,8 +1860,14 @@ const Nfs4 = struct {
             const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
             const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
             s.hold();
-            const known = s.lookupOpen(sid, fh, seq.clientid) != null or s.lookupDeleg(sid, fh, seq.clientid) != null;
+            const held = s.lookupOpen(sid, fh, seq.clientid);
+            const known = held != null or s.lookupDeleg(sid, fh, seq.clientid) != null;
+            const generation: Status = if (held) |slot| s.checkSeqid(sid, slot) else .ok;
             s.release();
+            if (generation != .ok) {
+                log("  READ \"{s}\" with seqid {d} of an open that has moved on -> {t}", .{ fh.label(), sid.seqid, generation });
+                return result(w, .read, generation);
+            }
             if (!anonymous and !bypass and !known) {
                 log("  READ \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
                 return result(w, .read, .bad_stateid);
@@ -2265,6 +2436,19 @@ fn denyRecorded(io: Io) !?u32 {
     return std.fmt.parseInt(u32, std.mem.trimEnd(u8, buf[0..n], "\n"), 10) catch 90;
 }
 
+/// The clients the last instance recorded, in barge.clients beside barge.key.
+/// The first start makes the directory.
+fn countRecords(io: Io) !u32 {
+    const cwd = Io.Dir.cwd();
+    cwd.createDir(io, Nfs4.Server.records_dir, .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
+    var dir = try cwd.openDir(io, Nfs4.Server.records_dir, .{ .iterate = true });
+    defer dir.close(io);
+    var it = dir.iterate();
+    var n: u32 = 0;
+    while (try it.next(io)) |_| n += 1;
+    return n;
+}
+
 /// The attributes this server answers, by their numbers in RFC 8881 §5.6/§5.7.
 const Attrs = struct {
     const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 18, 19, 20, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 47, 52, 53, 55, 75 };
@@ -2575,6 +2759,7 @@ fn laundromat(io: Io, server: *Nfs4.Server) void {
         _ = server.expire();
         if (Nfs4.delegations) server.sweepDelegs();
         server.sweepDeny();
+        server.purgeRecords();
         server.release();
     }
 }
@@ -2719,14 +2904,19 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const recorded = try denyRecorded(io);
     server.deny_grace = recorded != null;
     server.deny_recorded = recorded != null;
-    const grace = @max(limits.lease, recorded orelse 0);
+    server.reclaimers = try countRecords(io);
+    server.purged = server.reclaimers == 0;
+    const grace: u32 = if (server.reclaimers == 0) 0 else @max(limits.lease, recorded orelse 0);
     server.grace_end = server.now() + grace;
 
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try listen(addr);
     defer listener.deinit(io);
     log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} s lease, read delegations {s}", .{ addr, export_path, limits.max_request, limits.slots, workers, limits.lease, if (Nfs4.delegations) "on" else "off" });
-    log("grace period {d} s: reclaims, and {s}", .{ grace, if (recorded != null) "no new opens (barge.deny is here)" else "new opens that do not deny reads" });
+    if (server.reclaimers == 0)
+        log("no client from the last instance to wait for: no grace period", .{})
+    else
+        log("grace period {d} s for the last instance's {d} client(s): reclaims, and {s}", .{ grace, server.reclaimers, if (recorded != null) "no new opens (barge.deny is here)" else "new opens that do not deny reads" });
     var connections: Io.Group = .init;
     try connections.concurrent(io, laundromat, .{ io, &server });
     if (Nfs4.delegations) try connections.concurrent(io, recaller, .{ &server, signals });

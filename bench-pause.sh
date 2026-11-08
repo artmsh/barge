@@ -3,8 +3,8 @@
 set -e
 lease=$1; pause=$2
 scp -q pause-reader.py pc:/tmp/pause-reader.py
-pid=$(ssh nas "sync; echo 3 > /proc/sys/vm/drop_caches; cd /opt/tmp && nohup ./barge7 20490 /mnt/HD/HD_a2/Public/barge-bench 1 64 $lease > barge7.log 2>&1 & echo \$!")
+pid=$(ssh nas-root "sync; echo 3 > /proc/sys/vm/drop_caches; cd /opt/tmp && nohup ./barge7 20490 /mnt/HD/HD_a2/Public/barge-bench 1 64 $lease > barge7.log 2>&1 & echo \$!")
 sleep 1.5
 ssh pc "sudo mkdir -p /mnt/barge && sudo mount -t nfs -o vers=4.1,port=20490,rsize=1048576,wsize=1048576 192.168.88.22:/ /mnt/barge && python3 /tmp/pause-reader.py /mnt/barge/big256.bin $pause; sudo umount /mnt/barge"
 sleep 0.5
-ssh nas "cd /opt/tmp; grep -n 'expired\|badsession\|stale_clientid\|EXCHANGE_ID verifier\|CREATE_SESSION clientid\|DESTROY\|OPEN \|RECLAIM\|bad_stateid\|no_grace' barge7.log | grep -v 'asked\|granted'; echo; grep -c 'READ \"' barge7.log; kill $pid; md5sum /mnt/HD/HD_a2/Public/barge-bench/big256.bin"
+ssh nas-root "cd /opt/tmp; grep -n 'expired\|badsession\|stale_clientid\|EXCHANGE_ID verifier\|CREATE_SESSION clientid\|DESTROY\|OPEN \|RECLAIM\|bad_stateid\|no_grace' barge7.log | grep -v 'asked\|granted'; echo; grep -c 'READ \"' barge7.log; kill $pid; md5sum /mnt/HD/HD_a2/Public/barge-bench/big256.bin"
