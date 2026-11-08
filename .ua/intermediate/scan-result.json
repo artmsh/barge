@@ -1,6 +1,6 @@
 {
   "name": "barge",
-  "description": "A single-file NFSv4.1/4.2 server in Zig (src/main.zig): XDR and ONC RPC over TCP without rpcbind, sessions with a slot reply cache, read delegations recalled over the backchannel, leases, restart grace with client records, kernel file handles, NFSv4.2 Server Side Copy; plus the tutorial's Python protocol probes and shell measurement scripts.",
+  "description": "A small NFSv4.1/4.2 server in Zig 0.17.1 built part by part for the nas-nfs-server-zig tutorial: XDR and ONC RPC over TCP without rpcbind, sessions with a slot reply cache, read delegations recalled over the backchannel, leases, restart grace with client records, kernel file handles and NFSv4.2 Server Side Copy, split into transport/xdr/rpc/export modules and src/nfs/ protocol, state and operation modules; plus tutorial experiment and protocol-probe tools grouped by topic.",
   "languages": [
     "json",
     "markdown",
@@ -19,44 +19,8 @@
     {
       "path": "README.md",
       "language": "markdown",
-      "sizeLines": 53,
+      "sizeLines": 71,
       "fileCategory": "docs"
-    },
-    {
-      "path": "bench-opens.sh",
-      "language": "shell",
-      "sizeLines": 14,
-      "fileCategory": "script"
-    },
-    {
-      "path": "bench-pause.sh",
-      "language": "shell",
-      "sizeLines": 10,
-      "fileCategory": "script"
-    },
-    {
-      "path": "bench-recall.sh",
-      "language": "shell",
-      "sizeLines": 15,
-      "fileCategory": "script"
-    },
-    {
-      "path": "bench-replace.sh",
-      "language": "shell",
-      "sizeLines": 25,
-      "fileCategory": "script"
-    },
-    {
-      "path": "bench-two.sh",
-      "language": "shell",
-      "sizeLines": 24,
-      "fileCategory": "script"
-    },
-    {
-      "path": "bench.sh",
-      "language": "shell",
-      "sizeLines": 24,
-      "fileCategory": "script"
     },
     {
       "path": "build.zig",
@@ -65,232 +29,486 @@
       "fileCategory": "code"
     },
     {
-      "path": "deny.sh",
-      "language": "shell",
-      "sizeLines": 14,
-      "fileCategory": "script"
-    },
-    {
-      "path": "edge.sh",
-      "language": "shell",
-      "sizeLines": 22,
-      "fileCategory": "script"
-    },
-    {
-      "path": "folder.sh",
-      "language": "shell",
-      "sizeLines": 13,
-      "fileCategory": "script"
-    },
-    {
-      "path": "grace.sh",
-      "language": "shell",
-      "sizeLines": 16,
-      "fileCategory": "script"
-    },
-    {
-      "path": "hardlink.sh",
-      "language": "shell",
-      "sizeLines": 13,
-      "fileCategory": "script"
-    },
-    {
-      "path": "lease.py",
-      "language": "python",
-      "sizeLines": 126,
+      "path": "src/export.zig",
+      "language": "zig",
+      "sizeLines": 460,
       "fileCategory": "code"
     },
     {
-      "path": "nonroot.sh",
-      "language": "shell",
-      "sizeLines": 10,
-      "fileCategory": "script"
-    },
-    {
-      "path": "pause-reader.py",
-      "language": "python",
-      "sizeLines": 17,
-      "fileCategory": "code"
-    },
-    {
-      "path": "reader.py",
-      "language": "python",
-      "sizeLines": 21,
-      "fileCategory": "code"
-    },
-    {
-      "path": "reboot.sh",
-      "language": "shell",
-      "sizeLines": 27,
-      "fileCategory": "script"
-    },
-    {
-      "path": "reclaim.py",
-      "language": "python",
-      "sizeLines": 148,
-      "fileCategory": "code"
-    },
-    {
-      "path": "records.py",
-      "language": "python",
-      "sizeLines": 186,
-      "fileCategory": "code"
-    },
-    {
-      "path": "replay.py",
-      "language": "python",
-      "sizeLines": 114,
-      "fileCategory": "code"
-    },
-    {
-      "path": "restart.sh",
-      "language": "shell",
-      "sizeLines": 20,
-      "fileCategory": "script"
-    },
-    {
-      "path": "sessions.py",
-      "language": "python",
-      "sizeLines": 114,
-      "fileCategory": "code"
-    },
-    {
-      "path": "sfprobe.py",
-      "language": "python",
-      "sizeLines": 20,
+      "path": "src/log.zig",
+      "language": "zig",
+      "sizeLines": 9,
       "fileCategory": "code"
     },
     {
       "path": "src/main.zig",
       "language": "zig",
-      "sizeLines": 3897,
+      "sizeLines": 91,
       "fileCategory": "code"
     },
     {
-      "path": "sscopy.sh",
+      "path": "src/nfs/attributes.zig",
+      "language": "zig",
+      "sizeLines": 145,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/nfs/background.zig",
+      "language": "zig",
+      "sizeLines": 67,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/nfs/clients.zig",
+      "language": "zig",
+      "sizeLines": 438,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/nfs/compound.zig",
+      "language": "zig",
+      "sizeLines": 332,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/nfs/delegations.zig",
+      "language": "zig",
+      "sizeLines": 357,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/nfs/files.zig",
+      "language": "zig",
+      "sizeLines": 391,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/nfs/opens.zig",
+      "language": "zig",
+      "sizeLines": 334,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/nfs/protocol.zig",
+      "language": "zig",
+      "sizeLines": 212,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/nfs/recovery.zig",
+      "language": "zig",
+      "sizeLines": 165,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/nfs/server.zig",
+      "language": "zig",
+      "sizeLines": 284,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/rpc.zig",
+      "language": "zig",
+      "sizeLines": 104,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/tests.zig",
+      "language": "zig",
+      "sizeLines": 598,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/transport.zig",
+      "language": "zig",
+      "sizeLines": 302,
+      "fileCategory": "code"
+    },
+    {
+      "path": "src/xdr.zig",
+      "language": "zig",
+      "sizeLines": 102,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/README.md",
+      "language": "markdown",
+      "sizeLines": 41,
+      "fileCategory": "docs"
+    },
+    {
+      "path": "tools/benchmarks/bench-two.sh",
       "language": "shell",
-      "sizeLines": 25,
+      "sizeLines": 24,
       "fileCategory": "script"
     },
     {
-      "path": "tools/bench_streams.sh",
+      "path": "tools/benchmarks/bench.sh",
+      "language": "shell",
+      "sizeLines": 24,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/benchmarks/bench_streams.sh",
       "language": "shell",
       "sizeLines": 26,
       "fileCategory": "script"
     },
     {
-      "path": "tools/hardlink_fh.py",
-      "language": "python",
-      "sizeLines": 37,
-      "fileCategory": "code"
-    },
-    {
-      "path": "tools/read_counts.sh",
+      "path": "tools/benchmarks/read_counts.sh",
       "language": "shell",
       "sizeLines": 36,
       "fileCategory": "script"
     },
     {
-      "path": "tools/readdir_verifier.py",
-      "language": "python",
-      "sizeLines": 91,
-      "fileCategory": "code"
-    },
-    {
-      "path": "tools/readlink.py",
-      "language": "python",
-      "sizeLines": 47,
-      "fileCategory": "code"
-    },
-    {
-      "path": "tools/sfprobe.py",
+      "path": "tools/benchmarks/sfprobe.py",
       "language": "python",
       "sizeLines": 43,
       "fileCategory": "code"
     },
     {
-      "path": "tools/too_many_ops.py",
+      "path": "tools/benchmarks/sfprobe_basic.py",
       "language": "python",
-      "sizeLines": 56,
+      "sizeLines": 20,
       "fileCategory": "code"
     },
     {
-      "path": "tools/two_sequence.py",
-      "language": "python",
-      "sizeLines": 149,
-      "fileCategory": "code"
+      "path": "tools/delegations/bench-opens.sh",
+      "language": "shell",
+      "sizeLines": 14,
+      "fileCategory": "script"
     },
     {
-      "path": "tw.sh",
+      "path": "tools/delegations/bench-recall.sh",
+      "language": "shell",
+      "sizeLines": 15,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/delegations/bench-replace.sh",
+      "language": "shell",
+      "sizeLines": 25,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/delegations/folder.sh",
       "language": "shell",
       "sizeLines": 13,
       "fileCategory": "script"
     },
     {
-      "path": "vread.py",
+      "path": "tools/delegations/hardlink.sh",
+      "language": "shell",
+      "sizeLines": 13,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/delegations/nonroot.sh",
+      "language": "shell",
+      "sizeLines": 10,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/delegations/reader.py",
+      "language": "python",
+      "sizeLines": 21,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/leases/bench-courtesy.sh",
+      "language": "shell",
+      "sizeLines": 21,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/leases/bench-pause.sh",
+      "language": "shell",
+      "sizeLines": 11,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/leases/courtesy.py",
+      "language": "python",
+      "sizeLines": 148,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/leases/lease.py",
+      "language": "python",
+      "sizeLines": 126,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/leases/pause-reader.py",
+      "language": "python",
+      "sizeLines": 17,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/protocol/hardlink_fh.py",
+      "language": "python",
+      "sizeLines": 37,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/protocol/readdir_verifier.py",
+      "language": "python",
+      "sizeLines": 91,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/protocol/readlink.py",
+      "language": "python",
+      "sizeLines": 47,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/protocol/replay.py",
+      "language": "python",
+      "sizeLines": 114,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/protocol/sessions.py",
+      "language": "python",
+      "sizeLines": 147,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/protocol/too_many_ops.py",
+      "language": "python",
+      "sizeLines": 56,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/protocol/two_sequence.py",
+      "language": "python",
+      "sizeLines": 149,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/recovery/deny.sh",
+      "language": "shell",
+      "sizeLines": 15,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/recovery/edge.sh",
+      "language": "shell",
+      "sizeLines": 23,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/recovery/grace.sh",
+      "language": "shell",
+      "sizeLines": 17,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/recovery/reboot.sh",
+      "language": "shell",
+      "sizeLines": 28,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/recovery/reclaim.py",
+      "language": "python",
+      "sizeLines": 148,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/recovery/records.py",
+      "language": "python",
+      "sizeLines": 186,
+      "fileCategory": "code"
+    },
+    {
+      "path": "tools/recovery/restart.sh",
+      "language": "shell",
+      "sizeLines": 20,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/transport/tw.sh",
+      "language": "shell",
+      "sizeLines": 13,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/vnfs/sscopy.sh",
+      "language": "shell",
+      "sizeLines": 26,
+      "fileCategory": "script"
+    },
+    {
+      "path": "tools/vnfs/vread.py",
       "language": "python",
       "sizeLines": 301,
       "fileCategory": "code"
     },
     {
-      "path": "vread.sh",
+      "path": "tools/vnfs/vread.sh",
       "language": "shell",
-      "sizeLines": 16,
+      "sizeLines": 17,
       "fileCategory": "script"
     }
   ],
-  "totalFiles": 38,
+  "totalFiles": 57,
   "filteredByIgnore": 0,
   "estimatedComplexity": "moderate",
   "importMap": {
     ".claude/settings.json": [],
     "README.md": [],
-    "bench-opens.sh": [],
-    "bench-pause.sh": [],
-    "bench-recall.sh": [],
-    "bench-replace.sh": [],
-    "bench-two.sh": [],
-    "bench.sh": [],
     "build.zig": [],
-    "deny.sh": [],
-    "edge.sh": [],
-    "folder.sh": [],
-    "grace.sh": [],
-    "hardlink.sh": [],
-    "lease.py": [],
-    "nonroot.sh": [],
-    "pause-reader.py": [],
-    "reader.py": [],
-    "reboot.sh": [],
-    "reclaim.py": [],
-    "records.py": [],
-    "replay.py": [],
-    "restart.sh": [],
-    "sessions.py": [],
-    "sfprobe.py": [],
-    "src/main.zig": [],
-    "sscopy.sh": [],
-    "tools/bench_streams.sh": [],
-    "tools/hardlink_fh.py": [
-      "tools/readdir_verifier.py",
-      "tools/two_sequence.py"
+    "src/export.zig": [],
+    "src/log.zig": [],
+    "src/main.zig": [
+      "src/export.zig",
+      "src/log.zig",
+      "src/nfs/background.zig",
+      "src/nfs/protocol.zig",
+      "src/nfs/recovery.zig",
+      "src/transport.zig"
     ],
-    "tools/read_counts.sh": [],
-    "tools/readdir_verifier.py": [
-      "tools/two_sequence.py"
+    "src/nfs/attributes.zig": [
+      "src/export.zig",
+      "src/nfs/protocol.zig",
+      "src/xdr.zig"
     ],
-    "tools/readlink.py": [
-      "tools/readdir_verifier.py",
-      "tools/two_sequence.py"
+    "src/nfs/background.zig": [
+      "src/log.zig",
+      "src/nfs/protocol.zig"
     ],
-    "tools/sfprobe.py": [],
-    "tools/too_many_ops.py": [
-      "tools/two_sequence.py"
+    "src/nfs/clients.zig": [
+      "src/log.zig",
+      "src/nfs/compound.zig",
+      "src/nfs/protocol.zig",
+      "src/nfs/server.zig",
+      "src/rpc.zig",
+      "src/transport.zig",
+      "src/xdr.zig"
     ],
-    "tools/two_sequence.py": [],
-    "tw.sh": [],
-    "vread.py": [],
-    "vread.sh": []
+    "src/nfs/compound.zig": [
+      "src/export.zig",
+      "src/log.zig",
+      "src/nfs/protocol.zig",
+      "src/nfs/server.zig",
+      "src/rpc.zig",
+      "src/transport.zig",
+      "src/xdr.zig"
+    ],
+    "src/nfs/delegations.zig": [
+      "src/export.zig",
+      "src/log.zig",
+      "src/nfs/compound.zig",
+      "src/nfs/opens.zig",
+      "src/nfs/protocol.zig",
+      "src/nfs/server.zig",
+      "src/rpc.zig",
+      "src/transport.zig",
+      "src/xdr.zig"
+    ],
+    "src/nfs/files.zig": [
+      "src/export.zig",
+      "src/log.zig",
+      "src/nfs/attributes.zig",
+      "src/nfs/compound.zig",
+      "src/nfs/opens.zig",
+      "src/nfs/protocol.zig",
+      "src/nfs/server.zig",
+      "src/xdr.zig"
+    ],
+    "src/nfs/opens.zig": [
+      "src/export.zig",
+      "src/log.zig",
+      "src/nfs/compound.zig",
+      "src/nfs/protocol.zig",
+      "src/nfs/server.zig",
+      "src/xdr.zig"
+    ],
+    "src/nfs/protocol.zig": [
+      "src/nfs/server.zig",
+      "src/xdr.zig"
+    ],
+    "src/nfs/recovery.zig": [
+      "src/log.zig",
+      "src/nfs/server.zig"
+    ],
+    "src/nfs/server.zig": [
+      "src/export.zig",
+      "src/nfs/clients.zig",
+      "src/nfs/compound.zig",
+      "src/nfs/delegations.zig",
+      "src/nfs/files.zig",
+      "src/nfs/opens.zig",
+      "src/nfs/protocol.zig",
+      "src/nfs/recovery.zig",
+      "src/transport.zig"
+    ],
+    "src/rpc.zig": [
+      "src/xdr.zig"
+    ],
+    "src/tests.zig": [
+      "src/export.zig",
+      "src/nfs/protocol.zig",
+      "src/rpc.zig",
+      "src/transport.zig",
+      "src/xdr.zig"
+    ],
+    "src/transport.zig": [
+      "src/log.zig",
+      "src/nfs/protocol.zig",
+      "src/rpc.zig",
+      "src/xdr.zig"
+    ],
+    "src/xdr.zig": [],
+    "tools/README.md": [],
+    "tools/benchmarks/bench-two.sh": [],
+    "tools/benchmarks/bench.sh": [],
+    "tools/benchmarks/bench_streams.sh": [],
+    "tools/benchmarks/read_counts.sh": [],
+    "tools/benchmarks/sfprobe.py": [],
+    "tools/benchmarks/sfprobe_basic.py": [],
+    "tools/delegations/bench-opens.sh": [],
+    "tools/delegations/bench-recall.sh": [],
+    "tools/delegations/bench-replace.sh": [],
+    "tools/delegations/folder.sh": [],
+    "tools/delegations/hardlink.sh": [],
+    "tools/delegations/nonroot.sh": [],
+    "tools/delegations/reader.py": [],
+    "tools/leases/bench-courtesy.sh": [],
+    "tools/leases/bench-pause.sh": [],
+    "tools/leases/courtesy.py": [],
+    "tools/leases/lease.py": [],
+    "tools/leases/pause-reader.py": [],
+    "tools/protocol/hardlink_fh.py": [
+      "tools/protocol/readdir_verifier.py",
+      "tools/protocol/two_sequence.py"
+    ],
+    "tools/protocol/readdir_verifier.py": [
+      "tools/protocol/two_sequence.py"
+    ],
+    "tools/protocol/readlink.py": [
+      "tools/protocol/readdir_verifier.py",
+      "tools/protocol/two_sequence.py"
+    ],
+    "tools/protocol/replay.py": [],
+    "tools/protocol/sessions.py": [],
+    "tools/protocol/too_many_ops.py": [
+      "tools/protocol/two_sequence.py"
+    ],
+    "tools/protocol/two_sequence.py": [],
+    "tools/recovery/deny.sh": [],
+    "tools/recovery/edge.sh": [],
+    "tools/recovery/grace.sh": [],
+    "tools/recovery/reboot.sh": [],
+    "tools/recovery/reclaim.py": [],
+    "tools/recovery/records.py": [],
+    "tools/recovery/restart.sh": [],
+    "tools/transport/tw.sh": [],
+    "tools/vnfs/sscopy.sh": [],
+    "tools/vnfs/vread.py": [],
+    "tools/vnfs/vread.sh": []
   },
-  "contentDigest": "21209febfab755020e76e12ed03c8723489a6b40a4648744508306d27905bdd8"
+  "contentDigest": "71bdc620463b1241bafb1b07020774695d3d597ede43297b433700f2ca9719ea"
 }
