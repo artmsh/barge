@@ -286,6 +286,7 @@ const Nfs4 = struct {
         inval = 22,
         rofs = 30,
         nametoolong = 63,
+        stale = 70,
         badhandle = 10001,
         bad_cookie = 10003,
         notsupp = 10004,
@@ -396,6 +397,8 @@ const Nfs4 = struct {
         delegs: [max_delegs]?Deleg = @splat(null),
         next_gen: u32 = 1,
         next_cb_xid: u32 = 0x6200_0000,
+        /// The inotify instance that watches every delegated inode.
+        notify: i32 = -1,
         mutex: Io.Mutex = .init,
 
         /// One client the server knows: the owner it named in EXCHANGE_ID,
@@ -469,6 +472,15 @@ const Nfs4 = struct {
             file: Io.File,
             state: enum { held, breaking, recalled } = .held,
             since: i64 = 0,
+            /// The inotify watch on the file's inode, shared with every other
+            /// delegation on the same inode, and the inode's change time when
+            /// the delegation was granted.
+            watch: i32 = -1,
+            ctime: Export.Stat.Time = .{ .sec = 0, .nsec = 0 },
+            /// The inode number in the client's handle, for CB_RECALL.
+            ino: u64 = 0,
+            /// What started the recall, for the DELEGRETURN log line.
+            why: []const u8 = "",
         };
         const max_delegs = 64;
 
@@ -585,18 +597,32 @@ const Nfs4 = struct {
                 },
                 .putfh => {
                     const raw = try r.bytes();
-                    const fh = Export.Fh.decode(raw) orelse {
+                    const handle = Export.Fh.decode(raw) orelse {
                         log("  PUTFH {d} bytes -> badhandle", .{raw.len});
                         return result(w, op, .badhandle);
                     };
+                    const fh = handle.fh;
+                    // a handle whose path names nothing now, or another inode,
+                    // is dead: NFS4ERR_STALE, what kernel nfsd answers for a
+                    // deleted inode, and the client looks the name up again
+                    const st = s.export_dir.stat(s.io, fh) catch |err| {
+                        log("  PUTFH \"{s}\" -> stale ({t})", .{ fh.path(), err });
+                        return result(w, op, .stale);
+                    };
+                    if (@as(u32, @truncate(st.ino)) != handle.ino) {
+                        log("  PUTFH \"{s}\" inode {d}, the name is inode {d} now -> stale", .{ fh.path(), handle.ino, st.ino });
+                        return result(w, op, .stale);
+                    }
                     log("  PUTFH \"{s}\"", .{fh.path()});
                     current.* = fh;
                     return result(w, op, .ok);
                 },
                 .getfh => {
                     const fh = current.* orelse return result(w, op, .nofilehandle);
+                    const st = s.export_dir.stat(s.io, fh) catch return result(w, op, .stale);
+                    var wire: [Export.Fh.wire_len]u8 = undefined;
                     _ = try result(w, op, .ok);
-                    try w.bytes(fh.path());
+                    try w.bytes(fh.encode(st.ino, &wire));
                     return .ok;
                 },
                 .lookup => {
@@ -1196,13 +1222,14 @@ const Nfs4 = struct {
             const client = s.findClient(seq.clientid) orelse return null;
             const back = &(client.session orelse return null).back;
             if (back.conn == null) return null;
+            const st = s.export_dir.stat(s.io, fh) catch return null;
             var free: ?usize = null;
             for (&s.delegs, 0..) |*entry, i| {
                 const d = &(entry.* orelse {
                     if (free == null) free = i;
                     continue;
                 });
-                if (std.mem.eql(u8, d.fh.path(), fh.path())) {
+                if (std.mem.eql(u8, d.fh.path(), fh.path()) and d.ino == st.ino) {
                     if (d.clientid == seq.clientid and d.state == .held) return i;
                     if (d.state != .held) return null; // a recall is under way; no new delegations until it is done
                 }
@@ -1214,7 +1241,14 @@ const Nfs4 = struct {
                 file.close(s.io);
                 return null;
             }
-            s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file };
+            const inode = inodeOf(file);
+            const watch = s.watchInode(file);
+            if (inode == null or watch == null) {
+                log("  OPEN \"{s}\": no inotify watch on the file -> no delegation", .{fh.path()});
+                file.close(s.io);
+                return null;
+            }
+            s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .watch = watch.?, .ctime = inode.?.ctime, .ino = inode.?.ino };
             s.next_gen += 1;
             log("  OPEN \"{s}\": read delegation {d} for clientid {x}", .{ fh.path(), i, seq.clientid });
             return i;
@@ -1230,11 +1264,42 @@ const Nfs4 = struct {
             return linux.errno(linux.fcntl(file.handle, linux.F.SETLEASE, linux.F.RDLCK)) == .SUCCESS;
         }
 
+        /// An inotify watch on the inode `file` holds, through its
+        /// /proc/self/fd link, so the watch is on the inode barge has open and
+        /// not on whatever the path names by the time the call runs. Two
+        /// descriptors on one inode get the same watch descriptor back.
+        fn watchInode(s: *Server, file: Io.File) ?i32 {
+            const linux = std.os.linux;
+            var buf: [32]u8 = undefined;
+            const path = std.mem.printSentinel(&buf, "/proc/self/fd/{d}", .{file.handle}, 0) catch return null;
+            const rc = linux.inotify_add_watch(s.notify, path, linux.IN.ATTRIB | linux.IN.MOVE_SELF);
+            if (linux.errno(rc) != .SUCCESS) return null;
+            return @intCast(rc);
+        }
+
+        /// The number and change time of the inode `file` holds: fstatat64
+        /// with AT_EMPTY_PATH, the same syscall and record as Export.stat.
+        fn inodeOf(file: Io.File) ?struct { ino: u64, ctime: Export.Stat.Time } {
+            var st: Export.Raw = undefined;
+            const rc = if (builtin.os.tag == .linux)
+                std.os.linux.syscall4(.fstatat64, @as(usize, @bitCast(@as(isize, file.handle))), @intFromPtr(""), @intFromPtr(&st), 0x1000) // AT_EMPTY_PATH
+            else
+                unreachable;
+            if (std.os.linux.errno(rc) != .SUCCESS) return null;
+            return .{ .ino = st.ino, .ctime = .{ .sec = st.ctime, .nsec = st.ctime_nsec } };
+        }
+
         /// Give up delegation `i`: closing the descriptor ends the lease, and
         /// the writer the kernel was holding up goes ahead.
         fn freeDeleg(s: *Server, i: usize) void {
-            s.delegs[i].?.file.close(s.io);
+            const d = s.delegs[i].?;
+            d.file.close(s.io);
             s.delegs[i] = null;
+            if (!delegations) return;
+            // closing the descriptor does not remove the watch, and another
+            // delegation on the same inode may still need it
+            for (s.delegs) |entry| if (entry) |other| if (other.watch == d.watch) return;
+            _ = std.os.linux.inotify_rm_watch(s.notify, d.watch);
         }
 
         /// A client that is gone takes its delegations with it (§10.2).
@@ -1257,7 +1322,7 @@ const Nfs4 = struct {
             const d = s.delegs[i].?;
             switch (d.state) {
                 .held => log("  DELEGRETURN \"{s}\" delegation {d}, not recalled", .{ fh.path(), i }),
-                else => log("  DELEGRETURN \"{s}\" delegation {d}, {d} ms after the kernel broke the lease", .{ fh.path(), i, s.millis() - d.since }),
+                else => log("  DELEGRETURN \"{s}\" delegation {d}, {d} ms after {s}", .{ fh.path(), i, s.millis() - d.since, d.why }),
             }
             s.freeDeleg(i);
             return result(w, .delegreturn, .ok);
@@ -1276,9 +1341,26 @@ const Nfs4 = struct {
                 if (d.file.handle != fd or d.state != .held) continue;
                 d.state = .breaking;
                 d.since = s.millis();
+                d.why = "the kernel broke the lease";
                 log("lease on \"{s}\" broken: someone opened it for writing; recalling delegation {d}", .{ d.fh.path(), i });
                 s.sendRecalls(d.clientid);
                 return;
+            }
+        }
+
+        /// The inode behind watch `wd` changed in a way no lease sees: it was
+        /// renamed, or its link count, mode or times moved, which is also how
+        /// a rename over it and an unlink of it look from the old inode.
+        /// Every delegation on that inode is recalled. Called under the lock.
+        fn fileChanged(s: *Server, wd: i32, what: []const u8) void {
+            for (&s.delegs, 0..) |*entry, i| {
+                const d = &(entry.* orelse continue);
+                if (d.watch != wd or d.state != .held) continue;
+                d.state = .breaking;
+                d.since = s.millis();
+                d.why = "the file changed";
+                log("\"{s}\" {s}; recalling delegation {d}", .{ d.fh.path(), what, i });
+                s.sendRecalls(d.clientid);
             }
         }
 
@@ -1322,7 +1404,8 @@ const Nfs4 = struct {
             try w.word(cb_recall);
             try s.writeDelegStateid(&w, i);
             try w.word(0); // truncate: false
-            try w.bytes(d.fh.path());
+            var wire: [Export.Fh.wire_len]u8 = undefined;
+            try w.bytes(d.fh.encode(d.ino, &wire));
             conn.write_mutex.lockUncancelable(s.io);
             defer conn.write_mutex.unlock(s.io);
             try Rpc.writeRecord(&conn.writer.interface, w.written());
@@ -1365,6 +1448,7 @@ const Nfs4 = struct {
             var r: Xdr.Reader = .{ .buf = record };
             const xid = r.word() catch 0;
             _ = r.word() catch 0; // REPLY
+            var heard = false;
             if (r.word() catch 1 != @intFromEnum(Rpc.ReplyStat.accepted)) {
                 const why = r.word() catch 0; // reject_stat
                 const auth = r.word() catch 0; // auth_stat, for AUTH_ERROR
@@ -1375,20 +1459,47 @@ const Nfs4 = struct {
                 const accept = r.word() catch 1;
                 const status = if (accept == 0) r.word() catch 0 else 0;
                 log("callback reply xid {x}: accept_stat {d}, CB_COMPOUND status {d}", .{ xid, accept, status });
+                // 0: the client is returning it; NFS4ERR_BADHANDLE: it holds no
+                // delegation on that handle any more (nfs4_callback_recall)
+                heard = accept == 0 and (status == 0 or status == @intFromEnum(Status.badhandle));
             }
             for (&s.clients) |*entry| {
                 const c = &(entry.* orelse continue);
                 const session = &(c.session orelse continue);
                 if (session.back.conn != conn) continue;
                 session.back.busy = false;
+                if (heard) s.releaseNameless(c.clientid);
                 s.sendRecalls(c.clientid);
+            }
+        }
+
+        /// A recalled delegation whose handle no longer resolves cannot come
+        /// back: the client returns a delegation with PUTFH of its handle,
+        /// GETATTR and DELEGRETURN, and PUTFH answers NFS4ERR_STALE when the
+        /// name is gone (unlinked, renamed away) or names another inode
+        /// (renamed over), so DELEGRETURN never runs. The client has answered
+        /// the recall, so barge lets go now.
+        fn releaseNameless(s: *Server, clientid: u64) void {
+            for (&s.delegs, 0..) |*entry, i| {
+                const d = entry.* orelse continue;
+                if (d.clientid != clientid or d.state != .recalled) continue;
+                const st = s.export_dir.stat(s.io, d.fh) catch {
+                    log("  delegation {d} on \"{s}\" released, {d} ms after {s}: the name is gone, so the client cannot return it", .{ i, d.fh.path(), s.millis() - d.since, d.why });
+                    s.freeDeleg(i);
+                    continue;
+                };
+                if (st.ino != d.ino) {
+                    log("  delegation {d} on \"{s}\" released, {d} ms after {s}: the name is another inode now, so the client cannot return it", .{ i, d.fh.path(), s.millis() - d.since, d.why });
+                    s.freeDeleg(i);
+                }
             }
         }
 
         /// The laundromat's other job. A lease the kernel is breaking whose
         /// signal never arrived (the real-time queue has a limit) is recalled
-        /// now; a recall unanswered for a whole lease is revoked (§10.4.5).
-        /// Called under the lock.
+        /// now, and so is a file whose change time moved without an inotify
+        /// event (the event queue has a limit too); a recall unanswered for a
+        /// whole lease is revoked (§10.4.5). Called under the lock.
         fn sweepDelegs(s: *Server) void {
             const linux = std.os.linux;
             const t = s.millis();
@@ -1396,7 +1507,11 @@ const Nfs4 = struct {
                 const d = entry.* orelse continue;
                 if (d.state == .held) {
                     // F_GETLEASE answers F_UNLCK for a lease that is being broken
-                    if (linux.fcntl(d.file.handle, linux.F.GETLEASE, 0) == linux.F.UNLCK) s.leaseBroken(d.file.handle);
+                    if (linux.fcntl(d.file.handle, linux.F.GETLEASE, 0) == linux.F.UNLCK) {
+                        s.leaseBroken(d.file.handle);
+                    } else if (inodeOf(d.file)) |current| {
+                        if (current.ctime.sec != d.ctime.sec or current.ctime.nsec != d.ctime.nsec) s.fileChanged(d.watch, "changed, seen by the sweep");
+                    }
                     continue;
                 }
                 if (t - d.since <= @as(i64, s.limits.lease) * 1000) continue;
@@ -1600,14 +1715,17 @@ const Export = struct {
         buf: [max_len]u8 = undefined,
         len: u8 = 0,
 
-        const max_len = 128; // NFS4_FHSIZE
+        /// The path's share of NFS4_FHSIZE, 128: the last 4 bytes of a
+        /// handle on the wire are an inode number.
+        const max_len = 124;
+        const wire_len = max_len + 4;
         const root: Fh = blk: {
             var fh: Fh = .{ .len = 1 };
             fh.buf[0] = '/';
             break :blk fh;
         };
 
-        /// The handle as sent on the wire: "/" for the root, "/a/b" below it.
+        /// The path: "/" for the root, "/a/b" below it.
         fn path(fh: *const Fh) []const u8 {
             return fh.buf[0..fh.len];
         }
@@ -1616,16 +1734,29 @@ const Export = struct {
         fn relative(fh: *const Fh) []const u8 {
             return if (fh.len == 1) "." else fh.buf[1..fh.len];
         }
-        fn decode(raw: []const u8) ?Fh {
-            if (raw.len == 0 or raw.len > max_len or raw[0] != '/') return null;
-            if (raw.len > 1) {
-                if (raw[raw.len - 1] == '/') return null;
-                var it = std.mem.splitScalar(u8, raw[1..], '/');
+        /// The handle as sent on the wire: the path, then the low 32 bits of
+        /// the inode number the path names, little-endian. ext4's inode
+        /// numbers are 32-bit, so on the NAS that is all of it.
+        fn encode(fh: *const Fh, ino: u64, out: *[wire_len]u8) []const u8 {
+            @memcpy(out[0..fh.len], fh.path());
+            std.mem.writeInt(u32, out[fh.len..][0..4], @truncate(ino), .little);
+            return out[0 .. fh.len + 4];
+        }
+
+        /// A handle from the wire: the path, checked as before, and the inode
+        /// number PUTFH compares with what the path names now.
+        fn decode(raw: []const u8) ?struct { fh: Fh, ino: u32 } {
+            if (raw.len < 5 or raw.len > wire_len) return null;
+            const text = raw[0 .. raw.len - 4];
+            if (text[0] != '/') return null;
+            if (text.len > 1) {
+                if (text[text.len - 1] == '/') return null;
+                var it = std.mem.splitScalar(u8, text[1..], '/');
                 while (it.next()) |part| if (!validName(part)) return null;
             }
-            var fh: Fh = .{ .len = @intCast(raw.len) };
-            @memcpy(fh.buf[0..raw.len], raw);
-            return fh;
+            var fh: Fh = .{ .len = @intCast(text.len) };
+            @memcpy(fh.buf[0..text.len], text);
+            return .{ .fh = fh, .ino = std.mem.readInt(u32, raw[raw.len - 4 ..][0..4], .little) };
         }
 
         fn child(dir: Fh, name: []const u8) error{ BadName, NameTooLong }!Fh {
@@ -1887,7 +2018,10 @@ const Attrs = struct {
             16 => try v.word(0), // case_insensitive
             17 => try v.word(1), // case_preserving
             18 => try v.word(1), // chown_restricted
-            19 => try v.bytes(fh.path()), // filehandle
+            19 => { // filehandle
+                var wire: [Export.Fh.wire_len]u8 = undefined;
+                try v.bytes(fh.encode(st.ino, &wire));
+            },
             20 => try v.hyper(st.ino), // fileid
             25 => try v.word(0), // hidden
             26 => try v.word(1), // homogeneous
@@ -2097,19 +2231,49 @@ fn laundromat(io: Io, server: *Nfs4.Server) void {
     }
 }
 
-/// The kernel says a lease is broken with lease_signal. main blocks the
-/// signal in every thread, so it waits here in a signalfd, as data, instead
-/// of interrupting whatever thread it would otherwise land on.
+/// The kernel says a lease is broken with lease_signal, which main blocks in
+/// every thread so that it waits in a signalfd, and that an inode changed
+/// with an inotify event. This thread waits on both and starts the recalls.
 fn recaller(server: *Nfs4.Server, signals: i32) void {
     const linux = std.os.linux;
+    var fds = [_]linux.pollfd{
+        .{ .fd = signals, .events = linux.POLL.IN, .revents = 0 },
+        .{ .fd = server.notify, .events = linux.POLL.IN, .revents = 0 },
+    };
     while (true) {
-        var info: linux.signalfd_siginfo = undefined;
-        const n = linux.read(signals, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));
-        if (linux.errno(n) == .INTR) continue;
-        if (linux.errno(n) != .SUCCESS) return log("recaller: {t}", .{linux.errno(n)});
-        server.hold();
-        server.leaseBroken(info.fd);
-        server.release();
+        const ready = linux.poll(&fds, fds.len, -1);
+        if (linux.errno(ready) == .INTR) continue;
+        if (linux.errno(ready) != .SUCCESS) return log("recaller: {t}", .{linux.errno(ready)});
+        if (fds[0].revents != 0) {
+            var info: linux.signalfd_siginfo = undefined;
+            const n = linux.read(signals, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));
+            if (linux.errno(n) == .SUCCESS) {
+                server.hold();
+                server.leaseBroken(info.fd);
+                server.release();
+            }
+        }
+        if (fds[1].revents != 0) {
+            var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
+            const n = linux.read(server.notify, &buf, buf.len);
+            if (linux.errno(n) != .SUCCESS) continue;
+            server.hold();
+            defer server.release();
+            var at: usize = 0;
+            while (at < n) {
+                const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buf[at]));
+                at += @sizeOf(linux.inotify_event) + ev.len;
+                if (ev.mask & linux.IN.Q_OVERFLOW != 0) {
+                    log("inotify: the event queue overflowed; checking every delegation", .{});
+                    server.sweepDelegs();
+                } else if (ev.mask & linux.IN.MOVE_SELF != 0) {
+                    server.fileChanged(ev.wd, "was renamed");
+                } else if (ev.mask & linux.IN.ATTRIB != 0) {
+                    server.fileChanged(ev.wd, "had its links, mode or times changed");
+                }
+                // IN_IGNORED: a watch freeDeleg removed; nothing to do
+            }
+        }
     }
 }
 
@@ -2175,6 +2339,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .io = io,
         .export_dir = .{ .dir = export_dir, .name = export_path },
     };
+    if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC));
 
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try addr.listen(io, .{ .reuse_address = false });
