@@ -12,7 +12,7 @@ unless asked.
 ```
 zig build -Doptimize=ReleaseFast
 zig build test
-./zig-out/bin/barge PORT DIR WORKERS SLOTS LEASE WRITABLE BUFFERS
+./zig-out/bin/barge PORT DIR WORKERS SLOTS LEASE WRITABLE BUFFERS SQUASH LOG
 ```
 
 Every argument is optional and positional.
@@ -24,8 +24,10 @@ Every argument is optional and positional.
 | WORKERS | 4 | threads per connection |
 | SLOTS | 64 | session slots (max 64) |
 | LEASE | 90 | lease seconds |
-| WRITABLE | 0 | anything but `0` enables WRITE, COMMIT, COPY, CREATE |
+| WRITABLE | 0 | anything but `0` enables WRITE, COMMIT, COPY, CREATE, REMOVE, RENAME, LINK |
 | BUFFERS | 0 | shared request/reply buffers; 0 = one per worker |
+| SQUASH | 0 | `UID:GID`: every client is this user (all_squash); changes run with these filesystem ids, so permissions and ownership are theirs. `0` = barge's own ids |
+| LOG | 1 | `0` drops the per-operation lines (COMPOUND and each op), for production |
 
 ```
 sudo mount -t nfs -o vers=4.2,port=20490 HOST:/ /mnt/barge
@@ -36,6 +38,8 @@ barge writes into the directory it is started from, not into the export: `barge.
 `barge.clients/` (one record per client, drives the grace period after a restart),
 `barge.deny` (present while a grace period is in force). Start it from the same directory
 every time, so the key and the records survive restarts.
+
+SETATTR is not implemented yet (#3): `touch`, `chmod`, `cp -p` and `>` onto an existing file fail. Byte-range locks are barge's own: they order NFS clients, not processes on the server. The NAS service is in `nas/openrc/`.
 
 Delegations need Linux (inotify, `open_by_handle_at`); on macOS the server runs without
 them. Throughput is single-core bound per connection.
