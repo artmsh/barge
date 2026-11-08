@@ -293,6 +293,8 @@ const Nfs4 = struct {
         toosmall = 10005,
         serverfault = 10006,
         delay = 10008,
+        grace = 10013,
+        share_denied = 10015,
         resource = 10018,
         nofilehandle = 10020,
         minor_vers_mismatch = 10021,
@@ -301,10 +303,12 @@ const Nfs4 = struct {
         symlink = 10029,
         restorefh = 10030,
         no_grace = 10033,
+        reclaim_conflict = 10035,
         badxdr = 10036,
         op_illegal = 10044,
         badsession = 10052,
         badslot = 10053,
+        complete_already = 10054,
         seq_misordered = 10063,
         sequence_pos = 10064,
         rep_too_big_to_cache = 10067,
@@ -400,6 +404,14 @@ const Nfs4 = struct {
         /// The inotify instance that watches every delegated inode.
         notify: i32 = -1,
         mutex: Io.Mutex = .init,
+        /// The grace period (§8.4.2.1): until this second on the monotonic
+        /// clock, clients may reclaim what the last instance gave them.
+        grace_end: i64 = 0,
+        /// barge.deny was there at the start: the last instance may have held
+        /// an open that denied reads, and every new open waits out the grace
+        /// period. Whether barge.deny is there now.
+        deny_grace: bool = false,
+        deny_recorded: bool = false,
 
         /// One client the server knows: the owner it named in EXCHANGE_ID,
         /// the client id it was given, the sequence number its next
@@ -413,6 +425,9 @@ const Nfs4 = struct {
             create_seq: u32,
             session: ?Session = null,
             renewed: i64,
+            /// The client has sent its global RECLAIM_COMPLETE (§18.51.3): no
+            /// more reclaims from it, and only now may it open anything new.
+            reclaimed: bool = false,
 
             fn ownedBy(c: *const Client, owner: []const u8) bool {
                 return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
@@ -456,9 +471,10 @@ const Nfs4 = struct {
         };
         const max_slots = 64;
 
-        /// One OPEN the server has granted and not yet seen CLOSEd, and the
-        /// client whose session made it.
-        const Open = struct { fh: Export.Fh, gen: u32, access: u32, clientid: u64 };
+        /// One OPEN the server has granted and not yet seen CLOSEd, what it
+        /// denies others (§9.7), and the client whose session made it.
+        const Open = struct { fh: Export.Fh, gen: u32, access: u32, deny: u32, clientid: u64 };
+        const deny_read: u32 = 1; // OPEN4_SHARE_DENY_READ
         const max_opens = 64;
 
         /// One read delegation: the file, the client holding it, the
@@ -675,7 +691,18 @@ const Nfs4 = struct {
                 },
                 .reclaim_complete => {
                     const one_fs = try r.boolean();
-                    log("  RECLAIM_COMPLETE one_fs={}", .{one_fs});
+                    if (one_fs) {
+                        // a file system that migrated here; barge's one never moves (§18.51.3)
+                        log("  RECLAIM_COMPLETE one_fs=true, ignored", .{});
+                        return result(w, op, .ok);
+                    }
+                    const client = s.findClient(seq.clientid) orelse return result(w, op, .stale_clientid);
+                    if (client.reclaimed) {
+                        log("  RECLAIM_COMPLETE again from clientid {x} -> complete_already", .{seq.clientid});
+                        return result(w, op, .complete_already);
+                    }
+                    client.reclaimed = true;
+                    log("  RECLAIM_COMPLETE from clientid {x}: its reclaims are over", .{seq.clientid});
                     return result(w, op, .ok);
                 },
                 .destroy_session => {
@@ -763,9 +790,76 @@ const Nfs4 = struct {
             return null;
         }
 
+        /// §9.7's test against every open on the file, the client's own
+        /// included, and another client's delegation counting as a read. On a
+        /// read-only export every access is a read, so only DENY_READ refuses.
+        fn shareConflict(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64) bool {
+            for (s.opens) |entry| {
+                const o = entry orelse continue;
+                if (!o.fh.eql(&fh)) continue;
+                if (access & o.deny != 0 or deny & o.access & 0x3 != 0) return true;
+            }
+            for (s.delegs) |entry| {
+                const d = entry orelse continue;
+                if (d.fh.eql(&fh) and d.clientid != clientid and deny & deny_read != 0) return true;
+            }
+            return false;
+        }
+
+        /// A delegation the client reclaims. barge kept nothing of the file as
+        /// it was when the last instance granted it, and a client holding a
+        /// delegation trusts its cache, so every one is granted recalled
+        /// (§10.2.1): the client returns it and opens again. The sweep revokes
+        /// one that is not returned within a lease.
+        fn grantRecalled(s: *Server, fh: Export.Fh, seq: *Sequenced) ?usize {
+            if (!delegations) return null;
+            const i = for (s.delegs, 0..) |entry, i| {
+                if (entry == null) break i;
+            } else return null;
+            const file = s.export_dir.openFile(s.io, fh) catch return null;
+            s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .state = .recalled, .since = s.millis(), .why = "it was reclaimed" };
+            s.next_gen += 1;
+            log("  OPEN \"{s}\": delegation {d} reclaimed, granted recalled", .{ fh.label(), i });
+            return i;
+        }
+
+        /// barge.deny, beside barge.key, is §8.4.2.1's "summary information
+        /// on whether ... share reservations specifying deny modes" exist. It
+        /// is written, and synced with its directory, before the first open
+        /// that denies reads is granted, and holds the lease, which the next
+        /// instance's grace period has to be at least as long as.
+        fn recordDeny(s: *Server) !void {
+            if (s.deny_recorded) return;
+            var buf: [16]u8 = undefined;
+            const text = try std.fmt.bufPrint(&buf, "{d}\n", .{s.limits.lease});
+            const file = try Io.Dir.cwd().createFile(s.io, "barge.deny", .{});
+            defer file.close(s.io);
+            try file.writePositionalAll(s.io, text, 0);
+            try file.sync(s.io);
+            const dir = try Io.Dir.cwd().openDir(s.io, ".", .{});
+            defer dir.close(s.io);
+            _ = std.posix.system.fsync(dir.handle);
+            s.deny_recorded = true;
+            log("  barge.deny written: an open denies reads", .{});
+        }
+
+        /// The laundromat removes barge.deny once the grace period is over and
+        /// no open denies reads. Called under the lock.
+        fn sweepDeny(s: *Server) void {
+            if (!s.deny_recorded or s.inGrace()) return;
+            for (s.opens) |entry| if (entry) |o| if (o.deny & deny_read != 0) return;
+            Io.Dir.cwd().deleteFile(s.io, "barge.deny") catch |err| return log("barge.deny not removed: {t}", .{err});
+            s.deny_recorded = false;
+            log("barge.deny removed: the grace period is over and no open denies reads", .{});
+        }
+
         /// Seconds on the monotonic clock; what leases are measured against.
         fn now(s: *Server) i64 {
             return Io.Clock.Timestamp.now(s.io, .awake).raw.toSeconds();
+        }
+
+        fn inGrace(s: *Server) bool {
+            return s.now() < s.grace_end;
         }
 
         /// §8.4.1: a client whose lease has run out may have everything it
@@ -847,6 +941,7 @@ const Nfs4 = struct {
                 client.create_seq = 1;
                 client.session = null;
                 client.renewed = s.now();
+                client.reclaimed = false;
                 log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
             }
             const clientid = client.clientid;
@@ -1133,7 +1228,10 @@ const Nfs4 = struct {
                 log("  OPEN with create -> rofs", .{});
                 return result(w, .open, .rofs);
             }
+            if (share_deny > 3) return result(w, .open, .inval); // §18.16.3
+            const client = s.findClient(seq.clientid) orelse return result(w, .open, .stale_clientid);
             const claim = try r.word();
+            var reclaim_deleg: u32 = 0;
             const fh: Export.Fh = switch (claim) {
                 0 => blk: { // CLAIM_NULL: a name in the current directory
                     const name = try r.bytes();
@@ -1141,10 +1239,17 @@ const Nfs4 = struct {
                     break :blk s.export_dir.child(start, name) catch |err|
                         return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
                 },
-                1 => { // CLAIM_PREVIOUS: a reclaim after a restart; barge has no grace period (§15.1.9.3)
-                    _ = try r.word(); // delegate_type
-                    log("  OPEN claim 1 (CLAIM_PREVIOUS) -> no_grace", .{});
-                    return result(w, .open, .no_grace);
+                1 => blk: { // CLAIM_PREVIOUS: the current filehandle is the file the client had open
+                    reclaim_deleg = try r.word(); // the delegation it had on it: 0 none, 1 read
+                    if (client.reclaimed) {
+                        log("  OPEN claim 1 \"{s}\" after this client's RECLAIM_COMPLETE -> no_grace", .{start.label()});
+                        return result(w, .open, .no_grace);
+                    }
+                    if (!s.inGrace()) {
+                        log("  OPEN claim 1 \"{s}\" after the grace period -> no_grace", .{start.label()});
+                        return result(w, .open, .no_grace);
+                    }
+                    break :blk start;
                 },
                 4 => start, // CLAIM_FH: the current filehandle is the file itself
                 2, 5 => blk: { // CLAIM_DELEGATE_CUR, CLAIM_DELEG_CUR_FH: an open made under a delegation being returned
@@ -1161,6 +1266,20 @@ const Nfs4 = struct {
                     return result(w, .open, .notsupp);
                 },
             };
+            if (claim != 1) {
+                // §8.4.2.1: "NFS4ERR_GRACE must always be returned to clients
+                // attempting a non-reclaim lock request before doing their own
+                // global RECLAIM_COMPLETE"
+                if (!client.reclaimed) {
+                    log("  OPEN \"{s}\" claim {d} before this client's RECLAIM_COMPLETE -> grace", .{ fh.label(), claim });
+                    return result(w, .open, .grace);
+                }
+                // and during the grace period, anything a reclaim could conflict with
+                if (s.inGrace() and (share_deny & deny_read != 0 or s.deny_grace)) {
+                    log("  OPEN \"{s}\" deny {d} in the grace period{s} -> grace", .{ fh.label(), share_deny, if (s.deny_grace) ", after an instance that denied reads" else "" });
+                    return result(w, .open, .grace);
+                }
+            }
             const want = share_access & 0xff00; // §18.16.3: OPEN4_SHARE_ACCESS_WANT_*
             if (share_access & 0x2 != 0) { // OPEN4_SHARE_ACCESS_WRITE
                 log("  OPEN \"{s}\" for write -> rofs", .{fh.label()});
@@ -1180,14 +1299,27 @@ const Nfs4 = struct {
                 (s.export_dir.stat(s.io, start) catch return result(w, .open, .noent)).change()
             else
                 0;
-            const slot = s.allocOpen(fh, share_access, seq.clientid) orelse {
+            if (s.shareConflict(fh, share_access & 0x3, share_deny, seq.clientid)) {
+                const status: Status = if (claim == 1) .reclaim_conflict else .share_denied;
+                log("  OPEN \"{s}\" claim {d} deny {d}: another open's share reservation refuses it -> {t}", .{ fh.label(), claim, share_deny, status });
+                return result(w, .open, status);
+            }
+            if (share_deny & deny_read != 0) s.recordDeny() catch |err| {
+                log("  OPEN \"{s}\" deny {d}: barge.deny not written ({t}) -> serverfault", .{ fh.label(), share_deny, err });
+                return result(w, .open, .serverfault);
+            };
+            const slot = s.allocOpen(fh, share_access, share_deny, seq.clientid) orelse {
                 log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.label(), max_opens });
                 return result(w, .open, .resource);
             };
             // §18.16.3: the owner's clientid field "MUST be ignored"; the client is the session's
             log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.label(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
             current.* = fh;
-            const deleg = if (claim == 2 or claim == 5) null else s.grant(fh, want, seq);
+            const deleg = switch (claim) {
+                1 => if (reclaim_deleg == 1) s.grantRecalled(fh, seq) else null,
+                2, 5 => null,
+                else => s.grant(fh, want, seq),
+            };
             _ = try result(w, .open, .ok);
             try s.writeStateid(w, slot);
             try w.word(1); // change_info4.atomic
@@ -1201,7 +1333,8 @@ const Nfs4 = struct {
             };
             try w.word(1); // OPEN_DELEGATE_READ
             try s.writeDelegStateid(w, i);
-            try w.word(0); // recall: false, the delegation is the client's
+            // recall: true for a reclaimed delegation (§10.2.1)
+            try w.word(@intFromBool(s.delegs[i].?.state == .recalled));
             // nfsace4: who may open the file without asking (§6.2.1)
             try w.word(0); // ACE4_ACCESS_ALLOWED_ACE_TYPE
             try w.word(0); // no flags
@@ -1244,6 +1377,8 @@ const Nfs4 = struct {
                 }
             }
             const i = free orelse return null;
+            // a delegation lets its client open without asking, so not past a deny
+            if (s.shareConflict(fh, 0x1, 0, seq.clientid)) return null;
             const file = s.export_dir.openFile(s.io, fh) catch return null;
             if (!lease(file)) {
                 log("  OPEN \"{s}\": the kernel refused a read lease, someone has it open for writing -> no delegation", .{fh.label()});
@@ -1304,7 +1439,7 @@ const Nfs4 = struct {
             const d = s.delegs[i].?;
             d.file.close(s.io);
             s.delegs[i] = null;
-            if (!delegations) return;
+            if (!delegations or d.watch < 0) return;
             // closing the descriptor does not remove the watch, and another
             // delegation on the same inode may still need it
             for (s.delegs) |entry| if (entry) |other| if (other.watch == d.watch) return;
@@ -1524,10 +1659,10 @@ const Nfs4 = struct {
             }
         }
 
-        fn allocOpen(s: *Server, fh: Export.Fh, access: u32, clientid: u64) ?usize {
+        fn allocOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64) ?usize {
             for (&s.opens, 0..) |*slot, i| {
                 if (slot.* != null) continue;
-                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .clientid = clientid };
+                slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .deny = deny, .clientid = clientid };
                 s.next_gen += 1;
                 return i;
             }
@@ -2118,6 +2253,18 @@ fn loadKey(io: Io) ![16]u8 {
     return key;
 }
 
+/// The lease in barge.deny, if the last instance left one there.
+fn denyRecorded(io: Io) !?u32 {
+    const file = Io.Dir.cwd().openFile(io, "barge.deny", .{}) catch |err| switch (err) {
+        error.FileNotFound => return null,
+        else => return err,
+    };
+    defer file.close(io);
+    var buf: [16]u8 = undefined;
+    const n = try file.readPositionalAll(io, &buf, 0);
+    return std.fmt.parseInt(u32, std.mem.trimEnd(u8, buf[0..n], "\n"), 10) catch 90;
+}
+
 /// The attributes this server answers, by their numbers in RFC 8881 §5.6/§5.7.
 const Attrs = struct {
     const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 18, 19, 20, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 47, 52, 53, 55, 75 };
@@ -2427,6 +2574,7 @@ fn laundromat(io: Io, server: *Nfs4.Server) void {
         server.hold();
         _ = server.expire();
         if (Nfs4.delegations) server.sweepDelegs();
+        server.sweepDeny();
         server.release();
     }
 }
@@ -2505,6 +2653,33 @@ fn connection(io: Io, server: *Nfs4.Server, stream: Io.net.Stream, workers: u32)
     log("connection closed", .{});
 }
 
+/// Part 1's listener, with SO_REUSEADDR and without SO_REUSEPORT. Zig's
+/// `reuse_address` sets both. REUSEADDR alone lets a restarted barge bind the
+/// port while the connections the old one had are in TIME_WAIT; a second barge
+/// on a port one is listening on still gets AddressInUse.
+fn listen(addr: Io.net.IpAddress) !Io.net.Server {
+    const posix = std.posix;
+    const cloexec = if (builtin.os.tag == .linux) posix.SOCK.CLOEXEC else 0;
+    const rc = posix.system.socket(posix.AF.INET, posix.SOCK.STREAM | cloexec, posix.IPPROTO.TCP);
+    if (posix.errno(rc) != .SUCCESS) return posix.unexpectedErrno(posix.errno(rc));
+    const fd: posix.fd_t = @intCast(rc);
+    errdefer _ = posix.system.close(fd);
+    const one: c_int = 1;
+    if (posix.errno(posix.system.setsockopt(fd, posix.SOL.SOCKET, posix.SO.REUSEADDR, std.mem.asBytes(&one), @sizeOf(c_int))) != .SUCCESS)
+        return error.OptionUnsupported;
+    var sa: posix.sockaddr.in = .{ .port = std.mem.nativeToBig(u16, addr.getPort()), .addr = 0 }; // 0.0.0.0
+    switch (posix.errno(posix.system.bind(fd, @ptrCast(&sa), @sizeOf(posix.sockaddr.in)))) {
+        .SUCCESS => {},
+        .ADDRINUSE => return error.AddressInUse,
+        else => |err| return posix.unexpectedErrno(err),
+    }
+    switch (posix.errno(posix.system.listen(fd, Io.net.default_kernel_backlog))) {
+        .SUCCESS => {},
+        else => |err| return posix.unexpectedErrno(err),
+    }
+    return .{ .socket = .{ .handle = fd, .address = addr }, .options = {} };
+}
+
 pub fn main(init: std.process.Init.Minimal) !void {
     // Before any thread exists, so every thread inherits the mask.
     const signals: i32 = if (Nfs4.delegations) blk: {
@@ -2541,11 +2716,17 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .export_dir = try Export.init(export_dir, export_path, key),
     };
     if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC));
+    const recorded = try denyRecorded(io);
+    server.deny_grace = recorded != null;
+    server.deny_recorded = recorded != null;
+    const grace = @max(limits.lease, recorded orelse 0);
+    server.grace_end = server.now() + grace;
 
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
-    var listener = try addr.listen(io, .{ .reuse_address = false });
+    var listener = try listen(addr);
     defer listener.deinit(io);
     log("barge: NFSv4.1 on {f}, exporting \"{s}\" read-only, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} s lease, read delegations {s}", .{ addr, export_path, limits.max_request, limits.slots, workers, limits.lease, if (Nfs4.delegations) "on" else "off" });
+    log("grace period {d} s: reclaims, and {s}", .{ grace, if (recorded != null) "no new opens (barge.deny is here)" else "new opens that do not deny reads" });
     var connections: Io.Group = .init;
     try connections.concurrent(io, laundromat, .{ io, &server });
     if (Nfs4.delegations) try connections.concurrent(io, recaller, .{ &server, signals });

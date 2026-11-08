@@ -50,6 +50,7 @@ def reply_body(raw):
     return raw[r.p:]
 
 SEQUENCE, PUTROOTFH, GETFH, OPEN, READ, CREATE_SESSION, EXCHANGE_ID = 53, 24, 10, 18, 25, 43, 42
+RECLAIM_COMPLETE = 58
 
 def results(body):
     """status, {op: status}, and the decoded OPEN stateid / GETFH handle / READ data if present"""
@@ -86,7 +87,9 @@ class Client:
         body = reply_body(rpc(self.sock, compound([word(CREATE_SESSION) + hyper(self.clientid) + word(self.create_seq) + word(0) + chan + chan + word(0x40000000) + word(1) + word(0) + opaque(b'')])))
         r = R(body); r.word(); r.opaque(); r.word(); assert r.word() == CREATE_SESSION
         st = r.word()
-        if st == 0: self.sid, self.seqid = r.fixed(16), 0
+        if st == 0:
+            self.sid, self.seqid = r.fixed(16), 0
+            self.send([word(RECLAIM_COMPLETE) + word(0)])  # nothing to reclaim; now it may open
         return st
     def send(self, ops):
         self.seqid += 1
