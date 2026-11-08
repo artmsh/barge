@@ -17,3 +17,9 @@ Rollback: `rc-service barge stop; rc-update del barge default; rc-update add nfs
 
 With one squash identity (501:1000), `private` (0700, uid 1002) is not reachable.
 laptop-asus has `kernel.hung_task_panic=1`: a hard mount stalled for 120 s reboots it.
+
+macOS: mount with `namedattr` (off by default in mount_nfs). barge then keeps xattrs as the
+file's `user.*` xattrs instead of `._` AppleDouble files, which every new file would otherwise
+get (com.apple.provenance) and which `ls -l` reads one by one under a lock. ext4 here holds
+about 4 KB of xattrs per file; a larger value (a big resource fork) fails with ENOSPC.
+Existing `._` files can be folded into native xattrs with `dot_clean -m <dir>` on the Mac.

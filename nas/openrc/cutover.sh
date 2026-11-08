@@ -25,8 +25,8 @@ ssh laptop-asus "systemctl start $units && grep ' nfs4 ' /proc/mounts && ls /mnt
 
 echo "== Mac: mount at 4.1 (sudo)"
 sudo mkdir -p /Volumes/backups /Volumes/private
-sudo mount -t nfs -o vers=4.1,soft,intr 192.168.88.22:/backups /Volumes/backups
-sudo mount -t nfs -o vers=4.1,soft,intr 192.168.88.22:/private /Volumes/private
+sudo mount -t nfs -o vers=4.1,namedattr,soft,intr 192.168.88.22:/backups /Volumes/backups
+sudo mount -t nfs -o vers=4.1,namedattr,soft,intr 192.168.88.22:/private /Volumes/private
 ls /Volumes/private | head -3 && echo "Mac: OK"
 
 # Rollback:
