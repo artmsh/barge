@@ -1,0 +1,8 @@
+# /etc/conf.d/barge -- arguments of /etc/init.d/barge
+#BARGE_PORT=2049
+#BARGE_DIR=/mnt/HD/HD_a2
+#BARGE_WRITABLE=1
+# every client is this uid:gid (all_squash); 0 = barge's own ids (root)
+#BARGE_SQUASH=501:1000
+# 1 = log every compound (debugging only: fills the root fs)
+#BARGE_LOG=0
