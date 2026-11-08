@@ -141,6 +141,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         switch (mode) {
             0, 1 => attrs = Attrs.readSettable(r) catch |err| switch (err) { // UNCHECKED4 / GUARDED4: createattrs
                 error.AttrNotSupp => return result(w, .open, .attrnotsupp),
+                error.BadOwner => return result(w, .open, .badowner),
                 else => return err,
             },
             2 => _ = try r.fixed(8), // EXCLUSIVE4: an 8-byte create verifier, ignored
@@ -148,6 +149,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 _ = try r.fixed(8); // createverf4, ignored: barge keeps no verifier
                 attrs = Attrs.readSettable(r) catch |err| switch (err) {
                     error.AttrNotSupp => return result(w, .open, .attrnotsupp),
+                    error.BadOwner => return result(w, .open, .badowner),
                     else => return err,
                 };
             },

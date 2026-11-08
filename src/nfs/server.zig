@@ -326,6 +326,7 @@ pub const create = files_ops.create;
 pub const remove = files_ops.remove;
 pub const rename = files_ops.rename;
 pub const link = files_ops.link;
+pub const setattr = files_ops.setattr;
 
 pub fn hold(s: *Server) void {
     s.mutex.lockUncancelable(s.io);

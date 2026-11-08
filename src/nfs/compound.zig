@@ -158,6 +158,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         .remove => return s.remove(r, w, current.*),
         .rename => return s.rename(r, w, current.*, saved.*),
         .link => return s.link(r, w, current.*, saved.*),
+        .setattr => return s.setattr(r, w, current.*, seq),
         .secinfo => {
             // §18.29: the flavors for a name in the current directory;
             // barge has one for everything, and the filehandle is consumed

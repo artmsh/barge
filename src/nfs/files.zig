@@ -495,6 +495,7 @@ pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) 
     const name = try r.bytes();
     const attrs = Attrs.readSettable(r) catch |err| switch (err) {
         error.AttrNotSupp => return result(w, .create, .attrnotsupp),
+        error.BadOwner => return result(w, .create, .badowner),
         else => return err,
     };
     const dir = current.* orelse return result(w, .create, .nofilehandle);
@@ -578,4 +579,77 @@ pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sav
     _ = try result(w, .link, .ok);
     try writeCinfo(w, before, dirChange(s, dir));
     return .ok;
+}
+
+/// SETATTR (§18.30): size, mode, owner, group and the two times, in
+/// that order, each as the squashed client (Export.Setter). A size
+/// change names a stateid that may write the file, or the anonymous or
+/// bypass one. The reply carries the attributes set, on failure too.
+pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
+    const given = try readStateid(r);
+    var done: Attrs.Bitmap = .{};
+    const attrs = Attrs.readSettable(r) catch |err| switch (err) {
+        error.AttrNotSupp => return setattrResult(w, .attrnotsupp, done),
+        error.BadOwner => return setattrResult(w, .badowner, done),
+        else => return err,
+    };
+    const fh = current orelse return setattrResult(w, .nofilehandle, done);
+    if (!s.writable) return setattrResult(w, .rofs, done);
+    if (attrs.size != null) {
+        const sid = resolve(given, seq) orelse return setattrResult(w, .bad_stateid, done);
+        const special = std.mem.allEqual(u8, &sid.other, 0) or std.mem.allEqual(u8, &sid.other, 0xff);
+        if (!special) {
+            s.hold();
+            const held = s.ioOpen(sid, fh, seq.clientid);
+            const may_write = if (held) |h| (s.opens[h.slot].?.access & 0x2 != 0) else false;
+            s.release();
+            const h = held orelse {
+                log("  SETATTR \"{s}\" size with a stateid that is not this client's -> bad_stateid", .{fh.label()});
+                return setattrResult(w, .bad_stateid, done);
+            };
+            if (h.status != .ok) return setattrResult(w, h.status, done);
+            if (!may_write) return setattrResult(w, .openmode, done);
+        }
+    }
+    const st = s.export_dir.stat(s.io, fh) catch |err| return setattrResult(w, fsStatus(err), done);
+    if (attrs.size != null and st.kind != .file) return setattrResult(w, if (st.kind == .directory) .isdir else .inval, done);
+    var setter = Export.Setter.init(&s.export_dir, fh) catch |err| return setattrResult(w, fsStatus(err), done);
+    defer setter.deinit();
+    const failed: ?anyerror = blk: {
+        if (attrs.size) |size| {
+            setter.truncate(size) catch |err| break :blk err;
+            done.set(4);
+        }
+        if (attrs.mode) |mode| {
+            setter.chmod(mode) catch |err| break :blk err;
+            done.set(33);
+        }
+        if (attrs.uid != null or attrs.gid != null) {
+            // giving a file the ids it has is no change, and needs no right
+            const uid = if (attrs.uid) |u| (if (u == st.uid) null else u) else null;
+            const gid = if (attrs.gid) |g| (if (g == st.gid) null else g) else null;
+            if (uid != null or gid != null) setter.chown(uid, gid) catch |err| break :blk err;
+            if (attrs.uid != null) done.set(36);
+            if (attrs.gid != null) done.set(37);
+        }
+        if (attrs.atime != null or attrs.mtime != null) {
+            setter.utimes(attrs.atime, attrs.mtime) catch |err| break :blk err;
+            if (attrs.atime != null) done.set(48);
+            if (attrs.mtime != null) done.set(54);
+        }
+        break :blk null;
+    };
+    if (failed) |err| {
+        const status: Status = if (err == error.Access and (attrs.uid != null or attrs.gid != null) and !done.has(36)) .perm else fsStatus(err);
+        log("  SETATTR \"{s}\" -> {t} ({t})", .{ fh.label(), status, err });
+        return setattrResult(w, status, done);
+    }
+    log("  SETATTR \"{s}\": {d} attribute(s)", .{ fh.label(), done.count() });
+    return setattrResult(w, .ok, done);
+}
+
+fn setattrResult(w: *Xdr.Writer, status: Status, done: Attrs.Bitmap) !Status {
+    _ = try result(w, .setattr, status);
+    try done.write(w);
+    return status;
 }

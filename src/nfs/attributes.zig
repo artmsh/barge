@@ -21,14 +21,18 @@ pub fn wantsFs(b: Bitmap) bool {
     return false;
 }
 
-/// What a create's fattr4 asks for, of what barge applies: mode (33)
-/// and size (4). owner, owner_group and the two times are read and
-/// left alone -- the owner is the squashed client's, and setting times
-/// is SETATTR's work (#3) -- so they are not in the attrset a reply
-/// reports. Any other attribute is NFS4ERR_ATTRNOTSUPP.
+/// The settable attributes barge applies: size (4), mode (33), owner
+/// (36), owner_group (37), time_access_set (48), time_modify_set (54).
+/// OPEN and CREATE use mode and size; SETATTR all of them. Any other
+/// attribute is NFS4ERR_ATTRNOTSUPP; an owner that is not a number
+/// (RFC 8881 §5.9) is NFS4ERR_BADOWNER.
 pub const Settable = struct {
     mode: ?u32 = null,
     size: ?u64 = null,
+    uid: ?u32 = null,
+    gid: ?u32 = null,
+    atime: ?Export.SetTime = null,
+    mtime: ?Export.SetTime = null,
 };
 
 pub fn readSettable(r: *Xdr.Reader) !Settable {
@@ -41,10 +45,11 @@ pub fn readSettable(r: *Xdr.Reader) !Settable {
         switch (bit) {
             4 => out.size = try v.hyper(),
             33 => out.mode = try v.word() & 0o7777,
-            36, 37 => _ = try v.bytes(), // owner, owner_group
-            48, 54 => if (try v.word() == 1) { // time_access_set, time_modify_set: SET_TO_CLIENT_TIME4
-                _ = try v.hyper();
-                _ = try v.word();
+            36 => out.uid = std.fmt.parseInt(u32, try v.bytes(), 10) catch return error.BadOwner,
+            37 => out.gid = std.fmt.parseInt(u32, try v.bytes(), 10) catch return error.BadOwner,
+            48, 54 => { // settime4: SET_TO_SERVER_TIME4 0, SET_TO_CLIENT_TIME4 1 and an nfstime4
+                const t: Export.SetTime = if (try v.word() == 1) .{ .at = .{ .sec = @bitCast(try v.hyper()), .nsec = try v.word() } } else .now;
+                if (bit == 48) out.atime = t else out.mtime = t;
             },
             else => return error.AttrNotSupp,
         }

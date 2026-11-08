@@ -132,6 +132,7 @@ pub const Status = enum(u32) {
     badxdr = 10036,
     badname = 10041,
     locks_held = 10037,
+    badowner = 10039,
     bad_range = 10042,
     op_illegal = 10044,
     badsession = 10052,

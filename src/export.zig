@@ -657,6 +657,102 @@ pub fn linkChild(e: *const Export, fh: Fh, dir: Fh, name: []const u8) !Fh {
     return out;
 }
 
+/// A time SETATTR sets: the server's clock, or the client's value.
+pub const SetTime = union(enum) { now, at: Stat.Time };
+
+/// SETATTR's changes to the file `fh` names (§18.30), each made as the
+/// squashed client through the descriptor's /proc/self/fd entry (Linux)
+/// or the path the kernel has for it (macOS), so the kernel's rules
+/// apply: only the owner chmods or sets an explicit time, write
+/// permission truncates or sets the time to now, and nobody gives a
+/// file away (EPERM).
+pub const Setter = struct {
+    e: *const Export,
+    fd: i32,
+    path: [1025]u8 = undefined,
+
+    pub fn init(e: *const Export, fh: Fh) !Setter {
+        var st: Setter = .{ .e = e, .fd = try e.resolve(&fh, .look) };
+        errdefer close(st.fd);
+        if (builtin.os.tag == .linux) {
+            _ = std.fmt.bufPrintSentinel(&st.path, "/proc/self/fd/{d}", .{st.fd}, 0) catch return error.NameTooLong;
+        } else {
+            var buf: [1024]u8 = undefined;
+            const p = pathOf(st.fd, &buf) orelse return error.Stale;
+            @memcpy(st.path[0..p.len], p);
+            st.path[p.len] = 0;
+        }
+        return st;
+    }
+
+    pub fn deinit(st: *Setter) void {
+        close(st.fd);
+    }
+
+    fn z(st: *const Setter) [*:0]const u8 {
+        return @ptrCast(&st.path);
+    }
+
+    pub fn truncate(st: *const Setter, size: u64) !void {
+        const as = st.e.enter();
+        defer st.e.leave(as);
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            // O_NONBLOCK: a delegated file is EWOULDBLOCK (NFS4ERR_DELAY), not a wait
+            const rc = linux.openat(linux.AT.FDCWD, st.z(), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+            try rcCheck(rc);
+            defer close(@intCast(rc));
+            try rcCheck(linux.ftruncate(@intCast(rc), @intCast(size)));
+        } else {
+            const fd = std.c.open(st.z(), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true });
+            if (fd < 0) try rcCheck(fd);
+            defer close(fd);
+            try rcCheck(std.c.ftruncate(fd, @intCast(size)));
+        }
+    }
+
+    pub fn chmod(st: *const Setter, mode: u32) !void {
+        const as = st.e.enter();
+        defer st.e.leave(as);
+        if (builtin.os.tag == .linux)
+            try rcCheck(std.os.linux.fchmodat(std.os.linux.AT.FDCWD, st.z(), mode))
+        else
+            try rcCheck(std.c.fchmodat(std.c.AT.FDCWD, st.z(), @intCast(mode), 0));
+    }
+
+    /// -1 leaves an id as it is.
+    pub fn chown(st: *const Setter, uid: ?u32, gid: ?u32) !void {
+        const keep: u32 = 0xffff_ffff;
+        const as = st.e.enter();
+        defer st.e.leave(as);
+        if (builtin.os.tag == .linux)
+            try rcCheck(std.os.linux.fchownat(std.os.linux.AT.FDCWD, st.z(), uid orelse keep, gid orelse keep, 0))
+        else
+            try rcCheck(std.c.fchownat(std.c.AT.FDCWD, st.z(), uid orelse keep, gid orelse keep, 0));
+    }
+
+    pub fn utimes(st: *const Setter, atime: ?SetTime, mtime: ?SetTime) !void {
+        const as = st.e.enter();
+        defer st.e.leave(as);
+        if (builtin.os.tag == .linux) {
+            const linux = std.os.linux;
+            const times = [2]linux.timespec{ spec(linux.timespec, linux.UTIME, atime), spec(linux.timespec, linux.UTIME, mtime) };
+            try rcCheck(linux.utimensat(linux.AT.FDCWD, st.z(), &times, 0));
+        } else {
+            const times = [2]std.c.timespec{ spec(std.c.timespec, std.c.UTIME, atime), spec(std.c.timespec, std.c.UTIME, mtime) };
+            try rcCheck(std.c.utimensat(std.c.AT.FDCWD, st.z(), &times, 0));
+        }
+    }
+
+    fn spec(comptime T: type, comptime U: type, t: ?SetTime) T {
+        const v = t orelse return U.OMIT;
+        return switch (v) {
+            .now => U.NOW,
+            .at => |at| .{ .sec = @intCast(at.sec), .nsec = @intCast(at.nsec) },
+        };
+    }
+};
+
 /// What the squashed client may do to a file of this mode and owner, by
 /// the mode bits of its class: owner, group, or other. With no squash,
 /// barge's own ids decide, and root may do anything a mode bit allows
