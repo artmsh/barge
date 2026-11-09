@@ -624,8 +624,19 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
             setter.truncate(size) catch |err| break :blk err;
             done.set(4);
         }
+        // Every client is the one squashed user, so a file it may write
+        // is its own as far as mode and times go: chmod and utimes that
+        // the kernel refuses for want of ownership are made with barge's
+        // ids when the squashed ids may write the file (copyfile, cp -p,
+        // dot_clean -m on files another uid made). chown is never relaxed.
+        const writer = s.export_dir.squash != null and s.export_dir.rights(st) & 2 != 0;
         if (attrs.mode) |mode| {
-            setter.chmod(mode) catch |err| break :blk err;
+            setter.chmod(mode) catch |err| {
+                if (err != error.Access or !writer) break :blk err;
+                setter.own_ids = true;
+                defer setter.own_ids = false;
+                setter.chmod(mode) catch |again| break :blk again;
+            };
             done.set(33);
         }
         if (attrs.uid != null or attrs.gid != null) {
@@ -637,7 +648,12 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
             if (attrs.gid != null) done.set(37);
         }
         if (attrs.atime != null or attrs.mtime != null) {
-            setter.utimes(attrs.atime, attrs.mtime) catch |err| break :blk err;
+            setter.utimes(attrs.atime, attrs.mtime) catch |err| {
+                if (err != error.Access or !writer) break :blk err;
+                setter.own_ids = true;
+                defer setter.own_ids = false;
+                setter.utimes(attrs.atime, attrs.mtime) catch |again| break :blk again;
+            };
             if (attrs.atime != null) done.set(48);
             if (attrs.mtime != null) done.set(54);
         }
