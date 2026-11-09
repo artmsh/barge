@@ -52,8 +52,10 @@ Verification results (2026-11-09):
   non-recovery session setup, while SEQUENCE flags trigger SEQSTATUSERR before
   normal reclaim. The observed client completes reclaim before CLAIM_PREVIOUS,
   then repeats stale-state recovery. Root cause is not conclusively isolated.
-  Human Apple Feedback ticket to file if confirmed: “NFSv4.1 restart recovery
-  sends RECLAIM_COMPLETE before reclaim and loops on NO_GRACE/BAD_STATEID”.
+  Further comparison reproduces the same normal-cache loop against Linux kernel
+  nfsd. Current NAS barge recovers with attribute caching disabled in the tested
+  held-read case; this is not a general workaround. See [comparison and remaining
+  closure work](macos-recovery.md), including the revised human Feedback title.
 - #8: isolated Linux tests cover corrupted artifact, wrong provenance, stale
   deployment, interrupted symlink staging, repeated promotion, rollback and
   preservation of existing config/state. CI run/install links are recorded in
