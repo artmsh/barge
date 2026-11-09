@@ -288,6 +288,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             return result(w, op, .ok);
         },
         .getattr => return s.getattr(r, w, current.*),
+        .verify, .nverify => return s.verify(op, r, w, current.*),
         .access => return s.accessOp(r, w, current.*),
         .readdir => return s.readdir(r, w, current.*),
         .secinfo_no_name => {
