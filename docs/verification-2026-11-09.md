@@ -48,9 +48,9 @@ and state directories. No production service restart was performed.
 All temporary NFS mounts and test server processes were stopped after validation.
 
 Issue #7 (barge#7) remains unresolved. The same macOS
-restart livelock occurs with delegations enabled and disabled; the correct
-SEQUENCE restart flag does not cure it. The next investigation must trace the
-client's transition from session establishment to R_RECOVER and compare the
-same client against Linux kernel nfsd. Do not accept invalid CLAIM_PREVIOUS
-requests or enable unattended service restarts as a workaround. A conditional
-Apple Feedback title and the observed source path are in [the issue plan](issue-plan.md).
+restart livelock now also reproduces against Linux kernel nfsd, including a
+READ that retains its pre-restart stateid. Current NAS barge recovers in the
+tested no-attribute-cache case but loops with normal caching. The comparison,
+source explanation, reproducer and remaining closure work are in
+[macOS recovery](macos-recovery.md). Do not accept invalid CLAIM_PREVIOUS
+requests or enable unattended service restarts as a workaround.
