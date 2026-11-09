@@ -2,7 +2,8 @@
 const std = @import("std");
 const Io = std.Io;
 const Nfs4 = @import("protocol.zig");
-const log = @import("../log.zig").log;
+const logging = @import("../log.zig");
+const log = logging.log;
 
 /// nfsd calls its sweeper the laundromat. Every third of a lease, release
 /// what clients that fell silent for a whole lease were holding.
@@ -21,7 +22,8 @@ pub fn laundromat(io: Io, server: *Nfs4.Server) void {
 }
 
 /// The kernel says a lease is broken with lease_signal, which main blocks in
-/// every thread so that it waits in a signalfd, and that an inode changed
+/// every thread so that it waits in a signalfd (SIGUSR1 too: it toggles the
+/// per-operation log), and that an inode changed
 /// with an inotify event. This thread waits on both and starts the recalls.
 pub fn recaller(server: *Nfs4.Server, signals: i32) void {
     const linux = std.os.linux;
@@ -36,7 +38,11 @@ pub fn recaller(server: *Nfs4.Server, signals: i32) void {
         if (fds[0].revents != 0) {
             var info: linux.signalfd_siginfo = undefined;
             const n = linux.read(signals, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));
-            if (linux.errno(n) == .SUCCESS) {
+            if (linux.errno(n) == .SUCCESS and info.signo == @backingInt(linux.SIG.USR1)) {
+                const on = !@atomicLoad(bool, &logging.verbose, .monotonic);
+                @atomicStore(bool, &logging.verbose, on, .monotonic);
+                log("SIGUSR1: per-operation logging {s}", .{if (on) "on" else "off"});
+            } else if (linux.errno(n) == .SUCCESS) {
                 server.hold();
                 server.leaseBroken(info.fd);
                 server.release();

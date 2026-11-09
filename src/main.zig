@@ -22,6 +22,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         const linux = std.os.linux;
         var set = linux.sigemptyset();
         linux.sigaddset(&set, @fromBackingInt(@intCast(Nfs4.lease_signal)));
+        linux.sigaddset(&set, .USR1); // per-operation logging on and off (log.zig)
         _ = linux.sigprocmask(linux.SIG.BLOCK, &set, null);
         break :blk @intCast(linux.signalfd(-1, &set, linux.SFD.CLOEXEC));
     } else -1;
