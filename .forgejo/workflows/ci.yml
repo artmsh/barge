@@ -16,7 +16,7 @@ jobs:
       - uses: actions/checkout@v4
       - name: Installer integration with Linux tools
         run: |
-          /run/current-system/sw/bin/nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#python3 nixpkgs#util-linux nixpkgs#coreutils --command sh -c "command -v flock && command -v sha256sum && python3 -m unittest discover -s tools/ci -p 'test_*.py'"
+          /run/current-system/sw/bin/nix --extra-experimental-features 'nix-command flakes' shell nixpkgs#python3 nixpkgs#util-linux nixpkgs#coreutils nixpkgs#diffutils --command sh -c "command -v flock && command -v sha256sum && python3 -m unittest discover -s tools/ci -p 'test_*.py'"
   build:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     needs: installer
