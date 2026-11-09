@@ -12,6 +12,7 @@ const reply_cache_bytes = protocol.reply_cache_bytes;
 const ChannelAttrs = protocol.ChannelAttrs;
 
 limits: Limits = .{},
+state_dir: Io.Dir = .cwd(),
 boot: u64,
 io: Io,
 export_dir: Export,
@@ -19,6 +20,8 @@ export_dir: Export,
 /// set by the last positional argument. Default off: barge is a
 /// read-only server until a run asks for writes.
 writable: bool = false,
+/// Disable delegation grants for controlled recovery tests or clients with broken recovery.
+delegations_enabled: bool = true,
 next_clientid: u64 = 1,
 clients: [max_clients]?Client = @splat(null),
 opens: [max_opens]?Open = @splat(null),
@@ -65,6 +68,8 @@ pub const Client = struct {
     /// The last instance recorded this owner, so it may reclaim what
     /// it held from it.
     recorded: bool = false,
+    /// Durable record covering this instance's grants, distinct from previous-boot eligibility.
+    persisted: bool = false,
     /// The CREATE_SESSION reply cache of §18.36.4, one slot, as the bytes
     /// of the operation's result that went out for sequence
     /// `create_seq - 1`. Empty until the first success, and it outlives
@@ -73,7 +78,7 @@ pub const Client = struct {
     create_reply: [create_reply_max]u8 = undefined,
     create_reply_len: u8 = 0,
     /// The lease ran out and nothing was released: the record, the
-    /// session, the opens and the delegations are kept until a ninth
+    /// session, the opens and the delegations are kept until another
     /// EXCHANGE_ID needs the record or `courtesy_leases` leases have
     /// passed (§8.4.3). (Part 7, exercise 1)
     courtesy: bool = false,
@@ -82,8 +87,8 @@ pub const Client = struct {
         return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
     }
 };
-pub const max_clients = 8;
-pub const max_records = 64;
+pub const max_clients = 64;
+pub const max_records = max_clients;
 /// op + status + sessionid + sequenceid + flags + two channel attribute blocks of up to eight words
 pub const create_reply_max = 4 + 4 + 16 + 4 + 4 + 2 * 32;
 /// How many leases of silence a courtesy client keeps its state for.
@@ -94,6 +99,7 @@ pub const max_owner = 128;
 /// granted it, the flags and back channel it answered with, kept for
 /// a retry, and its slots.
 pub const Session = struct {
+    minor: u32 = 1,
     id: [16]u8,
     clientid: u64,
     granted: ChannelAttrs,
@@ -259,6 +265,7 @@ pub const recordName = recovery_ops.recordName;
 pub const recordPath = recovery_ops.recordPath;
 pub const hasRecord = recovery_ops.hasRecord;
 pub const writeRecord = recovery_ops.writeRecord;
+pub const ensureRecord = recovery_ops.ensureRecord;
 pub const removeRecord = recovery_ops.removeRecord;
 pub const syncRecords = recovery_ops.syncRecords;
 pub const purgeRecords = recovery_ops.purgeRecords;

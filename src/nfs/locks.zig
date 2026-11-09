@@ -180,6 +180,7 @@ pub fn lock(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
         log("  LOCK \"{s}\" in the grace period -> grace", .{fh.label()});
         return result(w, .lock, .grace);
     }
+    s.ensureRecord(client) catch return result(w, .lock, .serverfault);
     var idx: usize = undefined;
     if (new_owner) {
         const sid = resolve(open_sid, seq) orelse return result(w, .lock, .bad_stateid);

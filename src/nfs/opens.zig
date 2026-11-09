@@ -287,6 +287,10 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         log("  OPEN \"{s}\" deny {d}: barge.deny not written ({t}) -> serverfault", .{ fh.label(), share_deny, err });
         return result(w, .open, .serverfault);
     };
+    s.ensureRecord(client) catch |err| {
+        log("  OPEN recovery record failed: {t}", .{err});
+        return result(w, .open, .serverfault);
+    };
     const upgraded = s.upgradeOpen(fh, share_access, share_deny, seq.clientid, owner);
     const slot = upgraded orelse s.allocOpen(fh, share_access, share_deny, seq.clientid, owner) orelse {
         log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.label(), max_opens });

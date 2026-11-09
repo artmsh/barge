@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Courtesy: a client silent for a lease keeps its record, session and opens and is renewed by its next SEQUENCE;
-ten leases of silence, or a ninth EXCHANGE_ID with the table full of silent clients, release one.
+ten leases of silence, or a new EXCHANGE_ID with the table full of silent clients, release one.
 
 usage: courtesy.py HOST PORT FILE LEASE {renew|ten|ninth}   (barge started with LEASE as its fifth argument)"""
 import socket, struct, sys, os, time
@@ -136,13 +136,13 @@ elif phase == 'ten':
     print(f'C silent for {10 * lease + 3} s (over ten leases): SEQUENCE ->', c.send([word(PUTROOTFH)])[0])
     print('C CREATE_SESSION on its clientid          ->', c.create())
 elif phase == 'ninth':
-    clients = [session_client(b'client %d' % i) for i in range(8)]
+    clients = [session_client(b'client %d' % i) for i in range(64)]
     st, r0 = clients[0].open(name); fh = r0['fh']
-    ninth = Client(b'client I')
-    print('ninth EXCHANGE_ID, eight live clients     ->', ninth.exchange())
-    silent(lease + 3, keep=clients[:1] + clients[7:])   # 0 (with an open) and 7 stay live; 1-6 go courtesy
-    print(f'{lease + 3} s later, clients 1-6 silent:')
-    print('ninth EXCHANGE_ID                         ->', ninth.exchange())
+    ninth = Client(b'client extra')
+    print('65th EXCHANGE_ID, 64 live clients     ->', ninth.exchange())
+    silent(lease + 3, keep=clients[:1] + clients[63:])   # 0 (with an open) and 63 stay live; 1-62 go courtesy
+    print(f'{lease + 3} s later, clients 1-62 silent:')
+    print('65th EXCHANGE_ID                         ->', ninth.exchange())
     print('client 0 READ (open held, live)           ->', clients[0].read(fh, r0['stateid'])[0])
-    answers = [c.send([word(PUTROOTFH)])[0] for c in clients[1:7]]
-    print('clients 1-6 SEQUENCE                      ->', answers, '(10052 = its record went to the ninth)')
+    answers = [c.send([word(PUTROOTFH)])[0] for c in clients[1:63]]
+    print('clients 1-62 SEQUENCE                      ->', answers, '(10052 = its record went to the ninth)')

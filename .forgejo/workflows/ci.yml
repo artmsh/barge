@@ -1,0 +1,45 @@
+name: Test, build and install
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+concurrency:
+  group: barge-main
+  cancel-in-progress: false
+jobs:
+  installer:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: laptop-mbp
+    steps:
+      - uses: actions/checkout@v4
+      - run: python3 -m unittest discover -s tools/ci -p 'test_*.py'
+  build:
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: installer
+    runs-on: mac
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify pinned toolchain
+        run: test "$(zig version)" = 0.17.1
+      - name: Format and regressions
+        run: |
+          zig fmt --check src build.zig
+          zig build test
+          python3 -m unittest discover -s tools/ci -p 'test_*.py'
+      - name: Cross-build NAS artifact
+        run: |
+          zig build -Doptimize=ReleaseSafe -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a --prefix nas
+          python3 tools/ci/artifact.py nas/bin/barge "${{ github.sha }}"
+      - uses: actions/upload-artifact@v3
+        with:
+          name: barge-${{ github.sha }}-arm-linux-musleabi
+          path: |
+            nas/bin/barge
+            nas/bin/barge.json
+      - name: Install successful current main (no service restart)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          test "$(git ls-remote origin refs/heads/main | cut -f1)" = "${{ github.sha }}" || { echo 'Superseded by newer main; skipping install'; exit 0; }
+          secretspec run --profile default --reason "Install tested barge main artifact" --provider env -- python3 tools/ci/deploy.py --sha "${{ github.sha }}" --sequence "${{ github.run_number }}"

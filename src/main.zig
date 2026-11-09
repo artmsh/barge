@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         _ = linux.sigprocmask(linux.SIG.BLOCK, &set, null);
         break :blk @intCast(linux.signalfd(-1, &set, linux.SFD.CLOEXEC));
     } else -1;
-    var threaded: Io.Threaded = .init(std.heap.page_allocator, .{});
+    var threaded: Io.Threaded = .init(std.heap.page_allocator, .{ .stack_size = 1 << 20 });
     defer threaded.deinit();
     const io = threaded.io();
 
@@ -55,6 +55,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         squash = .{ .uid = try std.fmt.parseInt(u32, arg[0..colon], 10), .gid = try std.fmt.parseInt(u32, arg[colon + 1 ..], 10) };
     };
     if (args.next()) |arg| logging.verbose = !std.mem.eql(u8, arg, "0");
+    const delegations_enabled = if (args.next()) |arg| !std.mem.eql(u8, arg, "0") else true;
     // A create's mode is the client's, which has applied its own umask.
     if (@import("builtin").os.tag == .linux) _ = std.os.linux.syscall1(.umask, 0) else _ = std.c.umask(0);
 
@@ -62,12 +63,15 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const seconds: u64 = @intCast(@divTrunc(now.raw.nanoseconds, std.time.ns_per_s));
     const export_dir = try Io.Dir.cwd().openDir(io, export_path, .{ .iterate = true });
     const key = try loadKey(io);
-    var server: Nfs4.Server = .{
+    const server = try std.heap.page_allocator.create(Nfs4.Server);
+    defer std.heap.page_allocator.destroy(server);
+    server.* = .{
         .limits = limits,
         .boot = seconds & 0xffff_ffff,
         .io = io,
         .export_dir = try Export.init(export_dir, export_path, key),
         .writable = writable,
+        .delegations_enabled = delegations_enabled,
     };
     server.export_dir.squash = squash;
     if (@import("builtin").os.tag == .linux) {
@@ -75,7 +79,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         server.export_dir.groups_len = if (std.os.linux.errno(n) == .SUCCESS) @intCast(n) else 0;
     }
     if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC));
-    const pool = try Pool.init(&server, if (buffers == 0) workers else buffers);
+    const pool = try Pool.init(server, if (buffers == 0) workers else buffers);
     const recorded = try denyRecorded(io);
     server.deny_grace = recorded != null;
     server.deny_recorded = recorded != null;
@@ -88,18 +92,18 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var listener = try listen(addr);
     defer listener.deinit(io);
     if (squash) |ids| log("all_squash: every client is uid {d} gid {d}", .{ ids.uid, ids.gid });
-    log("barge: NFSv4.1 and 4.2 on {f}, exporting \"{s}\" {s}, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} shared buffers, {d} s lease, read delegations {s}", .{ addr, export_path, if (writable) "read-write" else "read-only", limits.max_request, limits.slots, workers, pool.slots.len, limits.lease, if (Nfs4.delegations) "on" else "off" });
+    log("barge: NFSv4.1 and 4.2 on {f}, exporting \"{s}\" {s}, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} shared buffers, {d} s lease, read delegations {s}", .{ addr, export_path, if (writable) "read-write" else "read-only", limits.max_request, limits.slots, workers, pool.slots.len, limits.lease, if (Nfs4.delegations and delegations_enabled) "on" else "off" });
     if (server.reclaimers == 0)
         log("no client from the last instance to wait for: no grace period", .{})
     else
         log("grace period {d} s for the last instance's {d} client(s): reclaims, and {s}", .{ grace, server.reclaimers, if (recorded != null) "no new opens (barge.deny is here)" else "new opens that do not deny reads" });
     var connections: Io.Group = .init;
-    try connections.concurrent(io, laundromat, .{ io, &server });
-    if (Nfs4.delegations) try connections.concurrent(io, recaller, .{ &server, signals });
+    try connections.concurrent(io, laundromat, .{ io, server });
+    if (Nfs4.delegations) try connections.concurrent(io, recaller, .{ server, signals });
     while (true) {
         const stream = try listener.accept(io);
         log("connection from {f}", .{stream.socket.address});
-        connections.concurrent(io, connection, .{ io, &server, pool, stream, workers }) catch |err| {
+        connections.concurrent(io, connection, .{ io, server, pool, stream, workers }) catch |err| {
             log("connection error: {t}", .{err});
             stream.close(io);
         };

@@ -19,5 +19,7 @@ pub fn build(b: *std.Build) void {
     b.step("run", "Run barge").dependOn(&run.step);
 
     const tests = b.addTest(.{ .root_module = exe.root_module });
+    const install_tests = b.addInstallArtifact(tests, .{});
+    b.step("test-build", "Build a transferable regression executable").dependOn(&install_tests.step);
     b.step("test", "Run the tests").dependOn(&b.addRunArtifact(tests).step);
 }
