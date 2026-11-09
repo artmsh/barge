@@ -3,17 +3,69 @@
 Build: `zig build -Doptimize=ReleaseSafe -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a --prefix nas`,
 then `nas/openrc/install.sh`.
 
-Cutover, after #3 (SETATTR) lands — until then `>` onto an existing file, `touch`, `chmod`
-and `cp -p` fail with ENOTSUPP:
+The NAS already runs barge on port 2049. Installation does **not** restart,
+enable or stop any service. The running process keeps its old executable inode.
+Do not schedule unattended activation while #7 (barge#7)
+remains unresolved: macOS restart recovery can livelock even without delegations.
 
-```
-rc-service nfs stop && rc-update del nfs default   # kernel nfsd frees 2049
-rc-update add barge default && rc-service barge start
+The Forgejo workflow runs the installer integration tests on `laptop-mbp` and
+native Zig regressions/cross-build on the trusted `mac` runner. Prerequisites:
+Zig exactly 0.17.1, Python 3, Git, SSH/SCP, SecretSpec 0.21.1 and network access
+to Forgejo and `nas-root`. Both runners need the normal checkout action runtime;
+the Linux installer test requires `flock` and `sha256sum`. Failed checks block
+build/install; PRs from branches in this repository only run checks/build and archive artifacts.
+Fork PRs are skipped on these credentialed host runners. Pushes to current
+`main` install the tested ARM artifact, with SHA, SHA256, CPU and Zig provenance.
+A superseded main SHA is skipped; a remote lock and persistent sequence high-water
+mark prevent stale runs from replacing newer releases, including after rollback.
+
+The runner uses its existing SSH config/agent and verified known_hosts entry for
+`nas-root`; SSH is noninteractive with strict host-key checks. SecretSpec reads
+`secretspec.toml`, profile `default`, provider `env`. Optionally set
+`BARGE_SSH_IDENTITY` to the runner's provisioned identity file path through that
+provider. No private key or host-key bypass belongs in the repository.
+
+Uploads go to a temporary directory on `/usr/local`. Checksums and ARM ELF headers
+are checked before promotion. Immutable releases under `/usr/local/lib/barge/releases`
+contain the binary, service and provenance. Atomic replacement of `current`
+publishes them together; `previous` retains the preceding release. Bootstrap saves
+the pre-CI binary/service as `legacy`. Existing `/etc/conf.d/barge`, persistent
+state and exports are preserved; the default config is installed only if absent.
+A failed/interrupted upload leaves `current` intact. Unreferenced release/staging
+files may be removed manually after checking neither current nor previous uses them.
+
+Inspect installed provenance without activating:
+
+```sh
+ssh nas-root 'cat /usr/local/bin/barge.json; readlink /usr/local/lib/barge/current; sha256sum /usr/local/bin/barge'
 ```
 
-Clients mount paths below the export, at NFSv4.1:
-`192.168.88.22:/books /mnt/books nfs vers=4.1,...` (no rpcbind/mountd needed).
-Rollback: `rc-service barge stop; rc-update del barge default; rc-update add nfs default; rc-service nfs start`.
+To roll back the installed files without restarting the service (run on NAS):
+
+```sh
+flock /run/barge-deploy.lock sh -eu -c '
+  cd /usr/local/lib/barge
+  test -f previous/barge
+  rm -f .rollback.next
+  ln -s "$(readlink previous)" .rollback.next
+  mv -fT .rollback.next current
+  sync
+'
+```
+
+The sequence high-water mark is intentionally retained. A manual install consumes
+the next sequence; the next CI run with that same number is skipped. Prefer CI
+for normal installs. A retry verifies and reuses an immutable release left by an interrupted
+promotion. Never remove the current or previous release.
+
+Activation is a separate, supervised maintenance operation: coordinate mounted
+clients, run `rc-service barge restart`, verify process/OpenRC health and an NFS
+read, and roll back installed files if activation fails. Do not delete or restore
+`barge.key`, `barge.clients/` or `barge.deny` when rolling back executable files.
+For an intentional return to kernel nfsd, stop barge before taking port 2049.
+
+Clients mount paths below the export, at NFSv4.1 or 4.2:
+`192.168.88.22:/books /mnt/books nfs vers=4.2,...` (no rpcbind/mountd needed).
 
 With one squash identity (501:1000), a client reaches what group 1000 (share) may: `private` and
 `backups` were moved to group 1000 with `g+rwX` on 2026-11-08/09 (old modes and owners in

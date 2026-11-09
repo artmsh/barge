@@ -4,7 +4,7 @@ const Export = @import("../export.zig");
 const Xdr = @import("../xdr.zig");
 const Nfs4 = @import("protocol.zig");
 
-pub const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 52, 53, 55, 75 };
+pub const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 52, 53, 55, 75, 77 };
 pub const words = 3; // bit 75 lives in the third word
 
 pub const access_read: u32 = 0x01;
@@ -17,7 +17,7 @@ pub const access_all: u32 = 0x3f;
 
 /// The attributes that need the filesystem's statfs, not the file's stat.
 pub fn wantsFs(b: Bitmap) bool {
-    for ([_]u8{ 21, 22, 23, 42, 43, 44 }) |bit| if (b.has(bit)) return true;
+    for ([_]u8{ 21, 22, 23, 42, 43, 44, 77 }) |bit| if (b.has(bit)) return true;
     return false;
 }
 
@@ -202,6 +202,7 @@ pub fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export
             b.set(33);
             try b.write(v);
         },
+        77 => try v.word(fs.clone_blksize), // native filesystem reflink granularity
         else => unreachable,
     }
 }

@@ -12,7 +12,7 @@ unless asked.
 ```
 zig build -Doptimize=ReleaseFast
 zig build test
-./zig-out/bin/barge PORT DIR WORKERS SLOTS LEASE WRITABLE BUFFERS SQUASH LOG
+./zig-out/bin/barge PORT DIR WORKERS SLOTS LEASE WRITABLE BUFFERS SQUASH LOG DELEGATIONS
 ```
 
 Every argument is optional and positional.
@@ -28,6 +28,7 @@ Every argument is optional and positional.
 | BUFFERS | 0 | shared request/reply buffers; 0 = one per worker |
 | SQUASH | 0 | `UID:GID`: every client is this user (all_squash); changes run with these filesystem ids, so permissions and ownership are theirs. `0` = barge's own ids |
 | LOG | 1 | `0` drops the per-operation lines (COMPOUND and each op), for production |
+| DELEGATIONS | 1 | `0` disables read delegation grants for controlled diagnostics |
 
 ```
 sudo mount -t nfs -o vers=4.2,port=20490 HOST:/ /mnt/barge
@@ -39,7 +40,19 @@ barge writes into the directory it is started from, not into the export: `barge.
 `barge.deny` (present while a grace period is in force). Start it from the same directory
 every time, so the key and the records survive restarts.
 
-SETATTR is not implemented yet (#3): `touch`, `chmod`, `cp -p` and `>` onto an existing file fail. Byte-range locks are barge's own: they order NFS clients, not processes on the server. The NAS service is in `nas/openrc/`.
+SETATTR supports truncation, modes, ownership and timestamps. NFSv4.2 SEEK,
+ALLOCATE/DEALLOCATE, READ_PLUS (data and holes) and filesystem-dependent CLONE
+are implemented. Linux fallocate supplies allocation and hole punching; CLONE
+uses native reflinks (btrfs works; ext4 returns NOTSUPP). macOS server builds
+return NOTSUPP for allocation and CLONE. Byte-range locks are barge's own: they order NFS clients, not processes on the server. The NAS service is in `nas/openrc/`.
+
+Up to 64 live owners retain independent sessions; a 65th live owner receives
+RESOURCE. Recovery records are synced once before each owner first receives
+state; stateless sessions and anonymous reads create none.
+
+macOS restart recovery can still livelock (#7 (barge#7)),
+including with delegation grants disabled. Automated installs do not restart
+the running service.
 
 Delegations need Linux (inotify, `open_by_handle_at`); on macOS the server runs without
 them. Throughput is single-core bound per connection.
@@ -67,7 +80,7 @@ sessions and reply caches; `opens.zig` handles open owners and stateids;
 `delegations.zig` handles kernel leases and recalls; `files.zig` handles metadata,
 directory listings, READ, WRITE, COMMIT and COPY; `attributes.zig` encodes
 attributes; `recovery.zig` handles persistent records and restart grace;
-`background.zig` runs the sweeper and Linux notification loop.
+`extended.zig` implements sparse files, allocation and CLONE; `background.zig` runs the sweeper and Linux notification loop.
 
 The [tools guide](tools/README.md) lists experiment groups and invocation examples.
 

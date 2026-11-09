@@ -9,7 +9,6 @@ const Connection = @import("../transport.zig").Connection;
 const log = @import("../log.zig").log;
 const protocol = @import("protocol.zig");
 const Server = @import("server.zig");
-const minor = protocol.minor;
 const Status = protocol.Status;
 const cb_version = protocol.cb_version;
 const cb_recall = protocol.cb_recall;
@@ -29,7 +28,7 @@ const readStateid = @import("opens.zig").readStateid;
 /// (§10.2.1): the client returns it and opens again. The sweep revokes
 /// one that is not returned within a lease.
 pub fn grantRecalled(s: *Server, fh: Export.Fh, seq: *Sequenced) ?usize {
-    if (!delegations) return null;
+    if (!delegations or !s.delegations_enabled) return null;
     const i = for (s.delegs, 0..) |entry, i| {
         if (entry == null) break i;
     } else return null;
@@ -54,7 +53,7 @@ pub fn forget(s: *Server, conn: *Connection) void {
 /// lease on the file, which it refuses while anyone has it open for
 /// writing. A client holding one already gets the same one again.
 pub fn grant(s: *Server, fh: Export.Fh, want: u32, seq: *Sequenced) ?usize {
-    if (!delegations) return null;
+    if (!delegations or !s.delegations_enabled) return null;
     switch (want) {
         0, 0x100, 0x300 => {}, // no preference, WANT_READ_DELEG, WANT_ANY_DELEG
         else => return null, // WANT_NO_DELEG, WANT_WRITE_DELEG, WANT_CANCEL
@@ -121,13 +120,8 @@ pub fn watchInode(s: *Server, file: Io.File) ?i32 {
 /// The number and change time of the inode `file` holds: fstatat64
 /// with AT_EMPTY_PATH, the same syscall and record as Export.stat.
 pub fn inodeOf(file: Io.File) ?struct { ino: u64, ctime: Export.Stat.Time } {
-    var st: Export.Raw = undefined;
-    const rc = if (builtin.os.tag == .linux)
-        std.os.linux.syscall4(.fstatat64, @as(usize, @bitCast(@as(isize, file.handle))), @intFromPtr(""), @intFromPtr(&st), 0x1000) // AT_EMPTY_PATH
-    else
-        unreachable;
-    if (std.os.linux.errno(rc) != .SUCCESS) return null;
-    return .{ .ino = st.ino, .ctime = .{ .sec = st.ctime, .nsec = st.ctime_nsec } };
+    const st = Export.statAt(file.handle, "") catch return null;
+    return .{ .ino = st.ino, .ctime = st.ctime };
 }
 
 /// Give up delegation `i`: closing the descriptor ends the lease, and
@@ -213,6 +207,19 @@ pub fn callRecall(s: *Server, session: *Session, d: *Deleg, i: usize) !void {
     const conn = back.conn.?;
     var buf: [512]u8 = undefined;
     var w: Xdr.Writer = .{ .buf = &buf };
+    try encodeRecall(s, session, d, i, &w);
+    conn.write_mutex.lockUncancelable(s.io);
+    defer conn.write_mutex.unlock(s.io);
+    try Rpc.writeRecord(&conn.writer.interface, w.written());
+    back.seq +%= 1;
+    back.busy = true;
+    d.state = .recalled;
+    log("  CB_RECALL delegation {d} \"{s}\" -> clientid {x}, backchannel seq {d}, xid {x}", .{ i, d.fh.label(), d.clientid, back.seq, s.next_cb_xid });
+}
+
+/// Encode the actual RPC callback, shared by transport and wire regression tests.
+pub fn encodeRecall(s: *Server, session: *Session, d: *Deleg, i: usize, w: *Xdr.Writer) !void {
+    const back = &session.back;
     s.next_cb_xid += 1;
     try w.word(s.next_cb_xid);
     try w.word(@backingInt(Rpc.MsgType.call));
@@ -232,7 +239,7 @@ pub fn callRecall(s: *Server, session: *Session, d: *Deleg, i: usize) !void {
     try w.word(@backingInt(Rpc.AuthFlavor.none));
     try w.word(0);
     try w.bytes("barge recall");
-    try w.word(minor);
+    try w.word(session.minor);
     try w.word(0); // callback_ident: "MUST be ignored" in 4.1 (§2.10.2.1)
     try w.word(2);
     try w.word(cb_sequence);
@@ -243,16 +250,9 @@ pub fn callRecall(s: *Server, session: *Session, d: *Deleg, i: usize) !void {
     try w.word(0); // cachethis
     try w.word(0); // no referring calls
     try w.word(cb_recall);
-    try s.writeDelegStateid(&w, i);
+    try s.writeDelegStateid(w, i);
     try w.word(0); // truncate: false
     try w.bytes(d.fh.wire());
-    conn.write_mutex.lockUncancelable(s.io);
-    defer conn.write_mutex.unlock(s.io);
-    try Rpc.writeRecord(&conn.writer.interface, w.written());
-    back.seq +%= 1;
-    back.busy = true;
-    d.state = .recalled;
-    log("  CB_RECALL delegation {d} \"{s}\" -> clientid {x}, backchannel seq {d}, xid {x}", .{ i, d.fh.label(), d.clientid, back.seq, s.next_cb_xid });
 }
 
 /// Send the next recall this client is owed, if its backchannel slot

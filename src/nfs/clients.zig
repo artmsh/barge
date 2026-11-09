@@ -103,7 +103,7 @@ pub fn renew(s: *Server, c: *Client) void {
 /// held released, or kept "for a considerable period" while nothing
 /// conflicts. barge keeps it: the first sweep after the lease marks
 /// the client courtesy, and only `courtesy_leases` leases of silence
-/// release it (a ninth EXCHANGE_ID can release one sooner, see
+/// release it (a new EXCHANGE_ID can release one sooner, see
 /// `freeRecord`). A delegation a courtesy client holds is recalled
 /// like any other when a conflict comes, and revoked when the recall
 /// goes unanswered for a lease (§10.4.5). Returns how many records
@@ -182,20 +182,15 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
         @memcpy(record.owner[0..ownerid.len], ownerid);
         break :blk record;
     };
-    if (std.mem.eql(u8, &client.verifier, verifier)) {
+    if (client.clientid != 0 and std.mem.eql(u8, &client.verifier, verifier)) {
         // §18.35.4 case 2: the same client asking again gets the same answer
         log("    known owner, same verifier -> clientid {x} again", .{client.clientid});
     } else {
         // §18.35.4 case 5, or the new record above: a fresh client id, and whatever
         // session the owner had is gone with the instance that made it; so are its
         // opens, whose client id no session will carry again
-        var released: u32 = 0;
-        for (&s.opens) |*o| {
-            if (o.*) |held| if (held.clientid == client.clientid) {
-                o.* = null;
-                released += 1;
-            };
-        }
+        const first_exchange = client.clientid == 0;
+        const released = s.dropOpens(client.clientid);
         if (released > 0) log("    the old clientid {x}'s {d} open(s) released", .{ client.clientid, released });
         @memcpy(&client.verifier, verifier);
         if (client.clientid != 0) s.dropDelegs(client.clientid, "client rebooted");
@@ -207,7 +202,8 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
         client.renewed = s.now();
         client.courtesy = false;
         client.reclaimed = false;
-        client.recorded = s.hasRecord(client.owner[0..client.owner_len]);
+        client.persisted = false;
+        client.recorded = first_exchange and s.inGrace() and s.hasRecord(client.owner[0..client.owner_len]);
         if (client.recorded) log("    the last instance recorded this owner: it may reclaim", .{});
         log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
     }
@@ -229,7 +225,7 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
     return .ok;
 }
 
-pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection) !Status {
+pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, minor: u32) !Status {
     const clientid = try r.hyper();
     const seq = try r.word();
     const flags = try r.word();
@@ -289,7 +285,7 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
     var sessionid: [16]u8 = undefined;
     std.mem.writeInt(u64, sessionid[0..8], clientid, .big);
     std.mem.writeInt(u64, sessionid[8..16], seq, .big);
-    client.session = .{ .id = sessionid, .clientid = clientid, .granted = granted, .csr_flags = sessionFlags(flags), .back_attrs = backGranted(back) };
+    client.session = .{ .minor = minor, .id = sessionid, .clientid = clientid, .granted = granted, .csr_flags = sessionFlags(flags), .back_attrs = backGranted(back) };
     if (sessionFlags(flags) & create_session_flag_conn_back_chan != 0) {
         // §18.36.3: this connection is now also the session's backchannel
         client.session.?.back = .{ .conn = conn, .program = cb_program };
@@ -400,7 +396,8 @@ pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, p
     try w.word(slotid);
     try w.word(granted.maxrequests - 1);
     try w.word(granted.maxrequests - 1);
-    try w.word(0); // sr_status_flags
+    // RFC 8881 §18.46.3: keep reporting restart recovery until global completion.
+    try w.word(if (client.recorded and !client.reclaimed) 0x100 else 0); // RESTART_RECLAIM_NEEDED
     seq.seq_end = w.pos;
     return .ok;
 }

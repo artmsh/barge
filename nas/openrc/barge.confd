@@ -6,3 +6,6 @@
 #BARGE_SQUASH=501:1000
 # 1 = log every compound (debugging only: fills the root fs)
 #BARGE_LOG=0
+
+# 0 disables read delegation grants (diagnostics; does not cure issue #7)
+#BARGE_DELEGATIONS=1
