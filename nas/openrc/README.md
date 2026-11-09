@@ -12,7 +12,8 @@ The Forgejo workflow runs the installer integration tests on `laptop-mbp` and
 native Zig regressions/cross-build on the trusted `mac` runner. Prerequisites:
 Zig exactly 0.17.1, Python 3, Git, SSH/SCP, SecretSpec 0.21.1 and network access
 to Forgejo and `nas-root`. Both runners need the normal checkout action runtime;
-the Linux installer test requires `flock` and `sha256sum`. Failed checks block
+the Linux runner needs Nix; nix shell supplies Python, `flock` and
+`sha256sum` so installer integration cannot silently skip. Failed checks block
 build/install; PRs from branches in this repository only run checks/build and archive artifacts.
 Fork PRs are skipped on these credentialed host runners. Pushes to current
 `main` install the tested ARM artifact, with SHA, SHA256, CPU and Zig provenance.
