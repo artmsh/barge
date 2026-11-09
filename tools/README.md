@@ -39,3 +39,7 @@ Most shell experiments require the tutorial's NAS, SSH host aliases, mounted NFS
 clients and per-part binaries (`barge7`, `barge13`, etc.). Check their headers before
 running them. `benchmarks/sfprobe_basic.py` is the original CPU-only sendfile probe;
 `benchmarks/sfprobe.py` also measures NIC interrupts, softirqs and transmitted packets.
+
+`recovery/macos_held_read.py FILE --seconds 60` checks a held descriptor across
+a separately controlled disposable-server restart. See the
+[macOS recovery comparison](../docs/macos-recovery.md) for setup and limits.
