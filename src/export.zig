@@ -215,8 +215,8 @@ pub fn enter(e: *const Export) bool {
     const linux = std.os.linux;
     const one = [1]u32{ids.gid};
     _ = linux.setgroups(1, &one);
-    _ = linux.syscall1(.setfsgid32, ids.gid);
-    _ = linux.syscall1(.setfsuid32, ids.uid);
+    _ = linux.syscall1(if (@hasField(linux.SYS, "setfsgid32")) .setfsgid32 else .setfsgid, ids.gid);
+    _ = linux.syscall1(if (@hasField(linux.SYS, "setfsuid32")) .setfsuid32 else .setfsuid, ids.uid);
     return true;
 }
 
@@ -225,8 +225,8 @@ pub fn enter(e: *const Export) bool {
 pub fn leave(e: *const Export, entered: bool) void {
     if (builtin.os.tag != .linux or !entered) return;
     const linux = std.os.linux;
-    _ = linux.syscall1(.setfsuid32, linux.getuid());
-    _ = linux.syscall1(.setfsgid32, linux.getgid());
+    _ = linux.syscall1(if (@hasField(linux.SYS, "setfsuid32")) .setfsuid32 else .setfsuid, linux.getuid());
+    _ = linux.syscall1(if (@hasField(linux.SYS, "setfsgid32")) .setfsgid32 else .setfsgid, linux.getgid());
     _ = linux.setgroups(e.groups_len, &e.groups);
 }
 
@@ -482,7 +482,26 @@ pub const Stat = struct {
 /// `struct stat64` and the fstatat64 syscall; elsewhere it is libc's
 /// fstatat.
 pub const Raw = switch (builtin.os.tag) {
-    .linux => extern struct {
+    .linux => if (builtin.cpu.arch == .x86_64) extern struct {
+        dev: u64,
+        ino: u64,
+        nlink: u64,
+        mode: u32,
+        uid: u32,
+        gid: u32,
+        pad0: u32,
+        rdev: u64,
+        size: i64,
+        blksize: i64,
+        blocks: i64,
+        atime: i64,
+        atime_nsec: u64,
+        mtime: i64,
+        mtime_nsec: u64,
+        ctime: i64,
+        ctime_nsec: u64,
+        reserved: [3]i64,
+    } else extern struct {
         dev: u64,
         pad0: [4]u8,
         ino_truncated: u32,
@@ -519,7 +538,7 @@ pub fn stat(e: *const Export, io: Io, fh: Fh) !Stat {
 pub fn statAt(dirfd: i32, name: [*:0]const u8) !Stat {
     var st: Raw = undefined;
     const rc = if (builtin.os.tag == .linux)
-        std.os.linux.syscall4(.fstatat64, @as(usize, @bitCast(@as(isize, dirfd))), @intFromPtr(name), @intFromPtr(&st), if (name[0] == 0) 0x1100 else 0x100) // AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW
+        std.os.linux.syscall4(if (@hasField(std.os.linux.SYS, "fstatat64")) .fstatat64 else .newfstatat, @as(usize, @bitCast(@as(isize, dirfd))), @intFromPtr(name), @intFromPtr(&st), if (name[0] == 0) 0x1100 else 0x100) // AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW
     else if (name[0] == 0)
         std.c.fstat(dirfd, &st)
     else
@@ -540,9 +559,9 @@ pub fn statAt(dirfd: i32, name: [*:0]const u8) !Stat {
         .gid = @intCast(st.gid),
         .size = @intCast(st.size),
         .used = @as(u64, @intCast(st.blocks)) * 512,
-        .atime = if (builtin.os.tag == .linux) .{ .sec = st.atime, .nsec = st.atime_nsec } else time(st.atime()),
-        .mtime = if (builtin.os.tag == .linux) .{ .sec = st.mtime, .nsec = st.mtime_nsec } else time(st.mtime()),
-        .ctime = if (builtin.os.tag == .linux) .{ .sec = st.ctime, .nsec = st.ctime_nsec } else time(st.ctime()),
+        .atime = if (builtin.os.tag == .linux) .{ .sec = st.atime, .nsec = @intCast(st.atime_nsec) } else time(st.atime()),
+        .mtime = if (builtin.os.tag == .linux) .{ .sec = st.mtime, .nsec = @intCast(st.mtime_nsec) } else time(st.mtime()),
+        .ctime = if (builtin.os.tag == .linux) .{ .sec = st.ctime, .nsec = @intCast(st.ctime_nsec) } else time(st.ctime()),
     };
 }
 
@@ -845,6 +864,7 @@ pub fn rights(e: *const Export, st: Stat) u32 {
 }
 
 pub const StatFs = struct {
+    clone_blksize: u32 = 4096,
     space_avail: u64 = 0,
     space_free: u64 = 0,
     space_total: u64 = 0,
@@ -854,7 +874,20 @@ pub const StatFs = struct {
 
 /// The ARM EABI `struct statfs64`, packed to 84 bytes, from fstatfs64 for
 /// the same reason `stat` uses fstatat64.
-const RawStatFs = extern struct {
+const RawStatFs = if (builtin.cpu.arch == .x86_64) extern struct {
+    type: u64,
+    bsize: u64,
+    blocks: u64,
+    bfree: u64,
+    bavail: u64,
+    files: u64,
+    ffree: u64,
+    fsid: [2]i32,
+    namelen: u64,
+    frsize: u64,
+    flags: u64,
+    spare: [4]u64,
+} else extern struct {
     type: u32,
     bsize: u32,
     blocks: u64 align(4),
@@ -873,8 +906,13 @@ const RawStatFs = extern struct {
 pub fn statfs(e: *const Export) !StatFs {
     if (builtin.os.tag == .linux) {
         var raw: RawStatFs = undefined;
-        try rcCheck(std.os.linux.syscall3(.fstatfs64, @as(usize, @bitCast(@as(isize, e.dir.handle))), @sizeOf(RawStatFs), @intFromPtr(&raw)));
+        const rc = if (@hasField(std.os.linux.SYS, "fstatfs64"))
+            std.os.linux.syscall3(.fstatfs64, @as(usize, @bitCast(@as(isize, e.dir.handle))), @sizeOf(RawStatFs), @intFromPtr(&raw))
+        else
+            std.os.linux.syscall2(.fstatfs, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&raw));
+        try rcCheck(rc);
         return .{
+            .clone_blksize = @intCast(raw.bsize),
             .space_avail = raw.bavail * raw.frsize,
             .space_free = raw.bfree * raw.frsize,
             .space_total = raw.blocks * raw.frsize,
@@ -885,6 +923,7 @@ pub fn statfs(e: *const Export) !StatFs {
     var fs: Statfs = undefined;
     if (fstatfs(e.dir.handle, &fs) != 0) return error.NoFsid;
     return .{
+        .clone_blksize = fs.bsize,
         .space_avail = fs.bavail * fs.bsize,
         .space_free = fs.bfree * fs.bsize,
         .space_total = fs.blocks * fs.bsize,

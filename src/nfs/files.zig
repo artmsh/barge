@@ -122,7 +122,7 @@ pub fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) 
         const linux = std.os.linux;
         if (cookie != 0) {
             var at: i64 = 0;
-            const rc = linux.llseek(dir.handle, @bitCast(cookie), &at, linux.SEEK.SET);
+            const rc = if (@sizeOf(usize) == 4) linux.llseek(dir.handle, @bitCast(cookie), &at, linux.SEEK.SET) else linux.lseek(dir.handle, @bitCast(cookie), linux.SEEK.SET);
             if (linux.errno(rc) != .SUCCESS) return l.fail(.bad_cookie);
         }
         var buf: [8192]u8 align(8) = undefined;

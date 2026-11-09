@@ -3,7 +3,6 @@ const std = @import("std");
 const Io = std.Io;
 const log = @import("../log.zig").log;
 const Server = @import("server.zig");
-const max_records = Server.max_records;
 const deny_read = Server.deny_read;
 const records_dir = Server.records_dir;
 
@@ -16,13 +15,13 @@ pub fn recordDeny(s: *Server) !void {
     if (s.deny_recorded) return;
     var buf: [16]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "{d}\n", .{s.limits.lease});
-    const file = try Io.Dir.cwd().createFile(s.io, "barge.deny", .{});
+    const file = try s.state_dir.createFile(s.io, "barge.deny", .{});
     defer file.close(s.io);
     try file.writePositionalAll(s.io, text, 0);
     try file.sync(s.io);
-    const dir = try Io.Dir.cwd().openDir(s.io, ".", .{});
+    const dir = try s.state_dir.openDir(s.io, ".", .{ .iterate = true });
     defer dir.close(s.io);
-    _ = std.posix.system.fsync(dir.handle);
+    try (Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(s.io);
     s.deny_recorded = true;
     log("  barge.deny written: an open denies reads", .{});
 }
@@ -32,7 +31,7 @@ pub fn recordDeny(s: *Server) !void {
 pub fn sweepDeny(s: *Server) void {
     if (!s.deny_recorded or s.inGrace()) return;
     for (s.opens) |entry| if (entry) |o| if (o.deny & deny_read != 0) return;
-    Io.Dir.cwd().deleteFile(s.io, "barge.deny") catch |err| return log("barge.deny not removed: {t}", .{err});
+    s.state_dir.deleteFile(s.io, "barge.deny") catch |err| return log("barge.deny not removed: {t}", .{err});
     s.deny_recorded = false;
     log("barge.deny removed: the grace period is over and no open denies reads", .{});
 }
@@ -52,29 +51,40 @@ pub fn recordPath(buf: *[records_dir.len + 33]u8, owner: []const u8) []const u8 
 
 pub fn hasRecord(s: *Server, owner: []const u8) bool {
     var buf: [records_dir.len + 33]u8 = undefined;
-    Io.Dir.cwd().access(s.io, recordPath(&buf, owner), .{}) catch return false;
+    s.state_dir.access(s.io, recordPath(&buf, owner), .{}) catch return false;
     return true;
 }
 
-/// §8.4.3's record, written when the client sends RECLAIM_COMPLETE,
+/// §8.4.3's record, written before the first state grant,
 /// as nfsd writes its: from here on, the next instance lets this
 /// owner reclaim. The file holds the owner, for whoever lists the
 /// directory; the name is what barge looks up.
 pub fn writeRecord(s: *Server, owner: []const u8) !void {
     var buf: [records_dir.len + 33]u8 = undefined;
     const path = recordPath(&buf, owner);
-    const file = try Io.Dir.cwd().createFile(s.io, path, .{});
+    var temporary: [records_dir.len + 38]u8 = undefined;
+    const staging = try std.fmt.bufPrint(&temporary, "{s}.tmp", .{path});
+    const file = try s.state_dir.createFile(s.io, staging, .{});
     defer file.close(s.io);
+    defer s.state_dir.deleteFile(s.io, staging) catch {};
     try file.writePositionalAll(s.io, owner, 0);
     try file.sync(s.io);
+    try s.state_dir.rename(staging, s.state_dir, path, s.io);
     try s.syncRecords();
     log("  record {s} written", .{path[records_dir.len + 1 ..]});
+}
+
+/// Called under the server lock, before publishing any open/lock/delegation state.
+pub fn ensureRecord(s: *Server, client: *Server.Client) !void {
+    if (client.persisted) return;
+    try s.writeRecord(client.owner[0..client.owner_len]);
+    client.persisted = true;
 }
 
 pub fn removeRecord(s: *Server, owner: []const u8, why: []const u8) void {
     var buf: [records_dir.len + 33]u8 = undefined;
     const path = recordPath(&buf, owner);
-    Io.Dir.cwd().deleteFile(s.io, path) catch |err| switch (err) {
+    s.state_dir.deleteFile(s.io, path) catch |err| switch (err) {
         error.FileNotFound => return,
         else => return log("record {s} not removed: {t}", .{ path, err }),
     };
@@ -85,9 +95,9 @@ pub fn removeRecord(s: *Server, owner: []const u8, why: []const u8) void {
 /// The directory entry is what the next instance finds, so the
 /// directory is synced after every record written or removed.
 pub fn syncRecords(s: *Server) !void {
-    const dir = try Io.Dir.cwd().openDir(s.io, records_dir, .{});
+    const dir = try s.state_dir.openDir(s.io, records_dir, .{ .iterate = true });
     defer dir.close(s.io);
-    _ = std.posix.system.fsync(dir.handle);
+    try (Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(s.io);
 }
 
 /// Once the grace period is over, the record of every client that has
@@ -97,27 +107,38 @@ pub fn syncRecords(s: *Server) !void {
 /// names are read before anything is removed, as nfsd reads them.
 pub fn purgeRecords(s: *Server) void {
     if (s.purged or s.inGrace()) return;
-    s.purged = true;
-    var dir = Io.Dir.cwd().openDir(s.io, records_dir, .{ .iterate = true }) catch |err| return log("records not listed: {t}", .{err});
+    var dir = s.state_dir.openDir(s.io, records_dir, .{ .iterate = true }) catch |err| return log("records not listed: {t}", .{err});
     defer dir.close(s.io);
-    var names: [max_records][32]u8 = undefined;
-    var n: usize = 0;
+    var names: std.ArrayList([32]u8) = .empty;
+    defer names.deinit(std.heap.page_allocator);
     var it = dir.iterate();
-    while (it.next(s.io) catch null) |entry| {
-        if (entry.name.len != 32 or n == max_records) continue;
-        names[n] = entry.name[0..32].*;
-        n += 1;
+    while (it.next(s.io) catch return) |entry| {
+        if (entry.name.len != 32) continue;
+        names.append(std.heap.page_allocator, entry.name[0..32].*) catch return;
     }
     var removed: u32 = 0;
-    for (names[0..n]) |name| {
+    for (names.items) |name| {
         const finished = for (&s.clients) |*entry| {
             if (entry.*) |*c| if (c.reclaimed and std.mem.eql(u8, &recordName(c.owner[0..c.owner_len]), &name)) break true;
         } else false;
         if (finished) continue;
-        dir.deleteFile(s.io, &name) catch continue;
+        // State reconstructed by an incomplete reclaimer cannot outlive its
+        // eligibility record. Invalidate its session too, so it must establish
+        // a fresh identity before obtaining new state (and a new durable record).
+        for (&s.clients, 0..) |*entry, i| {
+            if (entry.*) |*c| if (!c.reclaimed and std.mem.eql(u8, &recordName(c.owner[0..c.owner_len]), &name)) {
+                s.releaseClient(i, "did not complete reclaim", s.now() - c.renewed);
+                break;
+            };
+        }
+        dir.deleteFile(s.io, &name) catch |err| switch (err) {
+            error.FileNotFound => {},
+            else => continue,
+        };
         removed += 1;
     }
-    if (removed > 0) s.syncRecords() catch {};
+    if (removed > 0) s.syncRecords() catch return;
+    s.purged = true;
     log("grace period over: {d} of the last instance's {d} client(s) did not finish reclaiming, their records removed", .{ removed, s.reclaimers });
 }
 
@@ -160,6 +181,8 @@ pub fn countRecords(io: Io) !u32 {
     defer dir.close(io);
     var it = dir.iterate();
     var n: u32 = 0;
-    while (try it.next(io)) |_| n += 1;
+    while (try it.next(io)) |entry| if (entry.name.len == 32) {
+        n += 1;
+    };
     return n;
 }

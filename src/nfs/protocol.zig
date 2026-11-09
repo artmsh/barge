@@ -7,7 +7,6 @@ pub const Server = @import("server.zig");
 
 pub const program = 100003;
 pub const version = 4;
-pub const minor = 1;
 
 pub const Proc = enum(u32) { null = 0, compound = 1, _ };
 
@@ -68,7 +67,7 @@ pub const Op = enum(u32) {
     want_delegation = 56,
     destroy_clientid = 57,
     reclaim_complete = 58,
-    // NFSv4.2 (RFC 7862 §15): barge implements copy; the rest are named
+    // NFSv4.2 (RFC 7862 §15): unsupported operations are named
     // so a minor-version-2 compound gets NFS4ERR_NOTSUPP, not OP_ILLEGAL.
     allocate = 59,
     copy = 60,
@@ -94,6 +93,7 @@ pub const Status = enum(u32) {
     access = 13,
     exist = 17,
     xdev = 18,
+    nxio = 6,
     notdir = 20,
     isdir = 21,
     inval = 22,

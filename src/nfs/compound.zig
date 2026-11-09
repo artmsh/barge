@@ -86,7 +86,7 @@ pub fn startsCompound(op: Op) bool {
 pub fn changesState(op: Op) bool {
     return switch (op) {
         .exchange_id, .create_session, .destroy_session, .destroy_clientid, .open, .close, .delegreturn => true,
-        .lock, .lockt, .locku, .open_downgrade, .test_stateid, .free_stateid => true,
+        .lock, .lockt, .locku, .open_downgrade, .test_stateid, .free_stateid, .reclaim_complete => true,
         else => false,
     };
 }
@@ -141,9 +141,13 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         .openattr => return @import("named.zig").openattr(s, r, w, current),
         .write => return s.writeOp(r, w, current.*, seq),
         .commit => return s.commitOp(r, w, current.*),
+        .seek => return @import("extended.zig").seek(s, r, w, current.*, seq),
+        .allocate, .deallocate => return @import("extended.zig").allocate(s, op, r, w, current.*, seq),
+        .read_plus => return @import("extended.zig").readPlus(s, r, w, current.*, seq),
+        .clone => return @import("extended.zig").clone(s, r, w, current.*, saved.*, seq),
         .copy => return s.copyOp(r, w, current.*, saved.*, seq),
         .exchange_id => return s.exchangeId(r, w),
-        .create_session => return s.createSession(r, w, seq.conn),
+        .create_session => return s.createSession(r, w, seq.conn, seq.minor),
         .savefh => {
             const fh = current.* orelse return result(w, op, .nofilehandle);
             saved.* = fh;
@@ -315,10 +319,6 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             }
             client.reclaimed = true;
             log("  RECLAIM_COMPLETE from clientid {x}: its reclaims are over", .{seq.clientid});
-            s.writeRecord(client.owner[0..client.owner_len]) catch |err| {
-                log("  RECLAIM_COMPLETE from clientid {x}: record not written ({t}) -> serverfault", .{ seq.clientid, err });
-                return result(w, op, .serverfault);
-            };
             if (client.recorded and s.inGrace()) {
                 s.completed += 1;
                 if (s.completed >= s.reclaimers) {
