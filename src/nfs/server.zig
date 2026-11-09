@@ -314,6 +314,7 @@ pub const cut = locks_ops.cut;
 pub const classify = locks_ops.classify;
 const files_ops = @import("files.zig");
 pub const getattr = files_ops.getattr;
+pub const verify = files_ops.verify;
 pub const accessOp = files_ops.accessOp;
 pub const readdir = files_ops.readdir;
 pub const read = files_ops.read;

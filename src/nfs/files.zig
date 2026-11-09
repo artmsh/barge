@@ -31,6 +31,41 @@ pub fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) 
     return .ok;
 }
 
+/// VERIFY and NVERIFY (RFC 8881 §18.31, §18.15): the given fattr4
+/// against the one GETATTR would answer for the same bitmap, byte for
+/// byte. The macOS client puts an NVERIFY of the named attribute's
+/// change in every xattr read, and gives up on the whole compound when
+/// it is NOTSUPP.
+pub fn verify(s: *Server, op: protocol.Op, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+    const requested = try Attrs.readBitmap(r);
+    const given = try r.bytes();
+    const fh = current orelse return result(w, op, .nofilehandle);
+    for (0..Attrs.words * 32) |i| {
+        const bit: u8 = @intCast(i);
+        if (!requested.has(bit)) continue;
+        // rdattr_error and the write-only ones cannot be compared (§18.31.3)
+        if (bit == 11 or std.mem.indexOfScalar(u8, &Attrs.write_only, bit) != null) return result(w, op, .inval);
+        if (std.mem.indexOfScalar(u8, &Attrs.supported, bit) == null) return result(w, op, .attrnotsupp);
+    }
+    var st = named.statFh(s, fh) catch |err| {
+        log("  {t} \"{s}\" -> {t}", .{ op, fh.label(), err });
+        return result(w, op, .noent);
+    };
+    if (requested.has(7)) st.has_named = named.hasNamed(s, fh);
+    var scratch: [1024]u8 = undefined;
+    var v: Xdr.Writer = .{ .buf = &scratch };
+    for (Attrs.supported) |bit| {
+        if (requested.has(bit)) try Attrs.value(&v, bit, fh, st, fsFor(s, requested), s.limits);
+    }
+    const same = std.mem.eql(u8, v.written(), given);
+    const status: Status = switch (op) {
+        .verify => if (same) .ok else .not_same,
+        else => if (same) .same else .ok,
+    };
+    log("  {t} \"{s}\": {d} attributes {s} -> {t}", .{ op, fh.label(), requested.count(), if (same) "match" else "differ", status });
+    return result(w, op, status);
+}
+
 /// The filesystem's numbers, when the bitmap asks for one of them.
 fn fsFor(s: *Server, requested: Attrs.Bitmap) Export.StatFs {
     if (!Attrs.wantsFs(requested)) return .{};
@@ -585,6 +620,19 @@ pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sav
     return .ok;
 }
 
+/// What a SETATTR asks for, before anything is tried.
+fn logSettable(fh: Export.Fh, a: Attrs.Settable) void {
+    var buf: [160]u8 = undefined;
+    var out: std.Io.Writer = .fixed(&buf);
+    if (a.size) |v| out.print(" size={d}", .{v}) catch {};
+    if (a.mode) |v| out.print(" mode={o}", .{v}) catch {};
+    if (a.uid) |v| out.print(" uid={d}", .{v}) catch {};
+    if (a.gid) |v| out.print(" gid={d}", .{v}) catch {};
+    if (a.atime != null) out.print(" atime", .{}) catch {};
+    if (a.mtime != null) out.print(" mtime", .{}) catch {};
+    log("  SETATTR \"{s}\" asks:{s}", .{ fh.label(), out.buffered() });
+}
+
 /// SETATTR (§18.30): size, mode, owner, group and the two times, in
 /// that order, each as the squashed client (Export.Setter). A size
 /// change names a stateid that may write the file, or the anonymous or
@@ -598,6 +646,7 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
         else => return err,
     };
     const fh = current orelse return setattrResult(w, .nofilehandle, done);
+    logSettable(fh, attrs);
     if (!s.writable) return setattrResult(w, .rofs, done);
     if (attrs.size != null) {
         const sid = resolve(given, seq) orelse return setattrResult(w, .bad_stateid, done);

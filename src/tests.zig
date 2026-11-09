@@ -1175,3 +1175,36 @@ test "named attributes: OPENATTR, OPEN with create, WRITE, READ, READDIR and REM
     try std.testing.expectEqual(0, res.status);
     try std.testing.expectError(error.NoAttr, server.export_dir.xattrGet(fh, "com.test", &buf));
 }
+
+test "VERIFY and NVERIFY compare a fattr4 with the object's: size 10 matches, size 11 does not, rdattr_error is INVAL" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "0123456789" });
+    const sid: [16]u8 = @splat(0xac);
+    var server: Nfs4.Server = .{ .boot = 1, .io = io, .export_dir = try testExport(tmp.dir) };
+    testSession(&server, sid, 16);
+    var conn = testConn(&server);
+    var c: Comp = .{};
+    const Case = struct { op: Nfs4.Op, bit: u5, size: u64, want: Nfs4.Status };
+    for ([_]Case{
+        .{ .op = .verify, .bit = 4, .size = 10, .want = .ok },
+        .{ .op = .verify, .bit = 4, .size = 11, .want = .not_same },
+        .{ .op = .nverify, .bit = 4, .size = 10, .want = .same },
+        .{ .op = .nverify, .bit = 4, .size = 11, .want = .ok },
+        .{ .op = .verify, .bit = 11, .size = 0, .want = .inval },
+    }) |k| {
+        var a = try c.begin(&server, 3);
+        try lookupPath(a, &.{"f"});
+        try a.word(@backingInt(k.op));
+        try a.word(1);
+        try a.word(@as(u32, 1) << k.bit);
+        var v: [8]u8 = undefined;
+        std.mem.writeInt(u64, &v, k.size, .big);
+        try a.bytes(&v);
+        var res = try c.run(&server, &conn);
+        try expectOp(&res.r, .putrootfh, .ok);
+        try expectOp(&res.r, .lookup, .ok);
+        try expectOp(&res.r, k.op, k.want);
+    }
+}
