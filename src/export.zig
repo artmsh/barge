@@ -742,6 +742,14 @@ pub const Setter = struct {
     e: *const Export,
     fd: i32,
     path: [1025]u8 = undefined,
+    /// Run chmod and utimes with barge's own ids, not the squashed
+    /// client's: for a file the squashed client may write but does not
+    /// own (see Server.setattr).
+    own_ids: bool = false,
+
+    fn enter(st: *const Setter) bool {
+        return if (st.own_ids) false else st.e.enter();
+    }
 
     pub fn init(e: *const Export, fh: Fh) !Setter {
         var st: Setter = .{ .e = e, .fd = try e.resolve(&fh, .look) };
@@ -784,7 +792,7 @@ pub const Setter = struct {
     }
 
     pub fn chmod(st: *const Setter, mode: u32) !void {
-        const as = st.e.enter();
+        const as = st.enter();
         defer st.e.leave(as);
         if (builtin.os.tag == .linux)
             try rcCheck(std.os.linux.fchmodat(std.os.linux.AT.FDCWD, st.z(), mode))
@@ -804,7 +812,7 @@ pub const Setter = struct {
     }
 
     pub fn utimes(st: *const Setter, atime: ?SetTime, mtime: ?SetTime) !void {
-        const as = st.e.enter();
+        const as = st.enter();
         defer st.e.leave(as);
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
