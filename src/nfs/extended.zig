@@ -1,0 +1,204 @@
+//! Optional NFSv4.2 sparse-file, allocation and reflink operations (RFC 7862).
+const std = @import("std");
+const builtin = @import("builtin");
+const Xdr = @import("../xdr.zig");
+const Export = @import("../export.zig");
+const Server = @import("server.zig");
+const protocol = @import("protocol.zig");
+const Status = protocol.Status;
+const Op = protocol.Op;
+const Stateid = Server.Stateid;
+const Sequenced = Server.Sequenced;
+const opens = @import("opens.zig");
+const compound = @import("compound.zig");
+const result = compound.result;
+const fsStatus = compound.fsStatus;
+
+fn validate(s: *Server, sid: Stateid, fh: Export.Fh, seq: *Sequenced, write: bool) Status {
+    const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
+    const bypass = sid.seqid == 0xffffffff and std.mem.allEqual(u8, &sid.other, 0xff);
+    s.hold();
+    defer s.release();
+    if (!write and (anonymous or bypass)) {
+        if (s.inGrace() and s.deny_grace) return .grace;
+        if (!bypass and s.shareConflict(fh, 1, 0, seq.clientid)) return .share_denied;
+        return .ok;
+    }
+    if (s.ioOpen(sid, fh, seq.clientid)) |held| {
+        if (held.status != .ok) return held.status;
+        if (s.opens[held.slot].?.access & @as(u32, if (write) 2 else 1) == 0) return .openmode;
+        return .ok;
+    }
+    if (!write and s.lookupDeleg(sid, fh, seq.clientid) != null) return .ok;
+    return .bad_stateid;
+}
+
+fn regular(s: *Server, fh: Export.Fh, write: bool) !void {
+    if (fh.named() != .plain) return error.WrongType;
+    const st = try s.export_dir.stat(s.io, fh);
+    if (st.kind == .directory) return error.IsDir;
+    if (st.kind == .symlink) return error.Symlink;
+    if (st.kind != .file) return error.WrongType;
+    if (s.export_dir.rights(st) & @as(u32, if (write) 2 else 4) == 0) return error.Access;
+}
+
+fn status(err: anyerror) Status {
+    return switch (err) {
+        error.WrongType => .wrong_type,
+        error.IsDir => .isdir,
+        error.Symlink => .symlink,
+        error.Unsupported => .notsupp,
+        error.NoExtent => .nxio,
+        else => fsStatus(err),
+    };
+}
+
+/// Native lseek handles both 32-bit Linux (_llseek) and Darwin's reversed constants.
+pub fn extent(fd: i32, offset: u64, hole: bool) !?u64 {
+    if (offset > std.math.maxInt(i64)) return error.Invalid;
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        const whence: u32 = if (hole) 4 else 3;
+        var found: i64 = 0;
+        const rc = if (@sizeOf(usize) == 4)
+            linux.llseek(fd, @intCast(offset), &found, whence)
+        else
+            linux.lseek(fd, @intCast(offset), whence);
+        if (linux.errno(rc) == .NXIO) return null;
+        if (linux.errno(rc) == .INVAL or linux.errno(rc) == .OPNOTSUPP) return error.Unsupported;
+        try Export.check(linux.errno(rc));
+        return if (@sizeOf(usize) == 4) @intCast(found) else rc;
+    }
+    const rc = std.c.lseek(fd, @intCast(offset), if (hole) 3 else 4);
+    if (rc < 0) {
+        const e = std.posix.errno(rc);
+        if (e == .NXIO) return null;
+        if (e == .INVAL or e == .OPNOTSUPP) return error.Unsupported;
+        try Export.check(e);
+    }
+    return @intCast(rc);
+}
+
+pub fn seek(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
+    const sid = opens.resolve(try opens.readStateid(r), seq) orelse return result(w, .seek, .bad_stateid);
+    const offset = try r.hyper();
+    const what = try r.word();
+    const fh = current orelse return result(w, .seek, .nofilehandle);
+    if (what > 1) return result(w, .seek, .inval);
+    const valid = validate(s, sid, fh, seq, false);
+    if (valid != .ok) return result(w, .seek, valid);
+    regular(s, fh, false) catch |err| return result(w, .seek, status(err));
+    var file = s.export_dir.openFile(s.io, fh) catch |err| return result(w, .seek, status(err));
+    defer file.close(s.io);
+    const st = try Export.statAt(file.handle, "");
+    if (offset > st.size) return result(w, .seek, .nxio);
+    const found = extent(file.handle, offset, what == 1) catch |err| return result(w, .seek, status(err));
+    const at = found orelse st.size;
+    _ = try result(w, .seek, .ok);
+    try w.word(@intFromBool(at >= st.size));
+    try w.hyper(at);
+    return .ok;
+}
+
+pub fn allocate(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
+    const sid = opens.resolve(try opens.readStateid(r), seq) orelse return result(w, op, .bad_stateid);
+    const offset = try r.hyper();
+    const length = try r.hyper();
+    const fh = current orelse return result(w, op, .nofilehandle);
+    if (!s.writable) return result(w, op, .rofs);
+    if (length == 0 or offset > std.math.maxInt(i64) or length > std.math.maxInt(i64) - offset) return result(w, op, .inval);
+    const valid = validate(s, sid, fh, seq, true);
+    if (valid != .ok) return result(w, op, valid);
+    regular(s, fh, true) catch |err| return result(w, op, status(err));
+    if (builtin.os.tag != .linux) return result(w, op, .notsupp);
+    var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, op, status(err));
+    defer file.close(s.io);
+    const linux = std.os.linux;
+    const rc = linux.fallocate(file.handle, if (op == .deallocate) 3 else 0, @intCast(offset), @intCast(length));
+    if (linux.errno(rc) == .OPNOTSUPP or linux.errno(rc) == .NOSYS) return result(w, op, .notsupp);
+    Export.check(linux.errno(rc)) catch |err| return result(w, op, status(err));
+    return result(w, op, .ok);
+}
+
+/// Return a bounded DATA segment or a HOLE segment (RFC 7862 §15.10.3).
+pub fn readPlus(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
+    const sid = opens.resolve(try opens.readStateid(r), seq) orelse return result(w, .read_plus, .bad_stateid);
+    const offset = try r.hyper();
+    const asked = try r.word();
+    const fh = current orelse return result(w, .read_plus, .nofilehandle);
+    if (offset > std.math.maxInt(i64)) return result(w, .read_plus, .inval);
+    const valid = validate(s, sid, fh, seq, false);
+    if (valid != .ok) return result(w, .read_plus, valid);
+    regular(s, fh, false) catch |err| return result(w, .read_plus, status(err));
+    var file = s.export_dir.openFile(s.io, fh) catch |err| return result(w, .read_plus, status(err));
+    defer file.close(s.io);
+    const st = try Export.statAt(file.handle, "");
+    s.hold();
+    const session = &s.findClient(seq.clientid).?.session.?;
+    const limit = @min(session.granted.maxresponsesize, if (seq.cachethis) session.granted.maxresponsesize_cached else s.limits.max_response);
+    s.release();
+    const available = @min(w.buf.len, limit) -| w.pos;
+    if (available < 32) return error.NoSpace;
+    var data_end = st.size;
+    if (asked > 0 and offset < st.size) {
+        const next_data = extent(file.handle, offset, false) catch offset;
+        if (next_data == null or next_data.? > offset) {
+            if (available < 36) return error.NoSpace;
+            const end = @min(next_data orelse st.size, @min(st.size, offset + @as(u64, asked)));
+            _ = try result(w, .read_plus, .ok);
+            try w.word(@intFromBool(end >= st.size));
+            try w.word(1);
+            try w.word(1); // NFS4_CONTENT_HOLE
+            try w.hyper(offset);
+            try w.hyper(end - offset);
+            return .ok;
+        }
+        data_end = @min(st.size, (extent(file.handle, offset, true) catch st.size) orelse st.size);
+    }
+    const count: usize = @intCast(@min(asked, @min((available - 32) & ~@as(usize, 3), data_end -| offset)));
+    _ = try result(w, .read_plus, .ok);
+    const eof_at = try w.hole();
+    try w.word(1); // contents<>
+    try w.word(0); // NFS4_CONTENT_DATA
+    try w.hyper(offset);
+    const len_at = try w.hole();
+    const n = try file.readPositionalAll(s.io, w.room()[0..count], offset);
+    try w.advance(n);
+    w.patch(eof_at, @intFromBool(offset + n >= st.size));
+    w.patch(len_at, @intCast(n));
+    return .ok;
+}
+
+pub fn clone(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh, seq: *Sequenced) !Status {
+    const source_sid = opens.resolve(try opens.readStateid(r), seq) orelse return result(w, .clone, .bad_stateid);
+    const target_sid = opens.resolve(try opens.readStateid(r), seq) orelse return result(w, .clone, .bad_stateid);
+    const source_offset = try r.hyper();
+    const target_offset = try r.hyper();
+    const asked = try r.hyper();
+    const target = current orelse return result(w, .clone, .nofilehandle);
+    const source = saved orelse return result(w, .clone, .nofilehandle);
+    if (!s.writable) return result(w, .clone, .rofs);
+    for ([_]struct { Stateid, Export.Fh, bool }{ .{ source_sid, source, false }, .{ target_sid, target, true } }) |item| {
+        const valid = validate(s, item[0], item[1], seq, item[2]);
+        if (valid != .ok) return result(w, .clone, valid);
+        regular(s, item[1], item[2]) catch |err| return result(w, .clone, status(err));
+    }
+    const st = try s.export_dir.stat(s.io, source);
+    if (source_offset > st.size) return result(w, .clone, .inval);
+    const length = if (asked == 0) st.size - source_offset else asked;
+    if (length > st.size - source_offset or target_offset > std.math.maxInt(i64) or length > std.math.maxInt(i64) - target_offset) return result(w, .clone, .inval);
+    if (source.eql(&target) and source_offset < target_offset + length and target_offset < source_offset + length) return result(w, .clone, .inval);
+    if (builtin.os.tag != .linux) return result(w, .clone, .notsupp);
+    var input = s.export_dir.openFile(s.io, source) catch |err| return result(w, .clone, status(err));
+    defer input.close(s.io);
+    var output = s.export_dir.openWrite(s.io, target) catch |err| return result(w, .clone, status(err));
+    defer output.close(s.io);
+    const Range = extern struct { src_fd: i64, src_offset: u64, src_length: u64, dest_offset: u64 };
+    var range: Range = .{ .src_fd = input.handle, .src_offset = source_offset, .src_length = length, .dest_offset = target_offset };
+    if (length == 0) return result(w, .clone, .ok); // ioctl length=0 means through EOF
+    const linux = std.os.linux;
+    const rc = linux.ioctl(output.handle, 0x4020940d, @intFromPtr(&range)); // Linux FICLONERANGE
+    if (linux.errno(rc) == .OPNOTSUPP or linux.errno(rc) == .NOTTY or linux.errno(rc) == .NOSYS) return result(w, .clone, .notsupp);
+    Export.check(linux.errno(rc)) catch |err| return result(w, .clone, status(err));
+    return result(w, .clone, .ok);
+}

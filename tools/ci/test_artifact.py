@@ -1,0 +1,80 @@
+import hashlib
+import pathlib
+import tempfile
+import unittest
+from deploy import verify
+
+
+class ArtifactTests(unittest.TestCase):
+    def test_wrong_sha_checksum_toolchain_or_target_never_deploys(self):
+        with tempfile.TemporaryDirectory() as d:
+            binary = pathlib.Path(d)/'barge'; binary.write_bytes(b'artifact')
+            sha = 'a'*40
+            metadata = {'sha': sha, 'sha256': hashlib.sha256(b'artifact').hexdigest(),
+                        'zig': '0.17.1', 'cpu': 'generic+v7a', 'target': 'arm-linux-musleabi'}
+            verify(binary, metadata, sha)
+            for field in metadata:
+                broken = dict(metadata, **{field: 'wrong'})
+                with self.assertRaises(ValueError): verify(binary, broken, sha)
+            binary.write_bytes(b'interrupted upload')
+            with self.assertRaises(ValueError): verify(binary, metadata, sha)
+
+
+class PromotionTests(unittest.TestCase):
+    @unittest.skipUnless(__import__('shutil').which('flock') and __import__('shutil').which('sha256sum'), 'Linux installer integration runs on the NAS test host')
+    def test_atomic_release_rejects_bad_upload_and_stale_run(self):
+        import os
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            root = pathlib.Path(d)
+            binary_dir = root/'usr/local/bin'; binary_dir.mkdir(parents=True)
+            init = root/'etc/init.d'; init.mkdir(parents=True)
+            (binary_dir/'barge').write_bytes(b'old executable')
+            (init/'barge').write_bytes(b'old service')
+            config = root/'etc/conf.d'; config.mkdir()
+            (config/'barge').write_bytes(b'preserve config')
+            state = root/'var/lib/barge'; state.mkdir(parents=True)
+            (state/'barge.key').write_bytes(b'preserve handle key')
+            script = pathlib.Path(__file__).resolve().parents[2]/'nas/openrc/promote.sh'
+            def promote(sequence, payload, checksum=None):
+                import uuid
+                stage = binary_dir/('.barge-stage.'+uuid.uuid4().hex)
+                stage.mkdir()
+                (stage/'barge').write_bytes(payload)
+                (stage/'barge.initd').write_bytes(b'new service')
+                (stage/'barge.confd').write_bytes(b'default config')
+                (stage/'barge.json').write_text('{}')
+                digest = checksum or hashlib.sha256(payload).hexdigest()
+                return subprocess.run(['sh',str(script),str(stage),str(sequence),'a'*40,digest],
+                                      env=dict(os.environ,BARGE_INSTALL_ROOT=d),capture_output=True)
+            elf = bytearray(64); elf[:4]=b'\x7fELF'; elf[4]=1; elf[18]=40
+            self.assertNotEqual(0,promote(1,bytes(elf),'0'*64).returncode)
+            self.assertEqual(b'old executable',(binary_dir/'barge').read_bytes())
+            # An interruption after immutable staging must be resumable.
+            stage = binary_dir/'.barge-stage.interrupted'; stage.mkdir()
+            (stage/'barge').write_bytes(bytes(elf))
+            (stage/'barge.initd').write_bytes(b'new service')
+            (stage/'barge.confd').write_bytes(b'default config')
+            (stage/'barge.json').write_text('{}')
+            (stage/'sha').write_text('a'*40+'\n')
+            (stage/'sequence').write_text('2\n')
+            releases = root/'usr/local/lib/barge/releases'; releases.mkdir(parents=True,exist_ok=True)
+            stage.rename(releases/('2-'+'a'*40))
+            self.assertEqual(0,promote(2,bytes(elf)).returncode)
+            self.assertEqual(bytes(elf),(binary_dir/'barge').read_bytes())
+            self.assertEqual('2',(binary_dir/'barge.sequence').read_text().strip())
+            self.assertEqual(b'old executable',(root/'usr/local/lib/barge/previous/barge').read_bytes())
+            self.assertEqual(0,promote(1,b'older build').returncode)
+            self.assertEqual(bytes(elf),(binary_dir/'barge').read_bytes())
+            os.symlink('/interrupted',root/'usr/local/lib/barge/.current.next')
+            self.assertEqual(0,promote(3,bytes(elf)+b'next').returncode)
+            self.assertEqual(bytes(elf)+b'next',(binary_dir/'barge').read_bytes())
+            self.assertEqual(bytes(elf),(root/'usr/local/lib/barge/previous/barge').read_bytes())
+            base = root/'usr/local/lib/barge'
+            os.symlink(os.readlink(base/'previous'),base/'.rollback')
+            os.replace(base/'.rollback',base/'current')
+            self.assertEqual(bytes(elf),(binary_dir/'barge').read_bytes())
+            self.assertEqual(0,promote(3,b'stale after rollback').returncode)
+            self.assertEqual(bytes(elf),(binary_dir/'barge').read_bytes())
+            self.assertEqual(b'preserve config',(config/'barge').read_bytes())
+            self.assertEqual(b'preserve handle key',(state/'barge.key').read_bytes())

@@ -2,3 +2,5 @@ nas/bin
 zig-out
 __pycache__/
 .ua/.trash-*
+
+.zig-cache/

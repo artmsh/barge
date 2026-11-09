@@ -11,9 +11,10 @@ description="barge NFSv4.1/4.2 server"
 : ${BARGE_BUFFERS:=0}
 : ${BARGE_SQUASH:=501:1000}
 : ${BARGE_LOG:=0}
+: ${BARGE_DELEGATIONS:=1}
 : ${BARGE_STATE:=/var/lib/barge}
 command=/usr/local/bin/barge
-command_args="$BARGE_PORT $BARGE_DIR $BARGE_WORKERS $BARGE_SLOTS $BARGE_LEASE $BARGE_WRITABLE $BARGE_BUFFERS $BARGE_SQUASH $BARGE_LOG"
+command_args="$BARGE_PORT $BARGE_DIR $BARGE_WORKERS $BARGE_SLOTS $BARGE_LEASE $BARGE_WRITABLE $BARGE_BUFFERS $BARGE_SQUASH $BARGE_LOG $BARGE_DELEGATIONS"
 command_background=yes
 pidfile=/run/barge.pid
 # barge.key, barge.clients/ and barge.deny live in the working directory
