@@ -210,9 +210,7 @@ pub fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export
             .file => @backingInt(Ftype.reg),
             .directory => @backingInt(Ftype.dir),
             .symlink => @backingInt(Ftype.lnk),
-            // 4 is NF4CHR, sent since 0bc5b12 under a comment that called it
-            // NF4ATTRDIR (8); kept here so this commit changes no byte on the wire
-            .attrdir => @backingInt(Ftype.chr),
+            .attrdir => @backingInt(Ftype.attrdir),
             .named => @backingInt(Ftype.namedattr),
             .other => @backingInt(Ftype.fifo), // 7 is NF4FIFO (an old comment said NF4SOCK, 6)
         }),

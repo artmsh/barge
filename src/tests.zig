@@ -1310,6 +1310,36 @@ test "named attributes: OPENATTR, OPEN with create, WRITE, READ, READDIR and REM
     }
     try std.testing.expect(seen);
 
+    // The attribute directory is NF4ATTRDIR (8) and the attribute NF4NAMEDATTR (9). The macOS
+    // client neither lists nor removes in an attribute directory whose type is anything else.
+    a = try c.begin(server, 6);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.openattr));
+    try a.word(0);
+    for (0..2) |i| {
+        if (i == 1) {
+            try a.word(@backingInt(Nfs4.Op.lookup));
+            try a.bytes("com.test");
+        }
+        try a.word(@backingInt(Nfs4.Op.getattr));
+        try a.word(1);
+        try a.word(@as(u32, 1) << Nfs4.nfs4.Attr.type);
+    }
+    res = try c.run(server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .lookup, .ok);
+    try expectOp(&res.r, .openattr, .ok);
+    for ([_]Nfs4.nfs4.Ftype{ .attrdir, .namedattr }, 0..) |ftype, i| {
+        if (i == 1) try expectOp(&res.r, .lookup, .ok);
+        try expectOp(&res.r, .getattr, .ok);
+        const nw = try res.r.word(); // the answered bitmap: type alone
+        try std.testing.expectEqual(@as(u32, 1) << Nfs4.nfs4.Attr.type, try res.r.word());
+        for (1..nw) |_| try std.testing.expectEqual(0, try res.r.word());
+        var v: Xdr.Reader = .{ .buf = try res.r.bytes() };
+        try std.testing.expectEqual(@backingInt(ftype), try v.word());
+    }
+
     a = try c.begin(server, 4);
     try lookupPath(a, &.{"f"});
     try a.word(@backingInt(Nfs4.Op.openattr));
