@@ -90,7 +90,8 @@ pub const Client = struct {
     /// The lease ran out and nothing was released: the record, the
     /// session, the opens and the delegations are kept until another
     /// EXCHANGE_ID needs the record, a conflicting LOCK, LOCKT or OPEN
-    /// comes, or `courtesyLimit` passes (§8.4.3). (Part 7, exercise 1)
+    /// comes, an OPEN or LOCK finds a table full, or `courtesyLimit`
+    /// passes (§8.4.3). (Part 7, exercise 1)
     courtesy: bool = false,
     /// SEQUENCE may tell this client that its backchannel is down
     /// (SEQ4_STATUS_CB_PATH_DOWN), so that it binds a new connection with
@@ -108,16 +109,9 @@ pub const max_records = max_clients;
 /// op + status + sessionid + sequenceid + flags + two channel attribute blocks of up to eight words
 pub const create_reply_max = 4 + 4 + 16 + 4 + 4 + 2 * 32;
 /// How many leases of silence a courtesy client that holds nothing
-/// keeps its record and session for.
+/// keeps its record and session for. One that holds opens or
+/// delegations has no time limit (`courtesyLimit`).
 pub const courtesy_leases = 10;
-/// How long a courtesy client that holds opens or delegations keeps
-/// them, unless a conflict, an EXCHANGE_ID that needs its record, or a
-/// full open, lock or range table (`releaseIdlest`) comes first: a day.
-/// nfsd keeps such a client until memory runs short or its client count
-/// reaches its limit (nfs4_get_client_reaplist). Ten leases was 15 minutes on the NAS: a
-/// Mac asleep longer came back to BADSESSION, reclaimed its open after
-/// RECLAIM_COMPLETE, got NO_GRACE and BAD_STATEID, and looped (#7).
-pub const courtesy_hold_s = 24 * 60 * 60;
 pub const max_owner = 128;
 /// A client owner (EXCHANGE_ID's co_ownerid) may be as long as any
 /// opaque (NFS4_OPAQUE_LIMIT, RFC 8881 §2.4): macOS 27 sends 151 bytes.
