@@ -81,3 +81,24 @@ class PromotionTests(unittest.TestCase):
             self.assertEqual(bytes(elf),(binary_dir/'barge').read_bytes())
             self.assertEqual(b'preserve config',(config/'barge').read_bytes())
             self.assertEqual(b'preserve handle key',(state/'barge.key').read_bytes())
+
+
+class ServiceTests(unittest.TestCase):
+    def test_init_script_reads_conf_d_itself(self):
+        # openrc-run resolves the /etc/init.d/barge symlink into the release and
+        # then looks for conf.d next to the release, so the script reads it itself.
+        import os
+        import subprocess
+        initd = pathlib.Path(__file__).resolve().parents[2]/'nas/openrc/barge.initd'
+        with tempfile.TemporaryDirectory() as d:
+            conf = pathlib.Path(d)/'barge'
+            conf.write_text('BARGE_LEASE=30\nBARGE_CLIENTS=192.168.88.42,192.168.88.33\n')
+            env = dict(os.environ, BARGE_CONF=str(conf))
+            args = subprocess.run(['sh', '-c', f'. "{initd}"; printf %s "$command_args"'],
+                                  env=env, check=True, capture_output=True, text=True).stdout.split()
+            self.assertEqual(args[4], '30')
+            self.assertEqual(args[10], '192.168.88.42,192.168.88.33')
+            env['BARGE_CONF'] = str(pathlib.Path(d)/'absent')
+            args = subprocess.run(['sh', '-c', f'. "{initd}"; printf %s "$command_args"'],
+                                  env=env, check=True, capture_output=True, text=True).stdout.split()
+            self.assertEqual(args, ['2049', '/mnt/HD/HD_a2', '4', '64', '90', '1', '0', '501:1000', '0', '1', '0'])
