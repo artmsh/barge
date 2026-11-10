@@ -24,7 +24,7 @@ pub fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) 
         return result(w, .getattr, .noent);
     };
     const fs = fsFor(s, requested);
-    if (requested.has(7)) st.has_named = named.hasNamed(s, fh);
+    if (requested.has(Attrs.A.named_attr)) st.has_named = named.hasNamed(s, fh);
     _ = try result(w, .getattr, .ok);
     const written = try Attrs.write(w, requested, fh, st, fs, s.limits);
     log("  GETATTR \"{s}\": {d} of {d} requested attributes", .{ fh.label(), written, requested.count() });
@@ -51,7 +51,7 @@ pub fn verify(s: *Server, op: protocol.Op, r: *Xdr.Reader, w: *Xdr.Writer, curre
         log("  {t} \"{s}\" -> {t}", .{ op, fh.label(), err });
         return result(w, op, .noent);
     };
-    if (requested.has(7)) st.has_named = named.hasNamed(s, fh);
+    if (requested.has(Attrs.A.named_attr)) st.has_named = named.hasNamed(s, fh);
     var scratch: [1024]u8 = undefined;
     var v: Xdr.Writer = .{ .buf = &scratch };
     for (Attrs.supported) |bit| {
@@ -218,7 +218,7 @@ const Lister = struct {
             };
             child.setLabel(l.fh.label(), name);
             var described = st;
-            if (l.requested.has(7)) described.has_named = named.hasNamed(l.s, child);
+            if (l.requested.has(Attrs.A.named_attr)) described.has_named = named.hasNamed(l.s, child);
             _ = try Attrs.write(w, l.requested, child, described, l.fs, l.s.limits);
             break :entry null;
         };
@@ -226,7 +226,7 @@ const Lister = struct {
             log("    \"{s}\" -> {t}", .{ name, status });
             // Nowhere to put the error, so the whole READDIR fails, with
             // an error READDIR may return (RFC 8881 §15.2).
-            if (!l.requested.has(11)) return .{ .failed = if (status == .nametoolong) .serverfault else status };
+            if (!l.requested.has(Attrs.A.rdattr_error)) return .{ .failed = if (status == .nametoolong) .serverfault else status };
             try Attrs.writeError(w, status);
         }
         if (w.pos - l.start > l.maxcount) {
@@ -524,11 +524,11 @@ fn dirChange(s: *Server, dir: Export.Fh) u64 {
 /// which becomes the current filehandle. Regular files are OPEN's;
 /// devices, sockets and fifos barge does not make.
 pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) !Status {
-    const kind = try r.word(); // nfs_ftype4
+    const kind: protocol.nfs4.Ftype = @fromBackingInt(try r.word());
     var target: []const u8 = "";
     switch (kind) {
-        5 => target = try r.bytes(), // NF4LNK: linkdata
-        3, 4 => _ = try r.fixed(8), // NF4BLK, NF4CHR: specdata4
+        .lnk => target = try r.bytes(), // linkdata
+        .blk, .chr => _ = try r.fixed(8), // specdata4
         else => {},
     }
     const name = try r.bytes();
@@ -539,12 +539,12 @@ pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) 
     };
     const dir = current.* orelse return result(w, .create, .nofilehandle);
     if (!s.writable) return result(w, .create, .rofs);
-    if (kind != 2 and kind != 5) {
-        log("  CREATE \"{s}\" type {d} -> badtype", .{ name, kind });
+    if (kind != .dir and kind != .lnk) {
+        log("  CREATE \"{s}\" type {d} -> badtype", .{ name, @backingInt(kind) });
         return result(w, .create, .badtype);
     }
     const before = dirChange(s, dir);
-    const fh = (if (kind == 2)
+    const fh = (if (kind == .dir)
         s.export_dir.mkdirChild(dir, name, attrs.mode orelse 0o755)
     else
         s.export_dir.symlinkChild(dir, name, target)) catch |err| {
@@ -552,12 +552,12 @@ pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) 
         return result(w, .create, fsStatus(err));
     };
     const after = dirChange(s, dir);
-    log("  CREATE {s} \"{s}\"", .{ if (kind == 2) "directory" else "symlink", fh.label() });
+    log("  CREATE {s} \"{s}\"", .{ if (kind == .dir) "directory" else "symlink", fh.label() });
     current.* = fh;
     _ = try result(w, .create, .ok);
     try writeCinfo(w, before, after);
     var attrset: Attrs.Bitmap = .{};
-    if (kind == 2 and attrs.mode != null) attrset.set(33);
+    if (kind == .dir and attrs.mode != null) attrset.set(Attrs.A.mode);
     try attrset.write(w);
     return .ok;
 }
@@ -671,7 +671,7 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     const failed: ?anyerror = blk: {
         if (attrs.size) |size| {
             setter.truncate(size) catch |err| break :blk err;
-            done.set(4);
+            done.set(Attrs.A.size);
         }
         // Every client is the one squashed user, so a file it may write
         // is its own as far as mode and times go: chmod and utimes that
@@ -687,7 +687,7 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
                 defer setter.own_ids = false;
                 setter.chmod(mode) catch |again| break :blk again;
             };
-            done.set(33);
+            done.set(Attrs.A.mode);
         }
         if (attrs.uid != null or attrs.gid != null) {
             // all_squash squashes the ids a client asks for as well as
@@ -701,8 +701,8 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
             const uid = if (want_uid) |u| (if (u == st.uid) null else u) else null;
             const gid = if (want_gid) |g| (if (g == st.gid) null else g) else null;
             if (uid != null or gid != null) setter.chown(uid, gid) catch |err| break :blk err;
-            if (attrs.uid != null) done.set(36);
-            if (attrs.gid != null) done.set(37);
+            if (attrs.uid != null) done.set(Attrs.A.owner);
+            if (attrs.gid != null) done.set(Attrs.A.owner_group);
         }
         if (attrs.atime != null or attrs.mtime != null) {
             setter.utimes(attrs.atime, attrs.mtime) catch |err| {
@@ -711,13 +711,13 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
                 defer setter.own_ids = false;
                 setter.utimes(attrs.atime, attrs.mtime) catch |again| break :blk again;
             };
-            if (attrs.atime != null) done.set(48);
-            if (attrs.mtime != null) done.set(54);
+            if (attrs.atime != null) done.set(Attrs.A.time_access_set);
+            if (attrs.mtime != null) done.set(Attrs.A.time_modify_set);
         }
         break :blk null;
     };
     if (failed) |err| {
-        const status: Status = if (err == error.Access and (attrs.uid != null or attrs.gid != null) and !done.has(36)) .perm else fsStatus(err);
+        const status: Status = if (err == error.Access and (attrs.uid != null or attrs.gid != null) and !done.has(Attrs.A.owner)) .perm else fsStatus(err);
         log("  SETATTR \"{s}\" -> {t} ({t})", .{ fh.label(), status, err });
         return setattrResult(w, status, done);
     }

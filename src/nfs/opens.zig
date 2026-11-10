@@ -315,8 +315,8 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     try w.hyper(dir_change);
     try w.word(0x4); // rflags: OPEN4_RESULT_LOCKTYPE_POSIX, without which Linux refuses fcntl locks (ENOLCK)
     var attrset: Attrs.Bitmap = .{};
-    if (created and attrs.mode != null) attrset.set(33);
-    if (attrs.size != null) attrset.set(4);
+    if (created and attrs.mode != null) attrset.set(Attrs.A.mode);
+    if (attrs.size != null) attrset.set(Attrs.A.size);
     try attrset.write(w);
     const i = deleg orelse {
         try w.word(0); // OPEN_DELEGATE_NONE

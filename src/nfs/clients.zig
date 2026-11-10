@@ -8,8 +8,8 @@ const log = @import("../log.zig").log;
 const protocol = @import("protocol.zig");
 const Server = @import("server.zig");
 const Status = protocol.Status;
-const exchgid_flag_use_non_pnfs = protocol.exchgid_flag_use_non_pnfs;
-const create_session_flag_conn_back_chan = protocol.create_session_flag_conn_back_chan;
+const nfs4 = protocol.nfs4;
+const create_session_flag_conn_back_chan = nfs4.create_session4_flag_conn_back_chan;
 const delegations = protocol.delegations;
 const ChannelAttrs = protocol.ChannelAttrs;
 const Client = Server.Client;
@@ -216,7 +216,7 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
     _ = try result(w, .exchange_id, .ok);
     try w.hyper(clientid);
     try w.word(client.create_seq); // eir_sequenceid: what the next CREATE_SESSION must carry
-    try w.word(exchgid_flag_use_non_pnfs);
+    try w.word(nfs4.exchgid4_flag_use_non_pnfs);
     try w.word(0); // SP4_NONE
     try w.hyper(0); // so_minor_id
     try w.bytes("barge");
@@ -328,10 +328,10 @@ pub fn sessionFlags(asked: u32) u32 {
 /// client that cannot (`cb_path_down`).
 pub fn statusFlags(client: *const Client) u32 {
     var flags: u32 = 0;
-    if (client.recorded and !client.reclaimed) flags |= protocol.seq4_status_restart_reclaim_needed;
+    if (client.recorded and !client.reclaimed) flags |= nfs4.seq4_status_restart_reclaim_needed;
     if (client.session) |session| {
         const asked = session.csr_flags & create_session_flag_conn_back_chan != 0;
-        if (asked and session.back.conn == null and client.cb_path_down) flags |= protocol.seq4_status_cb_path_down;
+        if (asked and session.back.conn == null and client.cb_path_down) flags |= nfs4.seq4_status_cb_path_down;
     }
     return flags;
 }
@@ -345,7 +345,7 @@ pub fn statusFlags(client: *const Client) u32 {
 /// so only the backchannel changes. Called under the lock.
 pub fn bindConn(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, only: bool) !Status {
     const sessionid = try r.fixed(16);
-    const dir = try r.word();
+    const dir: nfs4.ChannelDirFromClient = @fromBackingInt(try r.word());
     _ = try r.boolean(); // bctsa_use_conn_in_rdma_mode: barge has TCP only
     if (!only) {
         log("  BIND_CONN_TO_SESSION with other operations -> not_only_op", .{});
@@ -358,14 +358,14 @@ pub fn bindConn(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, o
     const session = &client.session.?;
     // what this connection becomes: the fore channel always; the
     // backchannel when asked for and barge can call back (Linux)
-    const answer: u32 = switch (dir) {
-        protocol.cdfc4_fore => protocol.cdfs4_fore,
-        protocol.cdfc4_fore_or_both => if (delegations) protocol.cdfs4_both else protocol.cdfs4_fore,
-        protocol.cdfc4_back => if (delegations) protocol.cdfs4_back else return result(w, .bind_conn_to_session, .inval),
-        protocol.cdfc4_back_or_both => if (delegations) protocol.cdfs4_both else return result(w, .bind_conn_to_session, .inval),
-        else => return result(w, .bind_conn_to_session, .inval),
+    const answer: nfs4.ChannelDirFromServer = switch (dir) {
+        .fore => .fore,
+        .fore_or_both => if (delegations) .both else .fore,
+        .back => if (delegations) .back else return result(w, .bind_conn_to_session, .inval),
+        .back_or_both => if (delegations) .both else return result(w, .bind_conn_to_session, .inval),
+        _ => return result(w, .bind_conn_to_session, .inval),
     };
-    if (answer & protocol.cdfs4_back != 0 and session.back.conn != conn) {
+    if (answer != .fore and session.back.conn != conn) {
         if (session.back.conn != null) s.loseBackchannel(session);
         session.back.conn = conn;
         log("  BIND_CONN_TO_SESSION {x} of clientid {x}: this connection is the backchannel now, program 0x{x}, seq {d}", .{ sessionid[0..4], client.clientid, session.back.program, session.back.seq });
@@ -373,11 +373,11 @@ pub fn bindConn(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, o
         // this reply (its callback slot table drains while BIND_CONN is out).
         s.recallLater(&session.back, 20);
     } else {
-        log("  BIND_CONN_TO_SESSION {x} of clientid {x}, direction {d} -> {d}", .{ sessionid[0..4], client.clientid, dir, answer });
+        log("  BIND_CONN_TO_SESSION {x} of clientid {x}, direction {d} -> {d}", .{ sessionid[0..4], client.clientid, @backingInt(dir), @backingInt(answer) });
     }
     _ = try result(w, .bind_conn_to_session, .ok);
     try w.fixed(sessionid);
-    try w.word(answer);
+    try w.word(@backingInt(answer));
     try w.word(0); // bctsr_use_conn_in_rdma_mode: false
     return .ok;
 }

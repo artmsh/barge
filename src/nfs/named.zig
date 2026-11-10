@@ -265,7 +265,7 @@ fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh) !Status {
         const n: usize = @intCast(size);
         if (n > old) @memset(buf[old..n], 0);
         s.export_dir.xattrSet(base, fh.attrName(), buf[0..n], .replace) catch |err| return setattrDone(w, attrStatus(err), done);
-        done.set(4);
+        done.set(Attrs.A.size);
     }
     log("  SETATTR named \"{s}\": size {?d}", .{ fh.label(), attrs.size });
     return setattrDone(w, .ok, done);

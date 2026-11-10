@@ -4,3 +4,4 @@ __pycache__/
 .ua/.trash-*
 
 .zig-cache/
+zig-pkg/

@@ -27,7 +27,7 @@ jobs:
         run: test "$(zig version)" = 0.17.1
       - name: Format and regressions
         run: |
-          zig fmt --check src build.zig
+          zig fmt --check src build.zig build.zig.zon
           zig build test
           python3 -m unittest discover -s tools/ci -p 'test_*.py'
       - name: Cross-build NAS artifact

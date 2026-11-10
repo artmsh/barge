@@ -12,6 +12,9 @@ pub fn build(b: *std.Build) void {
             .optimize = optimize,
         }),
     });
+    // keel: the NFSv4 numbers barge shares with tender (docs/shared-core.md)
+    const keel = b.dependency("keel", .{ .target = target, .optimize = optimize });
+    exe.root_module.addImport("keel", keel.module("keel"));
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);
