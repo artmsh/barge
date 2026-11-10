@@ -44,8 +44,72 @@ pub fn forget(s: *Server, conn: *Connection) void {
     for (&s.clients) |*entry| {
         const c = &(entry.* orelse continue);
         const session = &(c.session orelse continue);
-        if (session.back.conn == conn) session.back = .{};
+        if (session.back.conn == conn) s.loseBackchannel(session);
     }
+}
+
+/// The session's backchannel connection is gone, closed or replaced by
+/// BIND_CONN_TO_SESSION. The program and the slot's sequence id stay
+/// with the session: the client's callback slot outlives the
+/// connection. A recall out without its reply goes back to waiting,
+/// with the sequence id it went with, so the next connection carries
+/// the same CB_SEQUENCE: new to a client that never got it, a retry
+/// (answered NFS4ERR_RETRY_UNCACHED_REP) to one that did. One sequence
+/// id further would be NFS4ERR_SEQ_MISORDERED to the first, and the
+/// slot would stay misordered for good. Called under the lock.
+pub fn loseBackchannel(s: *Server, session: *Session) void {
+    const back = &session.back;
+    back.conn = null;
+    if (back.busy) if (requeue(s, back)) |i| {
+        back.seq -%= 1;
+        log("  delegation {d}: its CB_RECALL lost the connection before a reply; sent again on the next one", .{i});
+    };
+    back.busy = false;
+    back.pending = null;
+    back.not_before = 0;
+    back.backoff = 0;
+}
+
+/// The recall out on this backchannel goes back to waiting, if its
+/// delegation is still the one it was sent for; returns its index.
+/// The delegation keeps its `since`, so the sweep still revokes it a
+/// lease after the first recall.
+fn requeue(s: *Server, back: *Server.Backchannel) ?usize {
+    const i = back.pending orelse return null;
+    const d = &(s.delegs[i] orelse return null);
+    if (d.gen != back.pending_gen or d.state != .recalled) return null;
+    d.state = .breaking;
+    return i;
+}
+
+/// Hold this backchannel's callbacks for `ms`; the recaller thread
+/// sends them when the time is up (recallsDue). Called under the lock.
+pub fn recallLater(s: *Server, back: *Server.Backchannel, ms: u32) void {
+    back.not_before = s.millis() + ms;
+    if (s.recall_at == 0 or back.not_before < s.recall_at) s.recall_at = back.not_before;
+    if (delegations and s.wake >= 0) {
+        const one: u64 = 1;
+        _ = std.os.linux.write(s.wake, std.mem.asBytes(&one), 8);
+    }
+}
+
+/// Send the recalls whose wait is over. Returns when the next one is
+/// due, 0 for none. The recaller thread calls it, under the lock.
+pub fn recallsDue(s: *Server) i64 {
+    const t = s.millis();
+    var next: i64 = 0;
+    for (&s.clients) |*entry| {
+        const c = &(entry.* orelse continue);
+        const session = &(c.session orelse continue);
+        const at = session.back.not_before;
+        if (at == 0) continue;
+        if (at <= t) {
+            session.back.not_before = 0;
+            s.sendRecalls(c.clientid);
+        } else if (next == 0 or at < next) next = at;
+    }
+    s.recall_at = next;
+    return next;
 }
 
 /// A read delegation for `fh`, if the client wants one, has a
@@ -213,6 +277,8 @@ pub fn callRecall(s: *Server, session: *Session, d: *Deleg, i: usize) !void {
     try Rpc.writeRecord(&conn.writer.interface, w.written());
     back.seq +%= 1;
     back.busy = true;
+    back.pending = i;
+    back.pending_gen = d.gen;
     d.state = .recalled;
     log("  CB_RECALL delegation {d} \"{s}\" -> clientid {x}, backchannel seq {d}, xid {x}", .{ i, d.fh.label(), d.clientid, back.seq, s.next_cb_xid });
 }
@@ -257,20 +323,29 @@ pub fn encodeRecall(s: *Server, session: *Session, d: *Deleg, i: usize, w: *Xdr.
 
 /// Send the next recall this client is owed, if its backchannel slot
 /// is free. A client with no backchannel cannot be asked, so its
-/// delegation is revoked on the spot (§10.4.5). Called under the lock.
+/// delegation is revoked on the spot (§10.4.5), unless SEQUENCE is
+/// telling it CB_PATH_DOWN: that client binds a new connection with
+/// BIND_CONN_TO_SESSION, and the recall waits for it, a lease at most
+/// (sweepDelegs). Called under the lock.
 pub fn sendRecalls(s: *Server, clientid: u64) void {
     const client = s.findClient(clientid);
     const session = if (client) |c| (if (c.session) |*session| session else null) else null;
+    const rebinds = if (client) |c| Server.statusFlags(c) & protocol.seq4_status_cb_path_down != 0 else false;
     for (&s.delegs, 0..) |*entry, i| {
         const d = &(entry.* orelse continue);
         if (d.clientid != clientid or d.state != .breaking) continue;
         const back = if (session) |x| &x.back else null;
+        if (rebinds) {
+            log("  delegation {d}: clientid {x} has lost its backchannel; the recall waits for BIND_CONN_TO_SESSION", .{ i, clientid });
+            return;
+        }
         if (back == null or back.?.conn == null) {
             log("  delegation {d} revoked: clientid {x} has no backchannel", .{ i, clientid });
             s.freeDeleg(i);
             continue;
         }
         if (back.?.busy) return; // the reply to the last callback sends the next one
+        if (back.?.not_before != 0) return; // recallsDue sends it
         s.callRecall(session.?, d, i) catch |err| {
             log("  CB_RECALL for delegation {d} not sent ({t}); revoked", .{ i, err });
             s.freeDeleg(i);
@@ -289,6 +364,8 @@ pub fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
     const xid = r.word() catch 0;
     _ = r.word() catch 0; // REPLY
     var heard = false;
+    var unmoved = false;
+    var delay = false;
     if (r.word() catch 1 != @backingInt(Rpc.ReplyStat.accepted)) {
         const why = r.word() catch 0; // reject_stat
         const auth = r.word() catch 0; // auth_stat, for AUTH_ERROR
@@ -302,12 +379,37 @@ pub fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
         // 0: the client is returning it; NFS4ERR_BADHANDLE: it holds no
         // delegation on that handle any more (nfs4_callback_recall)
         heard = accept == 0 and (status == 0 or status == @backingInt(Status.badhandle));
+        if (accept == 0) {
+            _ = r.bytes() catch ""; // tag
+            const ran = r.word() catch 0;
+            _ = r.word() catch 0; // CB_SEQUENCE
+            const seq_status = if (ran > 0) r.word() catch 0 else 0;
+            // §20.9.3: a CB_SEQUENCE that fails leaves the slot as it was,
+            // so the next call takes the same sequence id again. A retry
+            // the client recognises (RETRY_UNCACHED_REP, SEQ_FALSE_RETRY)
+            // is the slot's own id: it moved the first time.
+            const replay = seq_status == @backingInt(Status.retry_uncached_rep) or seq_status == @backingInt(Status.seq_false_retry);
+            unmoved = ran == 0 or (seq_status != 0 and !replay);
+            // Linux drains its callback slot table while BIND_CONN_TO_SESSION
+            // is out, and answers any callback then with NFS4ERR_DELAY
+            delay = status == @backingInt(Status.delay);
+        }
     }
     for (&s.clients) |*entry| {
         const c = &(entry.* orelse continue);
         const session = &(c.session orelse continue);
         if (session.back.conn != conn) continue;
-        session.back.busy = false;
+        const back = &session.back;
+        back.busy = false;
+        if (unmoved) back.seq -%= 1;
+        if (delay) {
+            if (requeue(s, back)) |i| {
+                back.backoff = if (back.backoff == 0) 100 else @min(2 * back.backoff, 2000);
+                log("  delegation {d}: clientid {x} said NFS4ERR_DELAY; recalling again in {d} ms", .{ i, c.clientid, back.backoff });
+                s.recallLater(back, back.backoff);
+            }
+        } else back.backoff = 0;
+        back.pending = null;
         if (heard) s.releaseNameless(c.clientid);
         s.sendRecalls(c.clientid);
     }

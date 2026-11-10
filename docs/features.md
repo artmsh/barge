@@ -11,7 +11,7 @@ Every line below completes the sentence **"As a user I want to …"**; under *Ma
 
 A chain such as `P6 → ex7-1 → #9` means each step replaced the one before; the line describes the last. Measurements name the client and host they come from. Known limits are listed separately at the end, so a wanted outcome is not mistaken for a guarantee.
 
-This file describes `main` at `faea9a6`. From `fc32cfe` on, main goes beyond the tutorial text: Part 13 still calls SETATTR unsupported. Main reaches the NAS in two steps (see *Running it on the NAS*):
+This file describes `main` at `faea9a6`, plus branch `bind-conn-to-session` (reconnects keep their back channel). From `fc32cfe` on, main goes beyond the tutorial text: Part 13 still calls SETATTR unsupported. Main reaches the NAS in two steps (see *Running it on the NAS*):
 
 1. CI installs every commit that passes.
 2. A deliberate service restart activates it. Until then the service keeps running the binary it was started with.
@@ -53,6 +53,16 @@ This file describes `main` at `faea9a6`. From `fc32cfe` on, main goes beyond the
   - **A recall unanswered after one lease is revoked.**
 
   (P8, #5)
+- … keep seeing NAS changes after my client's connection drops (sleep, a Wi-Fi roam, a NAT timeout), in order that a reconnect does not leave me reading an old copy. The back channel rides the connection, so when it closes barge has no way to recall:
+  - **Before:** the recall was revoked on the spot without telling the client. From laptop-mbp (Linux 6.17, `vers=4.2`), with the connection killed by `ss -K` and a line then appended on the NAS, the writer went through in 1 ms. The client read the old content for the rest of the run, and its DELEGRETURN at unmount got BAD_STATEID.
+  - **Now:** SEQUENCE on the new connection carries CB_PATH_DOWN. Linux answers with BIND_CONN_TO_SESSION, and barge sends the waiting recall over that connection. In the same run the writer waited 4.1 s, until the client's next request, and the client read the new content. A server cannot open the connection itself, and nfsd waits the same way. A recall still waits at most a lease and is then revoked.
+
+  Design choices and their reasons:
+  - **The first recall goes 20 ms after BIND_CONN_TO_SESSION, not with it.** Linux drains its callback slot table while BIND_CONN is out and answers any callback NFS4ERR_DELAY (`callback_proc.c`). Sent at once, the recall got DELAY, and the writer waited 14.7 s, until the client's renew daemon returned the unused delegation.
+  - **NFS4ERR_DELAY is retried, after 100 ms, doubling to 2 s.** The retry keeps the same CB_SEQUENCE id, because a failed CB_SEQUENCE leaves the slot unchanged (RFC 8881 §20.9.3). So does a recall whose connection closed before its reply: one id further would be SEQ_MISORDERED for good.
+  - **Macs are never told.** macOS sends no BIND_CONN_TO_SESSION and turns CB_PATH_DOWN into a full state recovery (`nfs41_sequence_get` maps it to SEQSTATUSERR), the path #7 loops in. barge spots a Mac by its EXCHANGE_ID implementation domain, `apple.com`.
+
+  (`bind-conn-to-session`)
 - … see a file replaced by rename (rsync's write-then-rename, `mv new.tmp file`) or deleted. A rename or unlink does not break a lease on the NAS's kernel; `F_SETDELEG` arrives only in 6.19. Before this fix, the client read the old file at 0, 5 and 30 s in 4 of 7 runs, and the kernel logged `fileid changed`. barge watches each delegated inode with inotify (`IN_ATTRIB`, `IN_MOVE_SELF`) and recalls in 1–3 ms. A sweep catches lost events by checking `F_GETLEASE` and the ctime. It runs every third of a lease and at least every 10 s, so a lost signal waits no longer than that. barge watches inodes, not directories, so a folder of 4,000 files does not wake it. (P9)
 - … keep a handle valid when a folder above the file is renamed, and see hard links as one file, in order that `mv photos photos-2025` neither breaks open files nor slows the unmount. A handle is 17 bytes:
   - the kernel's own file handle (`name_to_handle_at`, which holds no path);
@@ -197,7 +207,7 @@ This file describes `main` at `faea9a6`. From `fc32cfe` on, main goes beyond the
   5. The install itself. Each release goes into its own immutable directory under atomic `current` and `previous` symlinks, behind a lock and a sequence number that rejects stale runs. Existing configuration and state are left untouched.
 
   The install never restarts the service, by an agent's decision taken while #7 is open: activation is a supervised `rc-service barge restart` with the Macs unmounted first. (#8, `c3bdaf4`, `62a9e13`)
-- … test protocol behaviour without a network or a NAS, in order to catch regressions on every commit. `zig build test` drives `compound()` against a temporary directory. CI runs it on macOS, so delegations, kernel handles, squash, xattrs, allocation, CLONE and `copy_file_range` are covered only by the probes, on Linux or the NAS. (`src/tests.zig`)
+- … test protocol behaviour without a network or a NAS, in order to catch regressions on every commit. `zig build test` drives `compound()` against a temporary directory. CI runs it on macOS, so delegations, kernel handles, squash, xattrs, allocation, CLONE and `copy_file_range` are covered only by the probes, on Linux or the NAS. `zig build test-build -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a` builds the same tests to run on the NAS, the back-channel ones included. (`src/tests.zig`)
 - … reproduce each measurement and edge case on demand, in order to check a claim before relying on it:
   - **Probes and benchmarks.** Grouped by topic in [tools](../tools/README.md). The `tools/protocol/*acceptance.py` probes need a disposable export.
   - **Tutorial trees.** Branch `part-13` holds the tutorial's own tree for each of Parts 6–13. Main carries the exercises and the production work on top.
@@ -214,14 +224,15 @@ This file describes `main` at `faea9a6`. From `fc32cfe` on, main goes beyond the
 | xattrs from Linux | The RFC 8276 xattr operations answer OP_ILLEGAL; only the Mac's named attributes work |
 | A full disk | WRITE answers SERVERFAULT for ENOSPC and EDQUOT, so the client reports EIO instead of "no space" |
 | Locks right after a restart | A new LOCK gets GRACE for the whole grace period, even after the client's RECLAIM_COMPLETE; OPEN is allowed at that point |
-| A client that reconnects | BIND_CONN_TO_SESSION is NOTSUPP: a reconnected session has no back channel and gets no further delegations until it makes a new session |
+| A Mac that reconnects | Gets no back channel on the new connection, so no further delegations until it makes a new session, and a recall for it is revoked on the spot. Telling it (CB_PATH_DOWN) would start a full recovery |
+| A revoked delegation | Is not announced (no RECALLABLE_STATE_REVOKED in SEQUENCE), so the client keeps reading its cached copy until it next returns the delegation. Linux would check with TEST_STATEID; macOS would start a full recovery |
 | Reflink on the NAS | The export is ext4, so CLONE is NOTSUPP and every `cp` spends one refused CLONE before COPY |
 | READ_PLUS | Checked on the wire only; no kernel client has used it yet |
 | Retried exclusive create | The EXCLUSIVE4_1 verifier is not kept: a retry the slot cache misses gets EXIST |
 | Named attribute writes | Accept the anonymous stateid, where a plain WRITE refuses it (a disabled check in `named.zig`) |
 | Older and secured clients | No NFSv4.0 (MINOR_VERS_MISMATCH), no Kerberos; owners must be numeric (`user@domain` gets BADOWNER) |
 | A Mac-hosted barge | Delegations, kernel handles, squash, allocation and CLONE need Linux; a macOS build serves without them |
-| CI install | Run 12 (`faea9a6`) failed in its build job, the job that ends with the install, and nothing retries it; `nas/openrc/install.sh` is the manual path |
+| CI install | Needs ssh from the Mac runner to the NAS. Run 12 (`faea9a6`) passed its tests and build, but its first ssh got `No route to host`, and nothing retries it; `nas/openrc/install.sh` is the manual path, and installed that commit two minutes later |
 | `dot_clean -m` on `private` | Four files still fail with EPERM, with no issue tracking them |
 | Probes written for older parts | Each still expects what an earlier part printed, so its expectation is out of date: <br>• `tools/leases/lease.py` expects RESOURCE at a ninth client; the table holds 64. `courtesy.py` still names its full-table phase `ninth` and explains a 10052 as "its record went to the ninth". <br>• `readdir_verifier.py` expects NOT_SAME; the cookie verifier is ignored. <br>• `readlink.py` and `hardlink_fh.py` assume path handles; a forged path is now BADHANDLE |
 
