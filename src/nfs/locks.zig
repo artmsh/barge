@@ -131,6 +131,33 @@ pub fn cut(s: *Server, i: usize, start: u64, end: u64) bool {
     return true;
 }
 
+/// A new lock state for `owner` under open slot `open`. While the
+/// table is full, the courtesy client idle longest that holds a lock
+/// state is released for one.
+fn newLockState(s: *Server, fh: Export.Fh, clientid: u64, owner: []const u8, open: usize) ?usize {
+    while (true) {
+        for (&s.locks, 0..) |*entry, i| {
+            if (entry.* != null) continue;
+            entry.* = .{ .fh = fh, .gen = s.next_gen, .clientid = clientid, .owner = undefined, .owner_len = @intCast(owner.len), .open = open, .seqid = 0 };
+            @memcpy(entry.*.?.owner[0..owner.len], owner);
+            s.next_gen += 1;
+            return i;
+        }
+        if (!s.releaseIdlest(.locks, clientid, "for a LOCK: all lock states in use")) return null;
+    }
+}
+
+/// `cut`, then a free range for the new one. While the range table is
+/// full, the courtesy client idle longest that holds a range is
+/// released. A `cut` that stopped at a split is safe to repeat: what
+/// it already took off no longer overlaps.
+fn cutAndFree(s: *Server, i: usize, start: u64, end: u64, clientid: u64) ?usize {
+    while (true) {
+        if (s.cut(i, start, end)) if (freeRange(s)) |free| return free;
+        if (!s.releaseIdlest(.ranges, clientid, "for a LOCK: the range table is full")) return null;
+    }
+}
+
 fn freeRange(s: *Server) ?usize {
     for (&s.ranges, 0..) |*entry, i| if (entry.* == null) return i;
     return null;
@@ -207,14 +234,8 @@ pub fn lock(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
         // for an owner that has one is that state
         idx = for (&s.locks, 0..) |*entry, i| {
             if (entry.*) |l| if (l.clientid == seq.clientid and l.fh.eql(&fh) and std.mem.eql(u8, l.owner[0..l.owner_len], owner)) break i;
-        } else for (&s.locks, 0..) |*entry, i| {
-            if (entry.* != null) continue;
-            entry.* = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .owner = undefined, .owner_len = @intCast(owner.len), .open = open, .seqid = 0 };
-            @memcpy(entry.*.?.owner[0..owner.len], owner);
-            s.next_gen += 1;
-            break i;
-        } else {
-            log("  LOCK \"{s}\": all {d} lock states in use -> serverfault", .{ fh.label(), max_locks });
+        } else newLockState(s, fh, seq.clientid, owner, open) orelse {
+            log("  LOCK \"{s}\": all {d} lock states in use, none a courtesy client's -> serverfault", .{ fh.label(), max_locks });
             return result(w, .lock, .serverfault);
         };
     } else {
@@ -242,9 +263,8 @@ pub fn lock(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
         return .denied;
     }
     // POSIX: the owner's own ranges under the new one take its type
-    const slot = if (s.cut(idx, offset, end)) freeRange(s) else null;
-    const free = slot orelse {
-        log("  LOCK \"{s}\": the range table is full -> serverfault", .{fh.label()});
+    const free = cutAndFree(s, idx, offset, end, seq.clientid) orelse {
+        log("  LOCK \"{s}\": the range table is full, none of it a courtesy client's -> serverfault", .{fh.label()});
         return result(w, .lock, .serverfault);
     };
     s.ranges[free] = .{ .state = @intCast(idx), .start = offset, .end = end, .write = write };
