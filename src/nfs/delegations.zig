@@ -29,8 +29,8 @@ const readStateid = @import("opens.zig").readStateid;
 /// one that is not returned within a lease.
 pub fn grantRecalled(s: *Server, fh: Export.Fh, seq: *Sequenced) ?usize {
     if (!delegations or !s.delegations_enabled) return null;
-    const i = for (s.delegs, 0..) |entry, i| {
-        if (entry == null) break i;
+    const i = for (&s.delegs, 0..) |*entry, i| {
+        if (entry.* == null) break i;
     } else return null;
     const file = s.export_dir.openFile(s.io, fh) catch return null;
     s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .state = .recalled, .since = s.millis(), .why = "it was reclaimed" };
@@ -195,7 +195,7 @@ pub fn freeDeleg(s: *Server, i: usize) void {
     if (!delegations or d.watch < 0) return;
     // closing the descriptor does not remove the watch, and another
     // delegation on the same inode may still need it
-    for (s.delegs) |entry| if (entry) |other| if (other.watch == d.watch) return;
+    for (&s.delegs) |*entry| if (entry.*) |other| if (other.watch == d.watch) return;
     _ = std.os.linux.inotify_rm_watch(s.notify, d.watch);
 }
 

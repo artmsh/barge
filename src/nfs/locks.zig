@@ -68,7 +68,7 @@ fn bump(seqid: *u32) void {
 
 /// Whether lock state `i` holds any range.
 pub fn holdsRanges(s: *Server, i: usize) bool {
-    for (s.ranges) |entry| if (entry) |r| if (r.state == i) return true;
+    for (&s.ranges) |*entry| if (entry.*) |r| if (r.state == i) return true;
     return false;
 }
 
@@ -81,14 +81,14 @@ pub fn freeLock(s: *Server, i: usize) void {
 
 /// Everything a client locked, at lease expiry or a dropped client.
 pub fn dropLocks(s: *Server, clientid: u64) void {
-    for (s.locks, 0..) |entry, i| if (entry) |l| if (l.clientid == clientid) s.freeLock(i);
+    for (&s.locks, 0..) |*entry, i| if (entry.*) |l| if (l.clientid == clientid) s.freeLock(i);
 }
 
 /// The lock states made under open slot `open`: freed if none holds a
 /// range; true if one does, and CLOSE is NFS4ERR_LOCKS_HELD (§18.2.3).
 pub fn closeLocks(s: *Server, open: usize) bool {
-    for (s.locks, 0..) |entry, i| if (entry) |l| if (l.open == open and s.holdsRanges(i)) return true;
-    for (s.locks, 0..) |entry, i| if (entry) |l| if (l.open == open) s.freeLock(i);
+    for (&s.locks, 0..) |*entry, i| if (entry.*) |l| if (l.open == open and s.holdsRanges(i)) return true;
+    for (&s.locks, 0..) |*entry, i| if (entry.*) |l| if (l.open == open) s.freeLock(i);
     return false;
 }
 
@@ -97,8 +97,8 @@ pub fn closeLocks(s: *Server, open: usize) bool {
 /// owner's state, if it has one, and `clientid`/`owner` name it when it
 /// has none (LOCKT).
 pub fn conflict(s: *Server, fh: Export.Fh, start: u64, end: u64, write: bool, clientid: u64, owner: []const u8) ?Server.Range {
-    for (s.ranges) |entry| {
-        const r = entry orelse continue;
+    for (&s.ranges) |*entry| {
+        const r = entry.* orelse continue;
         if (!overlaps(r, start, end) or !(write or r.write)) continue;
         const l = s.locks[r.state].?;
         if (!l.fh.eql(&fh)) continue;
@@ -128,7 +128,7 @@ pub fn cut(s: *Server, i: usize, start: u64, end: u64) bool {
 }
 
 fn freeRange(s: *Server) ?usize {
-    for (s.ranges, 0..) |entry, i| if (entry == null) return i;
+    for (&s.ranges, 0..) |*entry, i| if (entry.* == null) return i;
     return null;
 }
 
@@ -201,8 +201,8 @@ pub fn lock(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
         }
         // one lock state per lock-owner and file: a second open_to_lock_owner
         // for an owner that has one is that state
-        idx = for (s.locks, 0..) |entry, i| {
-            if (entry) |l| if (l.clientid == seq.clientid and l.fh.eql(&fh) and std.mem.eql(u8, l.owner[0..l.owner_len], owner)) break i;
+        idx = for (&s.locks, 0..) |*entry, i| {
+            if (entry.*) |l| if (l.clientid == seq.clientid and l.fh.eql(&fh) and std.mem.eql(u8, l.owner[0..l.owner_len], owner)) break i;
         } else for (&s.locks, 0..) |*entry, i| {
             if (entry.* != null) continue;
             entry.* = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .owner = undefined, .owner_len = @intCast(owner.len), .open = open, .seqid = 0 };

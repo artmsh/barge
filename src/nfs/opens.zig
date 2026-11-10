@@ -32,13 +32,13 @@ pub fn resolve(sid: Stateid, seq: *const Sequenced) ?Stateid {
 /// included, and another client's delegation counting as a read. On a
 /// read-only export every access is a read, so only DENY_READ refuses.
 pub fn shareConflict(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64) bool {
-    for (s.opens) |entry| {
-        const o = entry orelse continue;
+    for (&s.opens) |*entry| {
+        const o = entry.* orelse continue;
         if (!o.fh.eql(&fh)) continue;
         if (access & o.deny != 0 or deny & o.access & 0x3 != 0) return true;
     }
-    for (s.delegs) |entry| {
-        const d = entry orelse continue;
+    for (&s.delegs) |*entry| {
+        const d = entry.* orelse continue;
         if (d.fh.eql(&fh) and d.clientid != clientid and deny & deny_read != 0) return true;
     }
     return false;

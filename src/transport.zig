@@ -53,9 +53,12 @@ pub fn answer(server: *Nfs4.Server, record: []u8, w: *Xdr.Writer, conn: *Connect
     return null;
 }
 
-/// One TCP connection: a reader and a writer, each behind a mutex, and the
-/// workers that take turns reading the next record and answer it in buffers
-/// of their own.
+/// The stack of each Io thread, the workers that answer compounds
+/// included. The server's tables (1024 opens, 64 client records of
+/// about 260 KB each: a session's 64 reply slots) are walked through
+/// pointers; a copy of one by value does not fit here in a Debug build.
+pub const worker_stack = 1 << 20;
+
 /// Request-and-reply buffers shared by every connection: one queue of free
 /// buffers, `count` in all. A worker takes one for the length of a request
 /// (Part 4, exercise 4).
@@ -76,6 +79,9 @@ pub const Pool = struct {
     }
 };
 
+/// One TCP connection: a reader and a writer, each behind a mutex, and the
+/// workers that take turns reading the next record and answer it in buffers
+/// of their own.
 pub const Connection = struct {
     io: Io,
     server: *Nfs4.Server,
