@@ -31,6 +31,20 @@ pub fn resolve(sid: Stateid, seq: *const Sequenced) ?Stateid {
 /// §9.7's test against every open on the file, the client's own
 /// included, and another client's delegation counting as a read. On a
 /// read-only export every access is a read, so only DENY_READ refuses.
+/// Before OPEN's share check: a courtesy client whose open would refuse
+/// this one is released (Server.releaseCourtesy).
+pub fn releaseCourtesyShares(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64) void {
+    scan: while (true) {
+        for (&s.opens) |*entry| {
+            const o = &(entry.* orelse continue);
+            if (o.clientid == clientid or !o.fh.eql(&fh)) continue;
+            if (access & o.deny == 0 and deny & o.access & 0x3 == 0) continue;
+            if (s.releaseCourtesy(o.clientid, "for a conflicting OPEN")) continue :scan;
+        }
+        return;
+    }
+}
+
 pub fn shareConflict(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64) bool {
     for (&s.opens) |*entry| {
         const o = entry.* orelse continue;
@@ -278,6 +292,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     else
         0;
     if (claim != 0) dir_before = dir_change;
+    s.releaseCourtesyShares(fh, share_access & 0x3, share_deny, seq.clientid);
     if (s.shareConflict(fh, share_access & 0x3, share_deny, seq.clientid)) {
         const status: Status = if (claim == 1) .reclaim_conflict else .share_denied;
         log("  OPEN \"{s}\" claim {d} deny {d}: another open's share reservation refuses it -> {t}", .{ fh.label(), claim, share_deny, status });

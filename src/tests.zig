@@ -608,7 +608,7 @@ test "a client whose lease ran out is courtesy: its open and session stay, and a
     try std.testing.expect(!server.clients[0].?.courtesy);
 }
 
-test "a courtesy client is released after ten leases of silence, and its SEQUENCE is then BADSESSION" {
+test "a courtesy client holding nothing is released after ten leases; one holding an open is kept a day and renewed by its SEQUENCE (#7); past its limit a SEQUENCE is BADSESSION" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -617,13 +617,29 @@ test "a courtesy client is released after ten leases of silence, and its SEQUENC
     server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 8);
     var conn = testConn(server);
-    const slot = server.allocOpen(.{}, 1, 0, 1, "owner").?;
 
-    // Inside ten leases is still courtesy; past them is not.
+    // Holding nothing: inside ten leases is still courtesy; past them is not.
     server.clients[0].?.renewed = server.now() - 25;
     try std.testing.expectEqual(0, server.expire());
     try std.testing.expect(server.clients[0].?.courtesy);
     server.clients[0].?.renewed = server.now() - 32;
+    try std.testing.expectEqual(1, server.expire());
+    try std.testing.expect(server.clients[0] == null);
+
+    // Holding an open, as a Mac asleep with a file open does: kept past ten
+    // leases, and its SEQUENCE renews it with the open, so it never has to
+    // reclaim outside a grace period.
+    testSession(server, @splat(0xab), 8);
+    const slot = server.allocOpen(.{}, 1, 0, 1, "owner").?;
+    server.clients[0].?.renewed = server.now() - 40;
+    try std.testing.expectEqual(0, server.expire());
+    try std.testing.expect(server.clients[0].?.courtesy);
+    try std.testing.expectEqual(0, try compoundSequence(server, &conn));
+    try std.testing.expect(!server.clients[0].?.courtesy);
+    try std.testing.expect(server.opens[slot] != null);
+
+    // A day of silence releases it, open and all.
+    server.clients[0].?.renewed = server.now() - Nfs4.Server.courtesy_hold_s - 1;
     try std.testing.expectEqual(1, server.expire());
     try std.testing.expect(server.clients[0] == null);
     try std.testing.expect(server.opens[slot] == null);
@@ -633,6 +649,50 @@ test "a courtesy client is released after ten leases of silence, and its SEQUENC
     server.clients[0].?.renewed = server.now() - 40;
     try std.testing.expectEqual(@backingInt(Nfs4.Status.badsession), try compoundSequence(server, &conn));
     try std.testing.expect(server.clients[0] == null);
+}
+
+test "a courtesy client gives way: another client's conflicting LOCK or OPEN releases it, a live one still refuses (#7)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    const fh: Export.Fh = .{};
+    const all = std.math.maxInt(u64);
+    const Hold = struct {
+        // client 2 in record 1 holds an open and a write lock on the whole file
+        fn lock(srv: *Nfs4.Server, idle: i64) void {
+            testClient(srv, 1, 2, idle);
+            const open = srv.allocOpen(.{}, 3, 0, 2, "sleeper").?;
+            srv.locks[0] = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = open, .seqid = 1 };
+            srv.ranges[0] = .{ .state = 0, .start = 0, .end = std.math.maxInt(u64), .write = true };
+        }
+    };
+
+    // live: the lock refuses client 1's, and nothing is released
+    Hold.lock(server, 0);
+    try std.testing.expect(server.conflict(fh, 0, 10, true, 1, "me") != null);
+    try std.testing.expect(server.clients[1] != null);
+    // its lease ran out: the lock gives way, and the client goes with its open and lock
+    server.clients[1].?.renewed = server.now() - 4;
+    try std.testing.expect(server.conflict(fh, 0, all, false, 1, "me") == null);
+    try std.testing.expect(server.clients[1] == null);
+    try std.testing.expect(server.locks[0] == null and server.ranges[0] == null);
+    for (&server.opens) |*o| try std.testing.expect(o.* == null);
+
+    // OPEN: a courtesy client's read open with deny read refuses a reader until it is released
+    testClient(server, 1, 2, 4);
+    const deny_open = server.allocOpen(.{}, 1, 1, 2, "sleeper").?;
+    try std.testing.expect(server.shareConflict(fh, 1, 0, 1));
+    server.releaseCourtesyShares(fh, 1, 0, 1);
+    try std.testing.expect(server.clients[1] == null and server.opens[deny_open] == null);
+    try std.testing.expect(!server.shareConflict(fh, 1, 0, 1));
+    // a live one keeps its reservation
+    testClient(server, 1, 2, 0);
+    _ = server.allocOpen(.{}, 1, 1, 2, "awake").?;
+    server.releaseCourtesyShares(fh, 1, 0, 1);
+    try std.testing.expect(server.clients[1] != null and server.shareConflict(fh, 1, 0, 1));
 }
 
 test "a new EXCHANGE_ID with a full table takes the record of the courtesy client holding the fewest opens, longest idle first" {

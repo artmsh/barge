@@ -97,15 +97,19 @@ pub fn closeLocks(s: *Server, open: usize) bool {
 /// owner's state, if it has one, and `clientid`/`owner` name it when it
 /// has none (LOCKT).
 pub fn conflict(s: *Server, fh: Export.Fh, start: u64, end: u64, write: bool, clientid: u64, owner: []const u8) ?Server.Range {
-    for (&s.ranges) |*entry| {
-        const r = entry.* orelse continue;
-        if (!overlaps(r, start, end) or !(write or r.write)) continue;
-        const l = s.locks[r.state].?;
-        if (!l.fh.eql(&fh)) continue;
-        if (l.clientid == clientid and std.mem.eql(u8, l.owner[0..l.owner_len], owner)) continue;
-        return r;
+    scan: while (true) {
+        for (&s.ranges) |*entry| {
+            const r = entry.* orelse continue;
+            if (!overlaps(r, start, end) or !(write or r.write)) continue;
+            const l = &s.locks[r.state].?;
+            if (!l.fh.eql(&fh)) continue;
+            if (l.clientid == clientid and std.mem.eql(u8, l.owner[0..l.owner_len], owner)) continue;
+            // a courtesy client's lock gives way, and the client with it (posix_test_lock too)
+            if (s.releaseCourtesy(l.clientid, "for a conflicting lock")) continue :scan;
+            return r;
+        }
+        return null;
     }
-    return null;
 }
 
 /// Take [start, end) off every range of state `i`, splitting one that
