@@ -34,10 +34,8 @@ next_cb_xid: u32 = 0x6200_0000,
 /// The inotify instance that watches every delegated inode.
 notify: i32 = -1,
 /// The recaller thread's eventfd: written when a recall is put off, so
-/// that it wakes at `recall_at`, when the first put-off one is due
-/// (millis), 0 for none.
+/// that it works out again when to wake (recallsDue).
 wake: i32 = -1,
-recall_at: i64 = 0,
 mutex: Io.Mutex = .init,
 /// The grace period (§8.4.2.1): until this second on the monotonic
 /// clock, clients may reclaim what the last instance gave them.

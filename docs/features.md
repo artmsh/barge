@@ -11,7 +11,7 @@ Every line below completes the sentence **"As a user I want to …"**; under *Ma
 
 A chain such as `P6 → ex7-1 → #9` means each step replaced the one before; the line describes the last. Measurements name the client and host they come from. Known limits are listed separately at the end, so a wanted outcome is not mistaken for a guarantee.
 
-This file describes `main` at `faea9a6`, plus branch `bind-conn-to-session` (reconnects keep their back channel). From `fc32cfe` on, main goes beyond the tutorial text: Part 13 still calls SETATTR unsupported. Main reaches the NAS in two steps (see *Running it on the NAS*):
+This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits after it. From `fc32cfe` on, main goes beyond the tutorial text: Part 13 still calls SETATTR unsupported. Main reaches the NAS in two steps (see *Running it on the NAS*):
 
 1. CI installs every commit that passes.
 2. A deliberate service restart activates it. Until then the service keeps running the binary it was started with.
@@ -53,16 +53,16 @@ This file describes `main` at `faea9a6`, plus branch `bind-conn-to-session` (rec
   - **A recall unanswered after one lease is revoked.**
 
   (P8, #5)
-- … keep seeing NAS changes after my client's connection drops (sleep, a Wi-Fi roam, a NAT timeout), in order that a reconnect does not leave me reading an old copy. The back channel rides the connection, so when it closes barge has no way to recall:
+- … keep seeing NAS changes after my client's TCP connection drops (a Wi-Fi roam, a NAT or firewall timeout, a reset), in order that a reconnect does not leave me reading an old copy. The back channel rides the connection, so when it closes barge has no way to recall:
   - **Before:** the recall was revoked on the spot without telling the client. From laptop-mbp (Linux 6.17, `vers=4.2`), with the connection killed by `ss -K` and a line then appended on the NAS, the writer went through in 1 ms. The client read the old content for the rest of the run, and its DELEGRETURN at unmount got BAD_STATEID.
-  - **Now:** SEQUENCE on the new connection carries CB_PATH_DOWN. Linux answers with BIND_CONN_TO_SESSION, and barge sends the waiting recall over that connection. In the same run the writer waited 4.1 s, until the client's next request, and the client read the new content. A server cannot open the connection itself, and nfsd waits the same way. A recall still waits at most a lease and is then revoked.
+  - **Now:** SEQUENCE on the new connection carries CB_PATH_DOWN. Linux answers with BIND_CONN_TO_SESSION, and barge sends the waiting recall over that connection. In the same run the writer waited 4.1 s, until the client's next request, and the client read the new content. A server cannot open the connection itself, so an idle client costs more. At the production lease of 90 s, with no reads, the writer waited 48.3 s, where the kernel's `lease-break-time` of 45 s ends a lease break. The client read the old content until its renewal reconnected it, about 48 s after the drop. nfsd keeps the lease until the delegation comes back (`fl_break_time = 0`), so its writer can wait a whole lease. A recall still waits at most a lease and is then revoked.
 
   Design choices and their reasons:
   - **The first recall goes 20 ms after BIND_CONN_TO_SESSION, not with it.** Linux drains its callback slot table while BIND_CONN is out and answers any callback NFS4ERR_DELAY (`callback_proc.c`). Sent at once, the recall got DELAY, and the writer waited 14.7 s, until the client's renew daemon returned the unused delegation.
   - **NFS4ERR_DELAY is retried, after 100 ms, doubling to 2 s.** The retry keeps the same CB_SEQUENCE id, because a failed CB_SEQUENCE leaves the slot unchanged (RFC 8881 §20.9.3). So does a recall whose connection closed before its reply: one id further would be SEQ_MISORDERED for good.
   - **Macs are never told.** macOS sends no BIND_CONN_TO_SESSION and turns CB_PATH_DOWN into a full state recovery (`nfs41_sequence_get` maps it to SEQSTATUSERR), the path #7 loops in. barge spots a Mac by its EXCHANGE_ID implementation domain, `apple.com`.
 
-  (`bind-conn-to-session`)
+  (`bbc9d0c`)
 - … see a file replaced by rename (rsync's write-then-rename, `mv new.tmp file`) or deleted. A rename or unlink does not break a lease on the NAS's kernel; `F_SETDELEG` arrives only in 6.19. Before this fix, the client read the old file at 0, 5 and 30 s in 4 of 7 runs, and the kernel logged `fileid changed`. barge watches each delegated inode with inotify (`IN_ATTRIB`, `IN_MOVE_SELF`) and recalls in 1–3 ms. A sweep catches lost events by checking `F_GETLEASE` and the ctime. It runs every third of a lease and at least every 10 s, so a lost signal waits no longer than that. barge watches inodes, not directories, so a folder of 4,000 files does not wake it. (P9)
 - … keep a handle valid when a folder above the file is renamed, and see hard links as one file, in order that `mv photos photos-2025` neither breaks open files nor slows the unmount. A handle is 17 bytes:
   - the kernel's own file handle (`name_to_handle_at`, which holds no path);
@@ -219,7 +219,8 @@ This file describes `main` at `faea9a6`, plus branch `bind-conn-to-session` (rec
 | Need | Current limit |
 |---|---|
 | Restart while a Mac has a file open (#7, open) | After a restart or a lapsed lease, macOS 27's NFSv4.1 client can loop forever: its reclaim OPEN gets NO_GRACE and its READ gets BAD_STATEID, until the Mac reboots. It happens with delegations off and against Linux kernel nfsd too. Unmount the Macs before restarting barge. For this reason CI installs but never restarts. Analysis: [macos-recovery.md](macos-recovery.md) |
-| Access control | barge listens on every interface and ignores RPC credentials: any host that reaches the port can mount. Squash governs changes, ACCESS and OPEN. LOOKUP, READDIR, GETATTR, and READ with the anonymous stateid run with barge's root ids and no mode check. A client that skips ACCESS (barge's own clients read anonymously) can therefore read anything under the export |
+| Access control | barge listens on every interface and ignores RPC credentials: any host that reaches the port can mount. Squash governs changes, ACCESS and OPEN. LOOKUP, READDIR, GETATTR, and READ with the anonymous stateid run with barge's root ids and no mode check. A client that skips ACCESS (barge's own clients read anonymously) can therefore read anything under the export. A session id is the clientid and a counter, and BIND_CONN_TO_SESSION checks nothing else, so any host can take a session's back channel; the client's recalls then go unanswered and are revoked (#14) |
+| Several connections per client (`nconnect`) | BIND_CONN_TO_SESSION moves the back channel to the connection that asks, even from one still open: barge keeps one back channel per session, where nfsd keeps a list |
 | Finder "Connect to Server" (`nfs://`) | Fails with -5014, since there is no mountd or rpcbind; mount with `mount_nfs -o vers=4.1,namedattr` |
 | xattrs from Linux | The RFC 8276 xattr operations answer OP_ILLEGAL; only the Mac's named attributes work |
 | A full disk | WRITE answers SERVERFAULT for ENOSPC and EDQUOT, so the client reports EIO instead of "no space" |

@@ -1745,7 +1745,6 @@ test "a CB_RECALL answered NFS4ERR_DELAY goes again later with the same CB_SEQUE
     try std.testing.expect(!session.back.busy);
     try std.testing.expectEqual(100, session.back.backoff);
     try std.testing.expect(session.back.not_before > 0);
-    try std.testing.expectEqual(session.back.not_before, server.recall_at);
     // not before its time: recallsDue leaves it and says when
     try std.testing.expectEqual(session.back.not_before, server.recallsDue());
     // a second DELAY doubles the wait
