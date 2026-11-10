@@ -15,7 +15,6 @@ const ChannelAttrs = protocol.ChannelAttrs;
 const Client = Server.Client;
 const max_clients = Server.max_clients;
 const courtesy_leases = Server.courtesy_leases;
-const max_owner = Server.max_owner;
 const Sequenced = Server.Sequenced;
 const result = @import("compound.zig").result;
 
@@ -170,7 +169,10 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
     log("  EXCHANGE_ID verifier {x} owner {d} bytes flags 0x{x:0>8}", .{ verifier, ownerid.len, flags });
     log("    client says it is {s} \"{s}\"", .{ domain, std.mem.trimEnd(u8, name, "\x00") });
 
-    if (ownerid.len > max_owner) return result(w, .exchange_id, .resource);
+    if (ownerid.len > Server.max_client_owner) {
+        log("    owner longer than {d} bytes -> resource", .{Server.max_client_owner});
+        return result(w, .exchange_id, .resource);
+    }
     const client: *Client = if (s.findOwner(ownerid)) |c| c else blk: {
         // §18.35.4 case 1, a new owner: a record and a client id for it
         const free = s.freeRecord() orelse {

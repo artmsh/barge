@@ -1340,6 +1340,34 @@ test "64 live owners keep distinct clientids, a full table reuses a known owner,
     try std.testing.expectEqual(Nfs4.Status.resource, try Run.exchange(server, "overflow", 1));
 }
 
+test "EXCHANGE_ID takes a client owner up to NFS4_OPAQUE_LIMIT (macOS 27 sends 151 bytes), longer is NFS4ERR_RESOURCE" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    const Run = struct {
+        fn exchange(s: *Nfs4.Server, owner: []const u8) !Nfs4.Status {
+            var args: [1100]u8 = undefined;
+            var out: [512]u8 = undefined;
+            var a: Xdr.Writer = .{ .buf = &args };
+            try a.fixed(&@as([8]u8, @splat(1)));
+            try a.bytes(owner);
+            for (0..3) |_| try a.word(0);
+            var r: Xdr.Reader = .{ .buf = a.written() };
+            var w: Xdr.Writer = .{ .buf = &out };
+            return s.exchangeId(&r, &w);
+        }
+    };
+    var owner: [Nfs4.Server.max_client_owner + 1]u8 = undefined;
+    for (&owner, 0..) |*b, i| b.* = @truncate(i);
+    for ([_]usize{ 151, Nfs4.Server.max_client_owner }) |n| {
+        try std.testing.expectEqual(Nfs4.Status.ok, try Run.exchange(server, owner[0..n]));
+        try std.testing.expect(server.findOwner(owner[0..n]) != null);
+    }
+    try std.testing.expectEqual(Nfs4.Status.resource, try Run.exchange(server, &owner));
+}
+
 test "CREATE_SESSION minorversion survives into the encoded CB_COMPOUND behind its variable-length tag" {
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);

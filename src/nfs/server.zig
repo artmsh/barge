@@ -56,8 +56,8 @@ purged: bool = false,
 /// when it last renewed its lease.
 pub const Client = struct {
     verifier: [8]u8,
-    owner: [max_owner]u8,
-    owner_len: u8,
+    owner: [max_client_owner]u8,
+    owner_len: u16,
     clientid: u64,
     create_seq: u32,
     session: ?Session = null,
@@ -94,6 +94,9 @@ pub const create_reply_max = 4 + 4 + 16 + 4 + 4 + 2 * 32;
 /// How many leases of silence a courtesy client keeps its state for.
 pub const courtesy_leases = 10;
 pub const max_owner = 128;
+/// A client owner (EXCHANGE_ID's co_ownerid) may be as long as any
+/// opaque (NFS4_OPAQUE_LIMIT, RFC 8881 §2.4): macOS 27 sends 151 bytes.
+pub const max_client_owner = 1024;
 
 /// One session: its id, the client it belongs to, what CREATE_SESSION
 /// granted it, the flags and back channel it answered with, kept for

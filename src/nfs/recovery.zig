@@ -37,7 +37,7 @@ pub fn sweepDeny(s: *Server) void {
 }
 
 /// A record's name: the owner's MD5 in hex, as nfsd names the
-/// directories under /var/lib/nfs/v4recovery, so that a 128-byte
+/// directories under /var/lib/nfs/v4recovery, so that a 1024-byte
 /// owner fits a file name.
 pub fn recordName(owner: []const u8) [32]u8 {
     var digest: [16]u8 = undefined;
