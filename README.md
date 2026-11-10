@@ -74,7 +74,7 @@ nas/bin/             cross-built binaries for the NAS (gitignored)
 ```
 
 `src/nfs/server.zig` owns the shared state and exposes its methods through aliases
-to the domain modules. `protocol.zig` defines wire constants and channel limits;
+to the domain modules. `protocol.zig` re-exports the NFSv4 numbers from [keel](https://github.com/artmsh/keel) and defines channel limits;
 `compound.zig` dispatches operations; `clients.zig` handles identities, leases,
 sessions and reply caches; `opens.zig` handles open owners and stateids;
 `locks.zig` handles byte-range locks, OPEN_DOWNGRADE and TEST/FREE_STATEID;
@@ -100,6 +100,6 @@ namespace. Read it before changing what barge sends a client (EXCHANGE_ID, CREAT
 READDIR with attributes, READ with the anonymous stateid), and before writing a new client for barge,
 because glance, vitrine and cine build on it. Its `scripts/smoke.sh` starts a barge on a fixture tree and
 checks a walk, byte-identical reads and that no OPEN reached the server, so it is the quickest check that a
-server change still serves a real client. The two repositories each carry their own copy of XDR, ONC RPC and
-the NFSv4 numbers, and the copies have drifted; [docs/shared-core.md](docs/shared-core.md) proposes moving
-them into one shared module.
+server change still serves a real client. Both take the NFSv4 numbers from
+[keel](https://github.com/artmsh/keel). Each still carries its own copy of XDR and ONC RPC; [docs/shared-core.md](docs/shared-core.md)
+lays out moving those into keel too.
