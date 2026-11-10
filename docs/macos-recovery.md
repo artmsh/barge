@@ -62,3 +62,48 @@ external tracker ticket was filed. Keep rejecting invalid/late reclaims and
 keep automatic service restarts disabled. Remaining closure work is a client
 fix or a standards-compliant workaround verified across repeated restarts,
 lease lapse and callback loss.
+
+## Without a restart — 2026-11-10
+
+The ~3-hour loop in #7 had no server restart. Four triggers were tried against
+an isolated barge on laptop-mbp (x86_64, Linux 6.17): 10 s lease, read
+delegations on, SQUASH 501:1000. The client was macOS 27 (Darwin 27.0.0)
+mounting `vers=4.1,port=PORT,timeo=10,retrans=2` (hard, attribute cache on) and
+running `macos_held_read.py`. An nft rule that drops the Mac's traffic to the
+port in both directions stood in for sleep. That is not the same as sleep: the
+Mac's TCP keeps retransmitting, and a sleeping Mac does not. Each run kept its
+server log (per-operation lines) and a pcap. Counts are for the 60 s after
+traffic resumed.
+
+| Trigger | main (`bf36e8c`) | With courtesy kept for clients that hold state |
+|---|---|---|
+| (a1) Mac silent 30 s, 3 leases | Courtesy, renewed by its next SEQUENCE. One read took 29 s; no recovery | — |
+| (a2) Mac silent 130 s, 13 leases | Released at 101 s with its open. On return: BADSESSION, a full recovery, then 60 NO_GRACE, 60 COMPLETE_ALREADY and 61 BAD_STATEID, and no read completed: the #7 loop | Renewed by SEQUENCE after 133 s with its open. The blocked read completed (132 s), 62 reads in all, no recovery |
+| (c) TCP reset of the Mac's connection (`ss -K`) | Reconnected; one read took 1.0 s; no recovery | — |
+| (d) Mac silent 40 s; 13 s in, a local append breaks its read delegation | The recall went unanswered and the delegation was revoked a lease later, unannounced. On return the Mac's SEQUENCE carried seq 7 after 5 (SEQ_MISORDERED: it had skipped an id the server never saw), and the Mac recovered. Its READs used the revoked delegation stateid and got BAD_STATEID: 64 NO_GRACE, 64 COMPLETE_ALREADY, 64 BAD_STATEID | Not rerun; the change does not touch this path |
+| (b) Mac silent 60 s; 15 s in, after it went courtesy, a Linux 4.2 client appends | — | Delegation revoked a lease after the recall. On return SEQUENCE renewed the client, READ with the revoked delegation stateid got BAD_STATEID, and recovery looped: 85 NO_GRACE, 85 COMPLETE_ALREADY, 87 BAD_STATEID |
+
+Each run ended with a forced unmount, after which the Mac sent nothing more.
+
+**(a2) was barge's doing.** Linux nfsd keeps a lapsed client that still holds
+state as a courtesy client until memory runs short or a conflict comes
+(`nfs4_get_client_reaplist`). barge released it after ten leases, 15 minutes
+at the NAS's 90 s lease, so a Mac asleep longer with a file open woke up to
+the loop. barge now keeps such a client for a day. Another client's LOCK, LOCKT
+or OPEN that the courtesy client's lock or share reservation refuses releases
+it first, as nfsd does (`lm_lock_expirable`, `nfs4_resolve_deny_conflicts_locked`).
+
+**(b) and (d) end in the macOS defect.** The Mac's READ keeps using a delegation
+stateid after the delegation was revoked, and its recovery reclaims after its
+own RECLAIM_COMPLETE. nfsd should end the same way, by source; this has not
+been run against nfsd:
+- On a conflict with a courtesy client, nfsd expires the whole client
+  (`nfsd_break_deleg_cb` → `try_to_expire_client`), which (a2) shows ends in
+  the loop.
+- For a client still within its lease, nfsd revokes the delegation and sets
+  SEQ4_STATUS_RECALLABLE_STATE_REVOKED, which macOS turns into SEQSTATUSERR and
+  a full recovery (`nfs41_sequence_get`).
+
+SEQ_MISORDERED for a skipped slot sequence id is what nfsd's `check_slot_seqid`
+answers too.
+
