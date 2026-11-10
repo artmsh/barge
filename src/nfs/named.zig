@@ -245,7 +245,7 @@ fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequen
 /// with zeros; the rest is the file's, and not set here.
 fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh) !Status {
     _ = try readStateid(r);
-    const attrs = Attrs.readSettable(r) catch |err| switch (err) {
+    const attrs = Attrs.readSettable(r, s.export_dir.squash) catch |err| switch (err) {
         error.AttrNotSupp, error.BadOwner => return setattrDone(w, .attrnotsupp, .{}),
         else => return err,
     };

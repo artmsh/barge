@@ -1112,7 +1112,7 @@ test "SETATTR truncates under a write open, changes mode and times, and reports 
     try std.testing.expectEqual(500_000_000, st.mtime.nsec);
 }
 
-test "SETATTR owner and group on a squashed export are the squashed ids; unsquashed, another owner is NFS4ERR_PERM" {
+test "SETATTR owner and group on a squashed export are the squashed ids, numeric or user@domain (macOS); unsquashed, another owner is NFS4ERR_PERM, a name NFS4ERR_BADOWNER" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1127,8 +1127,8 @@ test "SETATTR owner and group on a squashed export are the squashed ids; unsquas
     const before = try Export.statAt(tmp.dir.handle, "f");
 
     const Run = struct {
-        /// SETATTR f owner "4242" owner_group "4242" (bits 36, 37), anonymous stateid
-        fn chown(cc: *Comp, srv: *Nfs4.Server, cn: *Connection) !struct { status: u32, set: [2]u32 } {
+        /// SETATTR f owner and owner_group (bits 36, 37), anonymous stateid
+        fn chown(cc: *Comp, srv: *Nfs4.Server, cn: *Connection, owner: []const u8, group: []const u8) !struct { status: u32, set: [2]u32 } {
             var a = try cc.begin(srv, 3);
             try lookupPath(a, &.{"f"});
             try a.word(@backingInt(Nfs4.Op.setattr));
@@ -1137,10 +1137,10 @@ test "SETATTR owner and group on a squashed export are the squashed ids; unsquas
             try a.word(2);
             try a.word(0);
             try a.word((1 << 4) | (1 << 5));
-            var vals: [32]u8 = undefined;
+            var vals: [64]u8 = undefined;
             var v: Xdr.Writer = .{ .buf = &vals };
-            try v.bytes("4242");
-            try v.bytes("4242");
+            try v.bytes(owner);
+            try v.bytes(group);
             try a.bytes(v.written());
             var res = try cc.run(srv, cn);
             try expectOp(&res.r, .putrootfh, .ok);
@@ -1155,17 +1155,23 @@ test "SETATTR owner and group on a squashed export are the squashed ids; unsquas
     };
 
     server.export_dir.squash = .{ .uid = before.uid, .gid = before.gid };
-    const squashed = try Run.chown(&c, server, &conn);
-    try std.testing.expectEqual(0, squashed.status);
-    try std.testing.expectEqual([2]u32{ 0, (1 << 4) | (1 << 5) }, squashed.set);
-    const after = try Export.statAt(tmp.dir.handle, "f");
-    try std.testing.expectEqual(before.uid, after.uid);
-    try std.testing.expectEqual(before.gid, after.gid);
+    for ([_][2][]const u8{ .{ "4242", "4242" }, .{ "art@localdomain", "staff@localdomain" } }) |ids| {
+        const squashed = try Run.chown(&c, server, &conn, ids[0], ids[1]);
+        try std.testing.expectEqual(0, squashed.status);
+        try std.testing.expectEqual([2]u32{ 0, (1 << 4) | (1 << 5) }, squashed.set);
+        const after = try Export.statAt(tmp.dir.handle, "f");
+        try std.testing.expectEqual(before.uid, after.uid);
+        try std.testing.expectEqual(before.gid, after.gid);
+    }
+
+    server.export_dir.squash = null;
+    const named = try Run.chown(&c, server, &conn, "art@localdomain", "staff@localdomain");
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.badowner), named.status);
+    try std.testing.expectEqual([2]u32{ 0, 0 }, named.set);
 
     // root may give a file away; the Linux build has no libc
     if ((if (@import("builtin").os.tag == .linux) std.os.linux.getuid() else std.c.getuid()) == 0) return;
-    server.export_dir.squash = null;
-    const own = try Run.chown(&c, server, &conn);
+    const own = try Run.chown(&c, server, &conn, "4242", "4242");
     try std.testing.expectEqual(@backingInt(Nfs4.Status.perm), own.status);
     try std.testing.expectEqual([2]u32{ 0, 0 }, own.set);
 }

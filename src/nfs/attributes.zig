@@ -24,8 +24,10 @@ pub fn wantsFs(b: Bitmap) bool {
 /// The settable attributes barge applies: size (4), mode (33), owner
 /// (36), owner_group (37), time_access_set (48), time_modify_set (54).
 /// OPEN and CREATE use mode and size; SETATTR all of them. Any other
-/// attribute is NFS4ERR_ATTRNOTSUPP; an owner that is not a number
-/// (RFC 8881 §5.9) is NFS4ERR_BADOWNER.
+/// attribute is NFS4ERR_ATTRNOTSUPP. An owner or group that is not a
+/// number (RFC 8881 §5.9: the macOS client sends user@domain) is the
+/// squashed id on an all_squash export, where every id a client names
+/// is squashed anyway, and NFS4ERR_BADOWNER on any other.
 pub const Settable = struct {
     mode: ?u32 = null,
     size: ?u64 = null,
@@ -35,7 +37,7 @@ pub const Settable = struct {
     mtime: ?Export.SetTime = null,
 };
 
-pub fn readSettable(r: *Xdr.Reader) !Settable {
+pub fn readSettable(r: *Xdr.Reader, squash: ?Export.Ids) !Settable {
     const bits = try readBitmap(r);
     var v: Xdr.Reader = .{ .buf = try r.bytes() };
     var out: Settable = .{};
@@ -52,8 +54,8 @@ pub fn readSettable(r: *Xdr.Reader) !Settable {
                 return error.AttrNotSupp;
             },
             33 => out.mode = try v.word() & 0o7777,
-            36 => out.uid = std.fmt.parseInt(u32, try v.bytes(), 10) catch return error.BadOwner,
-            37 => out.gid = std.fmt.parseInt(u32, try v.bytes(), 10) catch return error.BadOwner,
+            36 => out.uid = try settableId(try v.bytes(), if (squash) |q| q.uid else null, "owner"),
+            37 => out.gid = try settableId(try v.bytes(), if (squash) |q| q.gid else null, "owner_group"),
             48, 54 => { // settime4: SET_TO_SERVER_TIME4 0, SET_TO_CLIENT_TIME4 1 and an nfstime4
                 const t: Export.SetTime = if (try v.word() == 1) .{ .at = .{ .sec = @bitCast(try v.hyper()), .nsec = try v.word() } } else .now;
                 if (bit == 48) out.atime = t else out.mtime = t;
@@ -65,6 +67,18 @@ pub fn readSettable(r: *Xdr.Reader) !Settable {
         }
     }
     return out;
+}
+
+/// A numeric owner or group, or a named one taken as the squashed id.
+fn settableId(given: []const u8, squashed: ?u32, what: []const u8) !u32 {
+    if (std.fmt.parseInt(u32, given, 10)) |n| return n else |_| {}
+    const log = @import("../log.zig").log;
+    if (squashed) |q| {
+        log("  settable {s} \"{s}\" is not a number: the squashed id {d}", .{ what, given, q });
+        return q;
+    }
+    log("  settable {s} \"{s}\" is not a number -> badowner", .{ what, given });
+    return error.BadOwner;
 }
 
 pub const Bitmap = struct {

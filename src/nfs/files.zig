@@ -532,7 +532,7 @@ pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) 
         else => {},
     }
     const name = try r.bytes();
-    const attrs = Attrs.readSettable(r) catch |err| switch (err) {
+    const attrs = Attrs.readSettable(r, s.export_dir.squash) catch |err| switch (err) {
         error.AttrNotSupp => return result(w, .create, .attrnotsupp),
         error.BadOwner => return result(w, .create, .badowner),
         else => return err,
@@ -640,7 +640,7 @@ fn logSettable(fh: Export.Fh, a: Attrs.Settable) void {
 pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
     const given = try readStateid(r);
     var done: Attrs.Bitmap = .{};
-    const attrs = Attrs.readSettable(r) catch |err| switch (err) {
+    const attrs = Attrs.readSettable(r, s.export_dir.squash) catch |err| switch (err) {
         error.AttrNotSupp => return setattrResult(w, .attrnotsupp, done),
         error.BadOwner => return setattrResult(w, .badowner, done),
         else => return err,
