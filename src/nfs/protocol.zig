@@ -67,8 +67,8 @@ pub const Op = enum(u32) {
     want_delegation = 56,
     destroy_clientid = 57,
     reclaim_complete = 58,
-    // NFSv4.2 (RFC 7862 §15): unsupported operations are named
-    // so a minor-version-2 compound gets NFS4ERR_NOTSUPP, not OP_ILLEGAL.
+    // NFSv4.2 (RFC 7862 §15): every operation is named, so one barge does not
+    // implement gets NFS4ERR_NOTSUPP in a minor-version-2 compound, not OP_ILLEGAL.
     allocate = 59,
     copy = 60,
     copy_notify = 61,

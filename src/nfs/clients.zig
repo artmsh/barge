@@ -307,8 +307,8 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
     return .ok;
 }
 
-/// The flags CREATE_SESSION answers: never PERSIST, since nothing is
-/// on disk; CONN_BACK_CHAN if the client asked and barge can use it.
+/// The flags CREATE_SESSION answers: never PERSIST, since the slot reply
+/// cache is not kept on disk; CONN_BACK_CHAN if the client asked and barge can use it.
 pub fn sessionFlags(asked: u32) u32 {
     const back = if (delegations) create_session_flag_conn_back_chan else 0;
     return asked & back;

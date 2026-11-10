@@ -12,18 +12,22 @@ with their shebang's shell; most use zsh. Python probes use Python 3.
 | `recovery/` | Restarted servers, persistent client records, reclaim, deny modes and grace periods |
 | `transport/` | Listener restart and address reuse |
 | `vnfs/` | Batched small-file reads and NFSv4.2 server-side copy |
+| `ci/` | Release provenance, NAS install and the installer's own tests (run by CI) |
 
 Shell scripts resolve local Python helpers relative to their own location. Output
 files and relative binary/export arguments still use the caller's working directory.
 The protocol probes that share `two_sequence.py` and `readdir_verifier.py` live
 together in `protocol/` and can be run directly without setting `PYTHONPATH`.
+Some protocol probes still expect what an earlier part printed: `readdir_verifier.py`
+expects NOT_SAME (READDIR now ignores the cookie verifier), `readlink.py` and
+`hardlink_fh.py` assume path handles (a forged path is now BADHANDLE), and
+`leases/lease.py` expects RESOURCE at a ninth client (the table holds 64).
 
 For a server already running locally on port 20490:
 
 ```
 python3 tools/protocol/two_sequence.py 127.0.0.1 20490
 python3 tools/protocol/too_many_ops.py 127.0.0.1 20490
-python3 tools/protocol/readdir_verifier.py /path/to/export 127.0.0.1 20490
 python3 tools/protocol/sessions.py 127.0.0.1 20490
 ```
 
