@@ -307,8 +307,8 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         return result(w, .open, .serverfault);
     };
     const upgraded = s.upgradeOpen(fh, share_access, share_deny, seq.clientid, owner);
-    const slot = upgraded orelse s.allocOpen(fh, share_access, share_deny, seq.clientid, owner) orelse {
-        log("  OPEN \"{s}\": all {d} open slots in use -> resource", .{ fh.label(), max_opens });
+    const slot = upgraded orelse allocOrRelease(s, fh, share_access, share_deny, seq.clientid, owner) orelse {
+        log("  OPEN \"{s}\": all {d} open slots in use, none a courtesy client's -> resource", .{ fh.label(), max_opens });
         return result(w, .open, .resource);
     };
     // §18.16.3: the owner's clientid field "MUST be ignored"; the client is the session's
@@ -347,6 +347,15 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     try w.word(0x0000_0001 | 0x0000_0080); // ACE4_READ_DATA | ACE4_READ_ATTRIBUTES
     try w.bytes("EVERYONE@");
     return .ok;
+}
+
+/// `allocOpen`; while the table is full, the courtesy client idle
+/// longest that holds an open is released for a slot.
+fn allocOrRelease(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
+    while (true) {
+        if (s.allocOpen(fh, access, deny, clientid, owner)) |i| return i;
+        if (!s.releaseIdlest(.opens, clientid, "for an OPEN: all open slots in use")) return null;
+    }
 }
 
 pub fn allocOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {

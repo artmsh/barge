@@ -695,6 +695,62 @@ test "a courtesy client gives way: another client's conflicting LOCK or OPEN rel
     try std.testing.expect(server.clients[1] != null and server.shareConflict(fh, 1, 0, 1));
 }
 
+test "a full open, lock or range table releases the courtesy client idle longest that holds a slot in it; with only live clients OPEN is RESOURCE and LOCK SERVERFAULT (#7)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "data" });
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true, .limits = .{ .lease = 3 } };
+    testSession(server, @splat(0xab), 16); // client 1, record 0
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const half = Nfs4.Server.max_opens / 2;
+
+    // opens: clients 2 (idle 5 s) and 3 (idle 9 s) hold half each; client 3 goes
+    testClient(server, 1, 2, 5);
+    testClient(server, 2, 3, 9);
+    for (0..Nfs4.Server.max_opens) |i| _ = server.allocOpen(.{}, 1, 0, if (i < half) 2 else 3, "z").?;
+    try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "o", "f", 3, null)).status);
+    try std.testing.expect(server.clients[2] == null and server.clients[1] != null);
+    try std.testing.expectEqual(half, server.countOpens(2));
+    // a live holder keeps its opens: RESOURCE
+    server.opens = @splat(null);
+    testClient(server, 1, 2, 0);
+    for (0..Nfs4.Server.max_opens) |_| _ = server.allocOpen(.{}, 1, 0, 2, "z").?;
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.resource), (try openAs(&c, server, &conn, "o", "f", 3, null)).status);
+    try std.testing.expect(server.clients[1] != null);
+
+    // lock states: client 2, courtesy, holds them all
+    server.opens = @splat(null);
+    const mine = try openAs(&c, server, &conn, "o", "f", 3, null);
+    try std.testing.expectEqual(0, mine.status);
+    server.clients[1].?.renewed = server.now() - 5;
+    const theirs = server.allocOpen(.{}, 1, 0, 2, "z").?;
+    for (&server.locks) |*l| l.* = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = theirs, .seqid = 1 };
+    try std.testing.expectEqual(0, (try lockNew(&c, server, &conn, "f", mine.sid, "lo", true, 0, 10)).status);
+    try std.testing.expect(server.clients[1] == null);
+
+    // ranges: client 2, courtesy, holds them all under one lock state on another file
+    server.locks = @splat(null);
+    server.ranges = @splat(null);
+    testClient(server, 1, 2, 5);
+    const other = server.allocOpen(.{}, 1, 0, 2, "z").?;
+    server.locks[0] = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = other, .seqid = 1 };
+    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .end = 2 * i + 1, .write = true };
+    try std.testing.expectEqual(0, (try lockNew(&c, server, &conn, "f", mine.sid, "lo2", true, 20, 10)).status);
+    try std.testing.expect(server.clients[1] == null);
+    // a live holder keeps its ranges: SERVERFAULT
+    server.locks = @splat(null);
+    server.ranges = @splat(null);
+    testClient(server, 1, 2, 0);
+    server.locks[0] = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = other, .seqid = 1 };
+    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .end = 2 * i + 1, .write = true };
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.serverfault), (try lockNew(&c, server, &conn, "f", mine.sid, "lo3", true, 40, 10)).status);
+    try std.testing.expect(server.clients[1] != null);
+}
+
 test "a new EXCHANGE_ID with a full table takes the record of the courtesy client holding the fewest opens, longest idle first" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });

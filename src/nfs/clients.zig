@@ -155,6 +155,48 @@ pub fn releaseCourtesy(s: *Server, clientid: u64, why: []const u8) bool {
     return false;
 }
 
+/// The tables an OPEN or a LOCK can find full.
+pub const Table = enum { opens, locks, ranges };
+
+/// A full table is barge's form of nfsd's memory pressure, under which
+/// nfsd's shrinker releases courtesy clients, longest idle first
+/// (nfs4_get_courtesy_client_reaplist). Releases the courtesy client
+/// idle longest that holds a slot in `table`, other than the asking
+/// `clientid`, so a day's hold (`courtesy_hold_s`) never keeps a live
+/// client from opening or locking. False if there is none. Called under
+/// the lock.
+pub fn releaseIdlest(s: *Server, table: Table, clientid: u64, why: []const u8) bool {
+    const t = s.now();
+    var best: ?usize = null;
+    var best_idle: i64 = 0;
+    for (&s.clients, 0..) |*entry, i| {
+        const c = &(entry.* orelse continue);
+        const idle = t - c.renewed;
+        if (c.clientid == clientid or (!c.courtesy and idle <= s.limits.lease)) continue;
+        if (!holdsIn(s, table, c.clientid)) continue;
+        if (best == null or idle > best_idle) {
+            best = i;
+            best_idle = idle;
+        }
+    }
+    const i = best orelse return false;
+    s.releaseClient(i, why, best_idle);
+    return true;
+}
+
+fn holdsIn(s: *Server, table: Table, clientid: u64) bool {
+    switch (table) {
+        .opens => return s.countOpens(clientid) > 0,
+        .locks => for (&s.locks) |*entry| {
+            if (entry.*) |*l| if (l.clientid == clientid) return true;
+        },
+        .ranges => for (&s.ranges) |*entry| {
+            if (entry.*) |*r| if ((&s.locks[r.state].?).clientid == clientid) return true;
+        },
+    }
+    return false;
+}
+
 /// A record for a new owner. When all are taken, the courtesy clients
 /// (those whose lease has run out) give one up: the one holding the
 /// fewest opens, the longest idle among those. Null if every record
