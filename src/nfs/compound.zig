@@ -106,8 +106,13 @@ pub fn fsStatus(err: anyerror) Status {
         error.CrossDevice => .xdev,
         error.NameTooLong => .nametoolong,
         error.BadName => .badname,
-        error.NoSpace => .nospc,
-        error.Quota => .dquot,
+        // barge's own names (Export.check) and std's (Io.File write and
+        // sync), so a full disk on WRITE, COMMIT or COPY is "No space left
+        // on device" at the client, not EIO (§15.1)
+        error.NoSpace, error.NoSpaceLeft => .nospc,
+        error.Quota, error.DiskQuota => .dquot,
+        error.AccessDenied, error.PermissionDenied => .access,
+        error.InputOutput => .io,
         error.ReadOnly => .rofs,
         error.TooManyLinks => .mlink,
         error.Invalid => .inval,
