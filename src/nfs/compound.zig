@@ -49,6 +49,7 @@ pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !
         }
         if (done == 1) seq.second_op = op;
         const op_at = w.pos;
+        seq.first_op = done == 0;
         seq.last_op = done + 1 == nops;
         status = (if (op == .sequence) s.sequenceOp(&r, w, &seq, done, nops) else s.operation(op, &r, w, &current, &saved, &seq)) catch |err| switch (err) {
             error.NoSpace => blk: {
@@ -86,7 +87,7 @@ pub fn startsCompound(op: Op) bool {
 /// and take the lock briefly where they touch state.
 pub fn changesState(op: Op) bool {
     return switch (op) {
-        .exchange_id, .create_session, .destroy_session, .destroy_clientid, .open, .close, .delegreturn => true,
+        .exchange_id, .create_session, .destroy_session, .destroy_clientid, .bind_conn_to_session, .open, .close, .delegreturn => true,
         .lock, .lockt, .locku, .open_downgrade, .test_stateid, .free_stateid, .reclaim_complete => true,
         else => false,
     };
@@ -149,6 +150,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         .copy => return s.copyOp(r, w, current.*, saved.*, seq),
         .exchange_id => return s.exchangeId(r, w),
         .create_session => return s.createSession(r, w, seq.conn, seq.minor),
+        .bind_conn_to_session => return s.bindConn(r, w, seq.conn, seq.first_op and seq.last_op),
         .savefh => {
             const fh = current.* orelse return result(w, op, .nofilehandle);
             saved.* = fh;
