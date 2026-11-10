@@ -1112,6 +1112,63 @@ test "SETATTR truncates under a write open, changes mode and times, and reports 
     try std.testing.expectEqual(500_000_000, st.mtime.nsec);
 }
 
+test "SETATTR owner and group on a squashed export are the squashed ids; unsquashed, another owner is NFS4ERR_PERM" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "x" });
+    const sid: [16]u8 = @splat(0xab);
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, sid, 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const before = try Export.statAt(tmp.dir.handle, "f");
+
+    const Run = struct {
+        /// SETATTR f owner "4242" owner_group "4242" (bits 36, 37), anonymous stateid
+        fn chown(cc: *Comp, srv: *Nfs4.Server, cn: *Connection) !struct { status: u32, set: [2]u32 } {
+            var a = try cc.begin(srv, 3);
+            try lookupPath(a, &.{"f"});
+            try a.word(@backingInt(Nfs4.Op.setattr));
+            try a.word(0);
+            try a.fixed(&@as([12]u8, @splat(0)));
+            try a.word(2);
+            try a.word(0);
+            try a.word((1 << 4) | (1 << 5));
+            var vals: [32]u8 = undefined;
+            var v: Xdr.Writer = .{ .buf = &vals };
+            try v.bytes("4242");
+            try v.bytes("4242");
+            try a.bytes(v.written());
+            var res = try cc.run(srv, cn);
+            try expectOp(&res.r, .putrootfh, .ok);
+            try expectOp(&res.r, .lookup, .ok);
+            try std.testing.expectEqual(@backingInt(Nfs4.Op.setattr), try res.r.word());
+            _ = try res.r.word();
+            try std.testing.expectEqual(3, try res.r.word());
+            const set: [2]u32 = .{ try res.r.word(), try res.r.word() };
+            _ = try res.r.word();
+            return .{ .status = res.status, .set = set };
+        }
+    };
+
+    server.export_dir.squash = .{ .uid = before.uid, .gid = before.gid };
+    const squashed = try Run.chown(&c, server, &conn);
+    try std.testing.expectEqual(0, squashed.status);
+    try std.testing.expectEqual([2]u32{ 0, (1 << 4) | (1 << 5) }, squashed.set);
+    const after = try Export.statAt(tmp.dir.handle, "f");
+    try std.testing.expectEqual(before.uid, after.uid);
+    try std.testing.expectEqual(before.gid, after.gid);
+
+    if (std.c.getuid() == 0) return; // root may give a file away
+    server.export_dir.squash = null;
+    const own = try Run.chown(&c, server, &conn);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.perm), own.status);
+    try std.testing.expectEqual([2]u32{ 0, 0 }, own.set);
+}
+
 test "named attributes: OPENATTR, OPEN with create, WRITE, READ, READDIR and REMOVE keep a file's xattrs" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });

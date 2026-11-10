@@ -677,7 +677,8 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
         // is its own as far as mode and times go: chmod and utimes that
         // the kernel refuses for want of ownership are made with barge's
         // ids when the squashed ids may write the file (copyfile, cp -p,
-        // dot_clean -m on files another uid made). chown is never relaxed.
+        // dot_clean -m on files another uid made). chown is never relaxed:
+        // a squashed chown still needs the kernel's leave.
         const writer = s.export_dir.squash != null and s.export_dir.rights(st) & 2 != 0;
         if (attrs.mode) |mode| {
             setter.chmod(mode) catch |err| {
@@ -689,9 +690,16 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
             done.set(33);
         }
         if (attrs.uid != null or attrs.gid != null) {
+            // all_squash squashes the ids a client asks for as well as
+            // the ones it calls with: an owner or group on a squashed
+            // export is the squashed one (mv across filesystems gives the
+            // copy the Mac's own 501/20, which is the squashed user here)
+            const ids = s.export_dir.squash;
+            const want_uid = if (attrs.uid) |u| (if (ids) |q| q.uid else u) else null;
+            const want_gid = if (attrs.gid) |g| (if (ids) |q| q.gid else g) else null;
             // giving a file the ids it has is no change, and needs no right
-            const uid = if (attrs.uid) |u| (if (u == st.uid) null else u) else null;
-            const gid = if (attrs.gid) |g| (if (g == st.gid) null else g) else null;
+            const uid = if (want_uid) |u| (if (u == st.uid) null else u) else null;
+            const gid = if (want_gid) |g| (if (g == st.gid) null else g) else null;
             if (uid != null or gid != null) setter.chown(uid, gid) catch |err| break :blk err;
             if (attrs.uid != null) done.set(36);
             if (attrs.gid != null) done.set(37);
