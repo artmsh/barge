@@ -86,7 +86,6 @@ fn requeue(s: *Server, back: *Server.Backchannel) ?usize {
 /// sends them when the time is up (recallsDue). Called under the lock.
 pub fn recallLater(s: *Server, back: *Server.Backchannel, ms: u32) void {
     back.not_before = s.millis() + ms;
-    if (s.recall_at == 0 or back.not_before < s.recall_at) s.recall_at = back.not_before;
     if (delegations and s.wake >= 0) {
         const one: u64 = 1;
         _ = std.os.linux.write(s.wake, std.mem.asBytes(&one), 8);
@@ -108,7 +107,6 @@ pub fn recallsDue(s: *Server) i64 {
             s.sendRecalls(c.clientid);
         } else if (next == 0 or at < next) next = at;
     }
-    s.recall_at = next;
     return next;
 }
 
