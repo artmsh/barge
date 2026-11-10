@@ -14,16 +14,27 @@ const compound = @import("compound.zig");
 const result = compound.result;
 const fsStatus = compound.fsStatus;
 
-fn validate(s: *Server, sid: Stateid, fh: Export.Fh, seq: *Sequenced, write: bool) Status {
+/// A read with a special stateid (§8.2.3), as nfsd's check_special_stateids
+/// treats it: the anonymous value (all zeros) waits out a grace period that
+/// protects reclaimed deny reservations and is refused by a deny-read open;
+/// the bypass value (all ones) reads past both. Null for any other stateid.
+/// READ, READ_PLUS, SEEK and the COPY source all ask here (#14).
+pub fn specialRead(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?Status {
     const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
     const bypass = sid.seqid == 0xffffffff and std.mem.allEqual(u8, &sid.other, 0xff);
+    if (bypass) return .ok;
+    if (!anonymous) return null;
     s.hold();
     defer s.release();
-    if (!write and (anonymous or bypass)) {
-        if (s.inGrace() and s.deny_grace) return .grace;
-        if (!bypass and s.shareConflict(fh, 1, 0, seq.clientid)) return .share_denied;
-        return .ok;
-    }
+    if (s.inGrace() and s.deny_grace) return .grace;
+    if (s.shareConflict(fh, 1, 0, clientid)) return .share_denied;
+    return .ok;
+}
+
+fn validate(s: *Server, sid: Stateid, fh: Export.Fh, seq: *Sequenced, write: bool) Status {
+    if (!write) if (specialRead(s, sid, fh, seq.clientid)) |special| return special;
+    s.hold();
+    defer s.release();
     if (s.ioOpen(sid, fh, seq.clientid)) |held| {
         if (held.status != .ok) return held.status;
         if (s.opens[held.slot].?.access & @as(u32, if (write) 2 else 1) == 0) return .openmode;
@@ -33,13 +44,13 @@ fn validate(s: *Server, sid: Stateid, fh: Export.Fh, seq: *Sequenced, write: boo
     return .bad_stateid;
 }
 
-fn regular(s: *Server, fh: Export.Fh, write: bool) !void {
+fn regular(s: *Server, op: Op, fh: Export.Fh, write: bool) !void {
     if (fh.named() != .plain) return error.WrongType;
     const st = try s.export_dir.stat(s.io, fh);
     if (st.kind == .directory) return error.IsDir;
     if (st.kind == .symlink) return error.Symlink;
     if (st.kind != .file) return error.WrongType;
-    if (s.export_dir.rights(st) & @as(u32, if (write) 2 else 4) == 0) return error.Access;
+    if (@import("files.zig").refusesData(s, op, fh, st, if (write) 2 else 4)) return error.Access;
 }
 
 fn status(err: anyerror) Status {
@@ -87,7 +98,7 @@ pub fn seek(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     if (what > 1) return result(w, .seek, .inval);
     const valid = validate(s, sid, fh, seq, false);
     if (valid != .ok) return result(w, .seek, valid);
-    regular(s, fh, false) catch |err| return result(w, .seek, status(err));
+    regular(s, .seek, fh, false) catch |err| return result(w, .seek, status(err));
     var file = s.export_dir.openFile(s.io, fh) catch |err| return result(w, .seek, status(err));
     defer file.close(s.io);
     const st = try Export.statAt(file.handle, "");
@@ -109,7 +120,7 @@ pub fn allocate(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Ex
     if (length == 0 or offset > std.math.maxInt(i64) or length > std.math.maxInt(i64) - offset) return result(w, op, .inval);
     const valid = validate(s, sid, fh, seq, true);
     if (valid != .ok) return result(w, op, valid);
-    regular(s, fh, true) catch |err| return result(w, op, status(err));
+    regular(s, op, fh, true) catch |err| return result(w, op, status(err));
     if (builtin.os.tag != .linux) return result(w, op, .notsupp);
     var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, op, status(err));
     defer file.close(s.io);
@@ -129,7 +140,7 @@ pub fn readPlus(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh,
     if (offset > std.math.maxInt(i64)) return result(w, .read_plus, .inval);
     const valid = validate(s, sid, fh, seq, false);
     if (valid != .ok) return result(w, .read_plus, valid);
-    regular(s, fh, false) catch |err| return result(w, .read_plus, status(err));
+    regular(s, .read_plus, fh, false) catch |err| return result(w, .read_plus, status(err));
     var file = s.export_dir.openFile(s.io, fh) catch |err| return result(w, .read_plus, status(err));
     defer file.close(s.io);
     const st = try Export.statAt(file.handle, "");
@@ -181,7 +192,7 @@ pub fn clone(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sa
     for ([_]struct { Stateid, Export.Fh, bool }{ .{ source_sid, source, false }, .{ target_sid, target, true } }) |item| {
         const valid = validate(s, item[0], item[1], seq, item[2]);
         if (valid != .ok) return result(w, .clone, valid);
-        regular(s, item[1], item[2]) catch |err| return result(w, .clone, status(err));
+        regular(s, .clone, item[1], item[2]) catch |err| return result(w, .clone, status(err));
     }
     const st = try s.export_dir.stat(s.io, source);
     if (source_offset > st.size) return result(w, .clone, .inval);

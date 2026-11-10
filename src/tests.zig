@@ -1019,6 +1019,25 @@ test "all_squash: the squashed ids' class of the mode decides the rights" {
     try std.testing.expectEqual(6, e.rights(st)); // barge's own ids: root reads and writes
 }
 
+test "data operations on a file ask as nfsd does with NFSD_MAY_OWNER_OVERRIDE: the owner passes whatever the mode, a read passes on the execute bit, a directory gets neither (#14)" {
+    const e: Export = .{ .dir = undefined, .name = "", .key = @splat(0), .squash = .{ .uid = 501, .gid = 1000 } };
+    var st: Export.Stat = .{ .kind = .file, .ino = 1, .mode = 0o000, .nlink = 1, .uid = 501, .gid = 1000, .size = 0, .atime = .{ .sec = 0, .nsec = 0 }, .mtime = .{ .sec = 0, .nsec = 0 }, .ctime = .{ .sec = 0, .nsec = 0 } };
+    // the owner, mode 0 (created so, or chmod'ed after its OPEN): reads and writes
+    try std.testing.expect(e.mayData(st, 4) and e.mayData(st, 2));
+    // LOOKUP and READDIR ask the mode alone
+    try std.testing.expectEqual(0, e.rights(st));
+    st.uid = 1002;
+    st.mode = 0o010; // group: execute only
+    try std.testing.expect(e.mayData(st, 4) and !e.mayData(st, 2));
+    st.mode = 0o060;
+    try std.testing.expect(e.mayData(st, 4) and e.mayData(st, 2));
+    st.gid = 0;
+    st.mode = 0o674; // other: read only
+    try std.testing.expect(e.mayData(st, 4) and !e.mayData(st, 2));
+    st.mode = 0o770;
+    try std.testing.expect(!e.mayData(st, 4) and !e.mayData(st, 2));
+}
+
 test "WRITE and READ with a lock stateid go to the open it was made under (the Linux client's choice once a process locks)" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1886,6 +1905,155 @@ fn bindConnCompound(server: *Nfs4.Server, conn: *Connection, sid: [16]u8, dir: u
     _ = try r.bytes();
     _ = try r.word();
     return .{ .status = status, .r = r };
+}
+
+/// PUTROOTFH, LOOKUP each name of `path`, then `op` if given: READ with
+/// `sid`, READDIR, LOOKUPP or OPENATTR+READDIR. The compound's status.
+fn onPath(c: *Comp, srv: *Nfs4.Server, conn: *Connection, path: []const []const u8, op: ?Nfs4.Op, sid: Nfs4.Server.Stateid) !Nfs4.Status {
+    const extra: u32 = if (op) |o| (if (o == .openattr) 2 else 1) else 0;
+    var a = try c.begin(srv, @intCast(1 + path.len + extra));
+    try lookupPath(a, path);
+    if (op) |o| {
+        try a.word(@backingInt(o));
+        switch (o) {
+            .read => {
+                try a.word(sid.seqid);
+                try a.fixed(&sid.other);
+                try a.hyper(0);
+                try a.word(64);
+            },
+            .readdir, .openattr => {
+                if (o == .openattr) {
+                    try a.word(0); // createdir false
+                    try a.word(@backingInt(Nfs4.Op.readdir));
+                }
+                try a.hyper(0);
+                try a.fixed(&@as([8]u8, @splat(0)));
+                try a.word(1024);
+                try a.word(4096);
+                try a.word(0); // no attributes
+            },
+            .lookupp => {},
+            else => unreachable,
+        }
+    }
+    return @fromBackingInt((try c.run(srv, conn)).status);
+}
+
+test "with SQUASH, LOOKUP, LOOKUPP, READDIR, READ, the COPY source and named attributes ask the mode, as nfsd does; the anonymous stateid honours deny-read and grace, the bypass one neither (#14)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "closed", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "closed/inside", .data = "inside" });
+    try tmp.dir.createDir(io, "search", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "search/f", .data = "searchable" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "private", .data = "private" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared", .data = "shared" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "dst", .data = "" });
+    // squashed to another uid in the files' own group: the group bits decide
+    for ([_]struct { []const u8, u32 }{ .{ "closed", 0o700 }, .{ "search", 0o710 }, .{ "private", 0o600 }, .{ "shared", 0o640 }, .{ "dst", 0o660 } }) |m|
+        try tmp.dir.setFilePermissions(io, m[0], .fromMode(@intCast(m[1])), .{});
+    const st = try Export.statAt(tmp.dir.handle, "shared");
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.export_dir.squash = .{ .uid = st.uid +% 4242, .gid = st.gid };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const anonymous: Nfs4.Server.Stateid = .{ .seqid = 0, .other = @splat(0) };
+    const bypass: Nfs4.Server.Stateid = .{ .seqid = 0xffff_ffff, .other = @splat(0xff) };
+
+    // search on the directory for LOOKUP and LOOKUPP, read for READDIR
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"closed"}, null, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{ "closed", "inside" }, null, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"closed"}, .lookupp, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"closed"}, .readdir, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{ "search", "f" }, .read, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"search"}, .lookupp, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"search"}, .readdir, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{}, .readdir, anonymous));
+
+    // read on the file, whichever stateid: the special ones and an open's
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"private"}, .read, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"private"}, .read, bypass));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"shared"}, .read, anonymous));
+    const opened = try openAs(&c, server, &conn, "o", "shared", 1, null);
+    try std.testing.expectEqual(0, opened.status);
+    try tmp.dir.setFilePermissions(io, "shared", .fromMode(0o600), .{}); // after the OPEN
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"shared"}, .read, opened.sid));
+    try tmp.dir.setFilePermissions(io, "shared", .fromMode(0o640), .{});
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"shared"}, .read, opened.sid));
+
+    // named attributes are as readable as their file
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"private"}, .openattr, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"shared"}, .openattr, anonymous));
+
+    // the COPY source
+    const dst = try openAs(&c, server, &conn, "o", "dst", 3, null);
+    try std.testing.expectEqual(0, dst.status);
+    for ([_]struct { []const u8, Nfs4.Status }{ .{ "private", .access }, .{ "shared", .ok } }) |case| {
+        var a = try c.begin(server, 6);
+        std.mem.writeInt(u32, c.args[8..12], 2, .big); // COPY is minor version 2
+        try lookupPath(a, &.{case[0]});
+        try a.word(@backingInt(Nfs4.Op.savefh));
+        try lookupPath(a, &.{"dst"});
+        try a.word(@backingInt(Nfs4.Op.copy));
+        try a.word(anonymous.seqid);
+        try a.fixed(&anonymous.other);
+        try a.word(dst.sid.seqid);
+        try a.fixed(&dst.sid.other);
+        for ([_]u64{ 0, 0, 0 }) |v| try a.hyper(v);
+        for ([_]u32{ 1, 1, 0 }) |v| try a.word(v);
+        try std.testing.expectEqual(@backingInt(case[1]), (try c.run(server, &conn)).status);
+    }
+
+    // with no squash, barge's own ids read what any mode bit lets someone read
+    server.export_dir.squash = null;
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"private"}, .read, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{ "closed", "inside" }, .read, anonymous));
+
+    // a deny-read open refuses the anonymous stateid, not the bypass one
+    {
+        var a = try c.begin(server, 3);
+        try lookupPath(a, &.{"search"});
+        try a.word(@backingInt(Nfs4.Op.open));
+        try a.word(0);
+        try a.word(1); // OPEN4_SHARE_ACCESS_READ
+        try a.word(1); // OPEN4_SHARE_DENY_READ
+        try a.hyper(1);
+        try a.bytes("denier");
+        try a.word(0); // no create
+        try a.word(0); // CLAIM_NULL
+        try a.bytes("f");
+        try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    }
+    try std.testing.expectEqual(Nfs4.Status.share_denied, try onPath(&c, server, &conn, &.{ "search", "f" }, .read, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{ "search", "f" }, .read, bypass));
+
+    // and a grace period that protects reclaimed deny reservations holds the anonymous one off
+    server.deny_grace = true;
+    server.grace_end = server.now() + 60;
+    try std.testing.expectEqual(Nfs4.Status.grace, try onPath(&c, server, &conn, &.{"shared"}, .read, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"shared"}, .read, bypass));
+    server.deny_grace = false;
+
+    // As root, as on the NAS (elsewhere the kernel refuses these opens
+    // itself): the owner reads a mode-0 file, another user in its group
+    // reads one whose group may only execute, and neither lists a
+    // directory the mode closes to them, as nfsd's owner override covers
+    // files only.
+    if ((if (@import("builtin").os.tag == .linux) std.os.linux.geteuid() else std.c.geteuid()) != 0) return;
+    try tmp.dir.setFilePermissions(io, "private", .fromMode(0o000), .{});
+    try tmp.dir.setFilePermissions(io, "shared", .fromMode(0o610), .{});
+    try tmp.dir.setFilePermissions(io, "closed", .fromMode(0o300), .{});
+    server.export_dir.squash = .{ .uid = st.uid, .gid = st.gid +% 4242 };
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"private"}, .read, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"closed"}, .readdir, anonymous));
+    server.export_dir.squash = .{ .uid = st.uid +% 4242, .gid = st.gid };
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"shared"}, .read, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"private"}, .read, anonymous));
 }
 
 test "CLIENTS: hosts and CIDR networks are let in, the rest are not; empty lets every host in (#14)" {
