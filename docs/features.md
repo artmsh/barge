@@ -122,6 +122,7 @@ This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits aft
 
 - … create, write, rename, link and delete files, in order to use the NAS as the primary server and not a read cache. Writes need a server started with WRITABLE (on at the NAS), which governs every change. Details:
   - **WRITE and COMMIT.** WRITE asked to be stable fsyncs; COMMIT fsyncs the whole file.
+  - **A full disk or a quota.** WRITE, COPY and COMMIT answer NOSPC, DQUOT, FBIG or IO for ENOSPC, EDQUOT, EFBIG and EIO, so the client says "No space left on device" where it said "Input/output error" (Mac `dd`) or "Remote I/O error" (Linux `dd`, `cp`), measured on a 48 MiB loop-mounted ext4 from laptop-mbp and the Mac. A failed fsync is an error, never OK. Any failed write, copy or sync also moves the write verifier on (its boot half stays), as nfsd's `nfsd_reset_write_verifier` does, so a client resends UNSTABLE data that may not have reached the disk instead of trusting its COMMIT. (#15)
   - **OPEN create modes.** OPEN creates files under UNCHECKED, GUARDED and EXCLUSIVE4_1. EXCLUSIVE4_1 is what `O_EXCL` sends at 4.1 and 4.2; without it, `cp` failed with error 524.
   - **umask 0.** barge clears its own umask because the client already applied its own to the mode it sends.
   - **CREATE** makes directories and symlinks.
@@ -223,7 +224,6 @@ This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits aft
 | Several connections per client (`nconnect`) | BIND_CONN_TO_SESSION moves the back channel to the connection that asks, even from one still open: barge keeps one back channel per session, where nfsd keeps a list |
 | Finder "Connect to Server" (`nfs://`) | Fails with -5014, since there is no mountd or rpcbind; mount with `mount_nfs -o vers=4.1,namedattr` |
 | xattrs from Linux | The RFC 8276 xattr operations answer OP_ILLEGAL; only the Mac's named attributes work |
-| A full disk | WRITE answers SERVERFAULT for ENOSPC and EDQUOT, so the client reports EIO instead of "no space" |
 | Locks right after a restart | A new LOCK gets GRACE for the whole grace period, even after the client's RECLAIM_COMPLETE; OPEN is allowed at that point |
 | A Mac that reconnects | Gets no back channel on the new connection, so no further delegations until it makes a new session, and a recall for it is revoked on the spot. Telling it (CB_PATH_DOWN) would start a full recovery |
 | A revoked delegation | Is not announced (no RECALLABLE_STATE_REVOKED in SEQUENCE), so the client keeps reading its cached copy until it next returns the delegation. Linux would check with TEST_STATEID; macOS would start a full recovery |

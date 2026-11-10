@@ -309,12 +309,30 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     return .ok;
 }
 
-/// §8.2.1: eight bytes that change when the server reboots, so a client
-/// can tell an UNSTABLE write survived a restart. barge's boot second.
+/// §8.2.1, §18.32.3: eight bytes that change when the server reboots, or
+/// when data a client was told is written may not have reached the disk,
+/// so a client can tell whether its UNSTABLE writes survived. barge's boot
+/// second, then how many writes, copies and syncs have failed since.
 pub fn writeVerf(s: *Server) [8]u8 {
     var v: [8]u8 = undefined;
-    std.mem.writeInt(u64, &v, s.boot, .big);
+    std.mem.writeInt(u32, v[0..4], @truncate(s.boot), .big);
+    std.mem.writeInt(u32, v[4..8], s.write_failures.load(.acquire), .big);
     return v;
+}
+
+/// The status for a WRITE, COPY or sync that failed. Unless the failure
+/// says nothing about the disk (a lease being broken, a file gone), what
+/// earlier UNSTABLE writes left in the page cache may be lost as well, so
+/// the write verifier moves on, as nfsd's commit_reset_write_verifier
+/// does, and the client sends that data again rather than trust a COMMIT.
+fn dataFailed(s: *Server, op: protocol.Op, fh: Export.Fh, err: anyerror) Status {
+    const status = fsStatus(err);
+    switch (status) {
+        .delay, .stale => {},
+        else => _ = s.write_failures.fetchAdd(1, .acq_rel),
+    }
+    log("  {t} \"{s}\" failed: {t} -> {t}", .{ op, fh.label(), err, status });
+    return status;
 }
 
 /// WRITE (§18.32): the bytes a client sends land in the file the stateid
@@ -349,15 +367,10 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
         log("  WRITE \"{s}\" with a stateid not open for write -> openmode", .{fh.label()});
         return result(w, .write, .openmode);
     }
-    var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, .write, switch (err) {
-        error.WouldBlock => .delay,
-        error.Access => .access,
-        error.Stale => .stale,
-        else => .serverfault,
-    });
+    var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
     defer file.close(s.io);
-    file.writePositionalAll(s.io, data, offset) catch return result(w, .write, .serverfault);
-    if (stable != 0) _ = std.posix.system.fsync(file.handle);
+    file.writePositionalAll(s.io, data, offset) catch |err| return result(w, .write, dataFailed(s, .write, fh, err));
+    if (stable != 0) file.sync(s.io) catch |err| return result(w, .write, dataFailed(s, .write, fh, err));
     _ = try result(w, .write, .ok);
     try w.word(@intCast(data.len)); // count written
     try w.word(if (stable != 0) 2 else 0); // committed: FILE_SYNC4 or UNSTABLE4
@@ -378,14 +391,13 @@ pub fn commitOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh)
     _ = try r.word(); // count: 0 means to the end of the file
     const fh = current orelse return result(w, .commit, .nofilehandle);
     if (!s.writable) return result(w, .commit, .rofs);
-    var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, .commit, switch (err) {
-        error.WouldBlock => .delay,
-        error.Access => .access,
-        error.Stale => .stale,
-        else => .serverfault,
-    });
+    var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, .commit, fsStatus(err));
     defer file.close(s.io);
-    _ = std.posix.system.fsync(file.handle);
+    // A writeback error the kernel met before this descriptor was opened
+    // still reaches this fsync, once (errseq: an error no descriptor has
+    // seen is reported to the next one); the verifier then moves on, so a
+    // later COMMIT that sees nothing cannot vouch for the lost data.
+    file.sync(s.io) catch |err| return result(w, .commit, dataFailed(s, .commit, fh, err));
     _ = try result(w, .commit, .ok);
     try w.fixed(&s.writeVerf()); // the same verifier WRITE returns
     log("  COMMIT \"{s}\" -> synced", .{fh.label()});
@@ -442,14 +454,10 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
         else => .noent,
     });
     defer in.close(s.io);
-    var out = s.export_dir.openWrite(s.io, dst) catch |err| return result(w, .copy, switch (err) {
-        error.WouldBlock => .delay, // a delegation is being recalled on the destination
-        error.Access => .access,
-        error.Stale => .stale,
-        else => .serverfault,
-    });
+    // WouldBlock (DELAY): a delegation is being recalled on the destination
+    var out = s.export_dir.openWrite(s.io, dst) catch |err| return result(w, .copy, fsStatus(err));
     defer out.close(s.io);
-    const n = s.copyRange(in, out, src_off, dst_off, count) catch return result(w, .copy, .serverfault);
+    const n = s.copyRange(in, out, src_off, dst_off, count) catch |err| return result(w, .copy, dataFailed(s, .copy, dst, err));
     _ = try result(w, .copy, .ok);
     // write_response4: no callback id (count 0) means the copy finished in
     // this request; the bytes copied; UNSTABLE4, because a synchronous COPY
@@ -486,7 +494,8 @@ pub fn copyRange(s: *Server, in: Io.File, out: Io.File, src_off: u64, dst_off: u
                 .INTR => continue,
                 else => |e| {
                     log("  copy_file_range: {t}", .{e});
-                    return error.CopyFailed;
+                    try Export.check(e); // ENOSPC is NoSpace, EDQUOT Quota, EIO InputOutput
+                    return error.CopyFailed; // not reached: check fails for every errno but SUCCESS
                 },
             }
             if (rc == 0) break; // end of source
