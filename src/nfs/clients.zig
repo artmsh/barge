@@ -286,9 +286,14 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
     };
     log("    granted: request {d} response {d} cached {d} ops {d} slots {d}", .{ granted.maxrequestsize, granted.maxresponsesize, granted.maxresponsesize_cached, granted.maxoperations, granted.maxrequests });
 
+    // The clientid, then eight random bytes (#14). A clientid is the boot
+    // second and a counter, and BIND_CONN_TO_SESSION and SEQUENCE trust the
+    // session id alone (AUTH_SYS has no SP4_MACH_CRED to check it against),
+    // so a counter here let any host that could guess it take a client's
+    // back channel or act as that client.
     var sessionid: [16]u8 = undefined;
     std.mem.writeInt(u64, sessionid[0..8], clientid, .big);
-    std.mem.writeInt(u64, sessionid[8..16], seq, .big);
+    s.io.random(sessionid[8..16]);
     client.session = .{ .minor = minor, .id = sessionid, .clientid = clientid, .granted = granted, .csr_flags = sessionFlags(flags), .back_attrs = backGranted(back) };
     // the program stays with the session for a BIND_CONN_TO_SESSION to use
     client.session.?.back = .{ .program = cb_program };
