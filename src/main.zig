@@ -27,7 +27,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         _ = linux.sigprocmask(linux.SIG.BLOCK, &set, null);
         break :blk @intCast(linux.signalfd(-1, &set, linux.SFD.CLOEXEC));
     } else -1;
-    var threaded: Io.Threaded = .init(std.heap.page_allocator, .{ .stack_size = 1 << 20 });
+    var threaded: Io.Threaded = .init(std.heap.page_allocator, .{ .stack_size = transport.worker_stack });
     defer threaded.deinit();
     const io = threaded.io();
 

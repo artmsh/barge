@@ -5,6 +5,7 @@ const Rpc = @import("rpc.zig");
 const Nfs4 = @import("nfs/protocol.zig");
 const Export = @import("export.zig");
 const Connection = @import("transport.zig").Connection;
+const worker_stack = @import("transport.zig").worker_stack;
 
 // ---------------------------------------------------------------------------
 // Tests. The repository's tests from Parts 3-6 and their exercises, carried
@@ -2126,6 +2127,50 @@ test "a session id is the clientid and eight random bytes: one guessed from the 
     std.mem.writeInt(u64, guessed[8..16], 1, .big);
     try std.testing.expectEqual(@backingInt(Nfs4.Status.badsession), (try bindConnCompound(server, &conn, guessed, Nfs4.cdfc4_fore, false, &out)).status);
     try std.testing.expectEqual(@backingInt(Nfs4.Status.ok), (try bindConnCompound(server, &conn, ids[0], Nfs4.cdfc4_fore, false, &out)).status);
+}
+
+test "a compound fits the worker's stack: SEQUENCE, READ with the anonymous stateid, and EXCHANGE_ID over a full client table copy no table or client record onto it" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "data" });
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    testSession(server, @splat(0xab), 8);
+    // every record taken, record 5 a courtesy client EXCHANGE_ID may take
+    for (1..Nfs4.Server.max_clients) |i| testClient(server, i, i + 1, if (i == 5) 6 else 0);
+    var conn = testConn(server);
+    const Run = struct {
+        fn go(srv: *Nfs4.Server, cn: *Connection, failed: *?anyerror) void {
+            run(srv, cn) catch |err| {
+                failed.* = err;
+            };
+        }
+        fn run(srv: *Nfs4.Server, cn: *Connection) !void {
+            var c: Comp = .{};
+            const anonymous: Nfs4.Server.Stateid = .{ .seqid = 0, .other = @splat(0) };
+            try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, srv, cn, &.{"f"}, .read, anonymous));
+            var a: Xdr.Writer = .{ .buf = &c.args };
+            try a.bytes("x");
+            try a.word(1);
+            try a.word(1);
+            try a.word(@backingInt(Nfs4.Op.exchange_id));
+            try a.fixed(&@as([8]u8, @splat(1)));
+            try a.bytes("new owner");
+            for (0..3) |_| try a.word(0);
+            var w: Xdr.Writer = .{ .buf = &c.out };
+            _ = try srv.compound(testCall(a.written()), &w, cn);
+            var r: Xdr.Reader = .{ .buf = w.written() };
+            try std.testing.expectEqual(0, try r.word());
+            try std.testing.expect(srv.findOwner("new owner").? == &srv.clients[5].?);
+        }
+    };
+    var failed: ?anyerror = null;
+    // A bus error here, not a failed expectation, is what a copy by value looks like.
+    const thread = try std.Thread.spawn(.{ .stack_size = worker_stack }, Run.go, .{ server, &conn, &failed });
+    thread.join();
+    if (failed) |err| return err;
 }
 
 /// SEQUENCE's sr_status_flags for the test session.
