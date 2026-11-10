@@ -864,6 +864,20 @@ pub fn rights(e: *const Export, st: Stat) u32 {
     return st.mode & 7;
 }
 
+/// A data operation on a regular file: READ, READ_PLUS, SEEK and the COPY
+/// and CLONE source (`want` 4), ALLOCATE, DEALLOCATE and the CLONE target
+/// (2). nfsd asks these with NFSD_MAY_OWNER_OVERRIDE (nfs4_check_file,
+/// nfsd_file_acquire), whatever the stateid: the owner passes whatever the
+/// mode, so a file created with mode 0, or chmod'ed to 0 after its OPEN,
+/// still reads and writes, and anyone else may read on the execute bit
+/// (nfsd_permission's MAY_EXEC retry). Directories get no override
+/// (nfsd_open), so LOOKUP and READDIR ask `rights` alone.
+pub fn mayData(e: *const Export, st: Stat, want: u32) bool {
+    if (e.squash) |ids| if (st.uid == ids.uid) return true;
+    const may = e.rights(st);
+    return may & want == want or (want == 4 and may & 1 != 0);
+}
+
 pub const StatFs = struct {
     clone_blksize: u32 = 4096,
     space_avail: u64 = 0,

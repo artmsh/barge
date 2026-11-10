@@ -15,6 +15,7 @@ const fsStatus = @import("compound.zig").fsStatus;
 const named = @import("named.zig");
 const resolve = @import("opens.zig").resolve;
 const readStateid = @import("opens.zig").readStateid;
+const extended = @import("extended.zig");
 
 pub fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
     const requested = try Attrs.readBitmap(r);
@@ -109,6 +110,8 @@ pub fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) 
         return result(w, .readdir, if (err == error.NotDir) .notdir else .noent);
     };
     defer dir.close(s.io);
+    const dir_st = Export.statAt(dir.handle, "") catch |err| return result(w, .readdir, fsStatus(err));
+    if (refuses(s, .readdir, fh, dir_st, 4)) return result(w, .readdir, .access);
 
     var l: Lister = .{ .s = s, .w = w, .dir = dir.handle, .fh = fh, .requested = requested, .fs = fsFor(s, requested), .start = w.pos, .maxcount = maxcount };
     _ = try result(w, .readdir, .ok);
@@ -262,6 +265,10 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
         log("  READ \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
         return result(w, .read, .bad_stateid);
     }
+    if (extended.specialRead(s, sid, fh, seq.clientid)) |special| if (special != .ok) {
+        log("  READ \"{s}\" with the anonymous stateid -> {t}", .{ fh.label(), special });
+        return result(w, .read, special);
+    };
     var file = s.export_dir.openFile(s.io, fh) catch |err| {
         log("  READ \"{s}\" -> {t}", .{ fh.label(), err });
         // a symlink opened by handle without O_PATH is ELOOP
@@ -280,6 +287,12 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     if (st.kind != .file) {
         file.close(s.io);
         return result(w, .read, if (st.kind == .directory) .isdir else .wrong_type);
+    }
+    // for an open stateid too, as nfsd's nfs4_check_file asks on every
+    // READ: the owner passes even if the mode changed since the OPEN
+    if (refusesData(s, .read, fh, st, 4)) {
+        file.close(s.io);
+        return result(w, .read, .access);
     }
     const count: u32 = @min(asked, s.limits.max_response - 4096);
     if (seq.last_op and !seq.cachethis) {
@@ -307,6 +320,30 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     w.patch(len_at, @intCast(n));
     log("  READ \"{s}\" offset {d} count {d} -> {d} bytes, eof={}", .{ fh.label(), offset, asked, n, eof });
     return .ok;
+}
+
+/// #14: what nfsd_permission asks on every read path, so a client that
+/// skips ACCESS, as barge's own clients do when they read with the
+/// anonymous stateid, reads no more than a kernel client may. OPEN and
+/// ACCESS asked already. LOOKUP and LOOKUPP (search on the directory),
+/// READDIR (read on it) and named attributes (read on their file) ask
+/// here; the squashed client's class of the mode decides (Export.rights),
+/// and with no squash barge's own ids may read whatever a mode bit lets
+/// someone read. `want`: 4 read, 1 search.
+pub fn refuses(s: *Server, op: protocol.Op, fh: Export.Fh, st: Export.Stat, want: u32) bool {
+    if (s.export_dir.rights(st) & want == want) return false;
+    log("  {t} \"{s}\": mode {o} owner {d}:{d} gives no {s} -> access", .{ op, fh.label(), st.mode & 0o7777, st.uid, st.gid, if (want == 1) "search" else "read" });
+    return true;
+}
+
+/// The data operations on a file's bytes, READ and the COPY source here
+/// and the RFC 7862 ones in extended.zig: the owner passes whatever the
+/// mode, and a read passes on the execute bit too (Export.mayData).
+/// `want`: 4 read, 2 write.
+pub fn refusesData(s: *Server, op: protocol.Op, fh: Export.Fh, st: Export.Stat, want: u32) bool {
+    if (s.export_dir.mayData(st, want)) return false;
+    log("  {t} \"{s}\": mode {o} owner {d}:{d} gives no {s} -> access", .{ op, fh.label(), st.mode & 0o7777, st.uid, st.gid, if (want == 2) "write" else "read or execute" });
+    return true;
 }
 
 /// §8.2.1, §18.32.3: eight bytes that change when the server reboots, or
@@ -440,9 +477,10 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     // the source stateid must be valid for a READ of SAVED_FH: the
     // anonymous value, the bypass value, or one of this client's opens
     const ssid = resolve(src_sid, seq) orelse return result(w, .copy, .bad_stateid);
-    const anon = ssid.seqid == 0 and std.mem.allEqual(u8, &ssid.other, 0);
-    const bypass = ssid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &ssid.other, 0xff);
-    if (!anon and !bypass) {
+    if (extended.specialRead(s, ssid, src, seq.clientid)) |special| {
+        // the anonymous value waits out grace and honours deny-read, as READ does
+        if (special != .ok) return result(w, .copy, special);
+    } else {
         s.hold();
         const known = s.ioOpen(ssid, src, seq.clientid) != null or s.lookupDeleg(ssid, src, seq.clientid) != null;
         s.release();
@@ -454,6 +492,8 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
         else => .noent,
     });
     defer in.close(s.io);
+    const src_st = Export.statAt(in.handle, "") catch |err| return result(w, .copy, fsStatus(err));
+    if (refusesData(s, .copy, src, src_st, 4)) return result(w, .copy, .access);
     // WouldBlock (DELAY): a delegation is being recalled on the destination
     var out = s.export_dir.openWrite(s.io, dst) catch |err| return result(w, .copy, fsStatus(err));
     defer out.close(s.io);
