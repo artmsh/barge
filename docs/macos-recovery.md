@@ -86,23 +86,36 @@ traffic resumed.
 Each run ended with a forced unmount, after which the Mac sent nothing more.
 
 **(a2) was barge's doing.** Linux nfsd keeps a lapsed client that still holds
-state as a courtesy client until memory runs short or a conflict comes
-(`nfs4_get_client_reaplist`). barge released it after ten leases, 15 minutes
+state as a courtesy client until memory runs short, its client count reaches
+its limit, or a conflict comes (`nfs4_get_client_reaplist`). barge released it after ten leases, 15 minutes
 at the NAS's 90 s lease, so a Mac asleep longer with a file open woke up to
 the loop. barge now keeps such a client for a day. Another client's LOCK, LOCKT
 or OPEN that the courtesy client's lock or share reservation refuses releases
 it first, as nfsd does (`lm_lock_expirable`, `nfs4_resolve_deny_conflicts_locked`).
+So does an OPEN or LOCK that finds a table full, taking the courtesy client idle
+longest, as nfsd's shrinker does under memory pressure.
 
-**(b) and (d) end in the macOS defect.** The Mac's READ keeps using a delegation
-stateid after the delegation was revoked, and its recovery reclaims after its
-own RECLAIM_COMPLETE. nfsd should end the same way, by source; this has not
-been run against nfsd:
-- On a conflict with a courtesy client, nfsd expires the whole client
+**(b) and (d): barge answers the looping READ differently from nfsd.** The
+Mac's READ keeps using the delegation stateid after the delegation was revoked,
+and its recovery reclaims after its own RECLAIM_COMPLETE. barge forgets a revoked
+delegation and answers its stateid with BAD_STATEID, which macOS's
+`nfs_mount_state_error_should_restart` treats as lost state, so the Mac recovers
+and loops. nfsd behaves differently, by source; neither trigger has been run
+against it:
+- It keeps a revoked delegation on the client's `cl_revoked` list until
+  FREE_STATEID and answers its stateid with NFS4ERR_DELEG_REVOKED
+  (`nfsd4_lookup_stateid`). That error is not in macOS's restart list, so
+  `nfs_read_rpc` returns it to the reader without recovering.
+- While `cl_revoked` is not empty, it sets SEQ4_STATUS_RECALLABLE_STATE_REVOKED
+  on every SEQUENCE, which macOS turns into SEQSTATUSERR and a full recovery
+  (`nfs41_sequence_get`).
+- On a conflict with a courtesy client it expires the whole client
   (`nfsd_break_deleg_cb` → `try_to_expire_client`), which (a2) shows ends in
   the loop.
-- For a client still within its lease, nfsd revokes the delegation and sets
-  SEQ4_STATUS_RECALLABLE_STATE_REVOKED, which macOS turns into SEQSTATUSERR and
-  a full recovery (`nfs41_sequence_get`).
+
+Whether a Mac stops looping when barge keeps a revoked delegation's stateid and
+answers it with DELEG_REVOKED, without the SEQUENCE flag, has not been tried;
+#18 tracks it.
 
 SEQ_MISORDERED for a skipped slot sequence id is what nfsd's `check_slot_seqid`
 answers too.
