@@ -230,7 +230,6 @@ This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits aft
 | Reflink on the NAS | The export is ext4, so CLONE is NOTSUPP and every `cp` spends one refused CLONE before COPY |
 | READ_PLUS | Checked on the wire only; no kernel client has used it yet |
 | Retried exclusive create | The EXCLUSIVE4_1 verifier is not kept: a retry the slot cache misses gets EXIST |
-| Named attribute writes | Accept the anonymous stateid, where a plain WRITE refuses it (a disabled check in `named.zig`) |
 | Older and secured clients | No NFSv4.0 (MINOR_VERS_MISMATCH), no Kerberos; owners must be numeric (`user@domain` gets BADOWNER) |
 | A Mac-hosted barge | Delegations, kernel handles, squash, allocation and CLONE need Linux; a macOS build serves without them |
 | CI install | Needs ssh from the Mac runner to the NAS. Run 12 (`faea9a6`) passed its tests and build, but its first ssh got `No route to host`, and nothing retries it; `nas/openrc/install.sh` is the manual path, and installed that commit two minutes later |

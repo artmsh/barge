@@ -1277,6 +1277,115 @@ test "named attributes: OPENATTR, OPEN with create, WRITE, READ, READDIR and REM
     try std.testing.expectError(error.NoAttr, server.export_dir.xattrGet(fh, "com.test", &buf));
 }
 
+test "named attributes: WRITE takes the open's stateid, the anonymous and bypass ones only READ, and the one CLOSE leaves is bad" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "data" });
+    const sid: [16]u8 = @splat(0xab);
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, sid, 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const anonymous = [_]u32{ 0, 0, 0, 0 };
+    const bypass = [_]u32{ 0xffff_ffff, 0xffff_ffff, 0xffff_ffff, 0xffff_ffff };
+    const current = [_]u32{ 1, 0, 0, 0 };
+
+    // PUTROOTFH LOOKUP f OPENATTR OPEN(create "com.test") WRITE(open's) CLOSE READ(current = what CLOSE left)
+    var a = try c.begin(server, 7);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.openattr));
+    try a.word(0);
+    try a.word(@backingInt(Nfs4.Op.open));
+    try a.word(0);
+    try a.word(3);
+    try a.word(0);
+    try a.hyper(1);
+    try a.bytes("o");
+    try a.word(1);
+    try a.word(0);
+    try emptyAttrs(a);
+    try a.word(0);
+    try a.bytes("com.test");
+    try a.word(@backingInt(Nfs4.Op.write));
+    for (current) |v| try a.word(v);
+    try a.hyper(0);
+    try a.word(2);
+    try a.bytes("hello");
+    try a.word(@backingInt(Nfs4.Op.close));
+    try a.word(0);
+    for (current) |v| try a.word(v);
+    try a.word(@backingInt(Nfs4.Op.read));
+    for (current) |v| try a.word(v);
+    try a.hyper(0);
+    try a.word(100);
+    var res = try c.run(server, &conn);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), res.status);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .lookup, .ok);
+    try expectOp(&res.r, .openattr, .ok);
+    try expectOp(&res.r, .open, .ok);
+    _ = try Nfs4.Server.readStateid(&res.r);
+    _ = try res.r.fixed(4 + 16 + 4);
+    const words = try res.r.word();
+    _ = try res.r.fixed(4 * words);
+    try std.testing.expectEqual(0, try res.r.word()); // OPEN_DELEGATE_NONE
+    try expectOp(&res.r, .write, .ok);
+    _ = try res.r.fixed(4 + 4 + 8);
+    try expectOp(&res.r, .close, .ok);
+    _ = try Nfs4.Server.readStateid(&res.r);
+    try expectOp(&res.r, .read, .bad_stateid);
+
+    // WRITE with either special stateid: refused, the value unchanged
+    for ([_][4]u32{ anonymous, bypass }) |special| {
+        a = try c.begin(server, 5);
+        try lookupPath(a, &.{"f"});
+        try a.word(@backingInt(Nfs4.Op.openattr));
+        try a.word(0);
+        try a.word(@backingInt(Nfs4.Op.lookup));
+        try a.bytes("com.test");
+        try a.word(@backingInt(Nfs4.Op.write));
+        for (special) |v| try a.word(v);
+        try a.hyper(0);
+        try a.word(2);
+        try a.bytes("HELLO");
+        res = try c.run(server, &conn);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), res.status);
+        try expectOp(&res.r, .putrootfh, .ok);
+        try expectOp(&res.r, .lookup, .ok);
+        try expectOp(&res.r, .openattr, .ok);
+        try expectOp(&res.r, .lookup, .ok);
+        try expectOp(&res.r, .write, .bad_stateid);
+    }
+
+    // READ with either: allowed (the macOS client reads named attributes this way)
+    a = try c.begin(server, 6);
+    try lookupPath(a, &.{"f"});
+    try a.word(@backingInt(Nfs4.Op.openattr));
+    try a.word(0);
+    try a.word(@backingInt(Nfs4.Op.lookup));
+    try a.bytes("com.test");
+    for ([_][4]u32{ anonymous, bypass }) |special| {
+        try a.word(@backingInt(Nfs4.Op.read));
+        for (special) |v| try a.word(v);
+        try a.hyper(0);
+        try a.word(100);
+    }
+    res = try c.run(server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .lookup, .ok);
+    try expectOp(&res.r, .openattr, .ok);
+    try expectOp(&res.r, .lookup, .ok);
+    for (0..2) |_| {
+        try expectOp(&res.r, .read, .ok);
+        try std.testing.expectEqual(1, try res.r.word()); // eof
+        try std.testing.expectEqualStrings("hello", try res.r.bytes());
+    }
+}
+
 test "VERIFY and NVERIFY compare a fattr4 with the object's: size 10 matches, size 11 does not, rdattr_error is INVAL" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
