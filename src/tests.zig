@@ -1162,7 +1162,8 @@ test "SETATTR owner and group on a squashed export are the squashed ids; unsquas
     try std.testing.expectEqual(before.uid, after.uid);
     try std.testing.expectEqual(before.gid, after.gid);
 
-    if (std.c.getuid() == 0) return; // root may give a file away
+    // root may give a file away; the Linux build has no libc
+    if ((if (@import("builtin").os.tag == .linux) std.os.linux.getuid() else std.c.getuid()) == 0) return;
     server.export_dir.squash = null;
     const own = try Run.chown(&c, server, &conn);
     try std.testing.expectEqual(@backingInt(Nfs4.Status.perm), own.status);
