@@ -12,7 +12,7 @@ unless asked.
 ```
 zig build -Doptimize=ReleaseFast
 zig build test
-./zig-out/bin/barge PORT DIR WORKERS SLOTS LEASE WRITABLE BUFFERS SQUASH LOG DELEGATIONS
+./zig-out/bin/barge PORT DIR WORKERS SLOTS LEASE WRITABLE BUFFERS SQUASH LOG DELEGATIONS CLIENTS
 ```
 
 Every argument is optional and positional.
@@ -29,6 +29,7 @@ Every argument is optional and positional.
 | SQUASH | 0 | `UID:GID`: every client is this user (all_squash); changes run with these filesystem ids, so permissions and ownership are theirs. `0` = barge's own ids |
 | LOG | 1 | `0` drops the per-operation lines (COMPOUND and each op), for production |
 | DELEGATIONS | 1 | `0` disables read delegation grants for controlled diagnostics |
+| CLIENTS | 0 | IPv4 hosts and CIDR networks that may connect, separated by commas (`192.168.88.10,10.1.0.0/16`); other peers are disconnected at accept. `0` = every host, which barge logs at start |
 
 ```
 sudo mount -t nfs -o vers=4.2,port=20490 HOST:/ /mnt/barge
