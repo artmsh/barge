@@ -9,3 +9,10 @@
 
 # 0 disables read delegation grants (diagnostics; does not cure issue #7)
 #BARGE_DELEGATIONS=1
+
+# the hosts that may connect, IPv4 addresses or CIDR networks separated by
+# commas, no spaces (issue #14); others are disconnected at accept. Unset
+# or 0: every host that reaches the port, and barge logs that at start.
+# Name each host (its static lease), not 192.168.88.0/24: IoT devices
+# still share that network.
+#BARGE_CLIENTS=192.168.88.10,192.168.88.30
