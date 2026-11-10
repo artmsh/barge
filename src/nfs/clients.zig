@@ -100,13 +100,14 @@ pub fn renew(s: *Server, c: *Client) void {
 
 /// §8.4.3: a client whose lease has run out may have everything it
 /// held released, or kept "for a considerable period" while nothing
-/// conflicts. barge keeps it: the first sweep after the lease marks
-/// the client courtesy, and only `courtesy_leases` leases of silence
-/// release it (a new EXCHANGE_ID can release one sooner, see
-/// `freeRecord`). A delegation a courtesy client holds is recalled
-/// like any other when a conflict comes, and revoked when the recall
-/// goes unanswered for a lease (§10.4.5). Returns how many records
-/// went. Called under the lock.
+/// conflicts. barge keeps it, as nfsd does: the first sweep after the
+/// lease marks the client courtesy, and it is released after
+/// `courtesyLimit` of silence, or sooner by a conflicting LOCK, LOCKT or
+/// OPEN (`releaseCourtesy`) or by a new EXCHANGE_ID that needs the
+/// record (`freeRecord`). A delegation a courtesy client holds is
+/// recalled like any other when a conflict comes, and revoked when the
+/// recall goes unanswered for a lease (§10.4.5). Returns how many
+/// records went. Called under the lock.
 pub fn expire(s: *Server) u32 {
     const t = s.now();
     var freed: u32 = 0;
@@ -114,7 +115,7 @@ pub fn expire(s: *Server) u32 {
         const c = &(entry.* orelse continue);
         const idle = t - c.renewed;
         if (idle <= s.limits.lease) continue;
-        if (idle > @as(i64, courtesy_leases) * s.limits.lease) {
+        if (idle > s.courtesyLimit(c.clientid)) {
             s.releaseClient(i, "by the laundromat", idle);
             freed += 1;
         } else if (!c.courtesy) {
@@ -123,6 +124,35 @@ pub fn expire(s: *Server) u32 {
         }
     }
     return freed;
+}
+
+/// How long a client may stay silent before its record goes: a day if
+/// it holds opens or delegations (locks come with opens), ten leases if
+/// it holds nothing.
+pub fn courtesyLimit(s: *Server, clientid: u64) i64 {
+    const holds = s.countOpens(clientid) > 0 or for (&s.delegs) |*d| {
+        if (d.*) |held| if (held.clientid == clientid) break true;
+    } else false;
+    return if (holds) Server.courtesy_hold_s else @as(i64, courtesy_leases) * s.limits.lease;
+}
+
+/// nfsd's lm_lock_expirable and nfs4_resolve_deny_conflicts_locked: a
+/// courtesy client whose state refuses another client's LOCK, LOCKT or
+/// OPEN is released with everything it holds, so a client that went to
+/// sleep holding a lock or a deny reservation does not block the others
+/// for as long as `courtesyLimit` keeps it. A client whose lease has run
+/// out counts before the sweeper has marked it. False for a live client.
+/// Called under the lock.
+pub fn releaseCourtesy(s: *Server, clientid: u64, why: []const u8) bool {
+    for (&s.clients, 0..) |*entry, i| {
+        const c = &(entry.* orelse continue);
+        if (c.clientid != clientid) continue;
+        const idle = s.now() - c.renewed;
+        if (!c.courtesy and idle <= s.limits.lease) return false;
+        s.releaseClient(i, why, idle);
+        return true;
+    }
+    return false;
 }
 
 /// A record for a new owner. When all are taken, the courtesy clients
@@ -411,8 +441,8 @@ pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, p
         return result(w, .sequence, .badsession);
     };
     const idle = s.now() - client.renewed;
-    if (idle > @as(i64, courtesy_leases) * s.limits.lease) {
-        // ten leases of silence: the sweeper has not looked yet, but the state is gone all the same
+    if (idle > s.courtesyLimit(client.clientid)) {
+        // past the courtesy limit: the sweeper has not looked yet, but the state is gone all the same
         s.releaseClient((@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), "by a late SEQUENCE", idle);
         log("  SEQUENCE for session {x}, whose client was released -> badsession", .{sessionid[0..4]});
         return result(w, .sequence, .badsession);
