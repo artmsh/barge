@@ -317,9 +317,9 @@ pub fn writeVerf(s: *Server) [8]u8 {
     return v;
 }
 
-/// WRITE (§18.32): the bytes a client sends land in the file the dst
-/// stateid opened for write. barge needs it for the baseline copy
-/// (vcopy) that moves data through the client, against COPY, which does
+/// WRITE (§18.32): the bytes a client sends land in the file the stateid
+/// opened for write. Every client writes this way; vcopy also uses it as the
+/// baseline that moves data through the client, against COPY, which does
 /// not. Refused unless the export is writable.
 pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
     const given = try readStateid(r);
@@ -395,8 +395,8 @@ pub fn commitOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh)
 /// COPY (RFC 7862 §15.2), intra-server only: the server copies a range
 /// of SAVED_FH (the source) into CURRENT_FH (the destination), so the
 /// bytes never cross the network. nfsd's [OP_COPY] has no
-/// op_get_currentstateid, so COPY takes both stateids literally, not
-/// the compound's current one; barge matches that. The source stateid
+/// op_get_currentstateid, so nfsd takes both stateids literally; barge
+/// resolves the current stateid (§16.2.3.1.2) for either. The source stateid
 /// may be the anonymous value (§8.2.3), which a READ also accepts.
 pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh, seq: *Sequenced) !Status {
     const src_sid = try readStateid(r);

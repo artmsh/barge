@@ -3,7 +3,7 @@ const std = @import("std");
 const Io = std.Io;
 const builtin = @import("builtin");
 
-/// One directory, served read-only. A filehandle is the filesystem's own
+/// One directory, read-only unless the server is writable. A filehandle is the filesystem's own
 /// handle for the file, signed with a key only barge has, and a path is only
 /// ever a label in the log.
 const Export = @This();

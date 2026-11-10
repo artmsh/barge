@@ -24,8 +24,8 @@ Every argument is optional and positional.
 | WORKERS | 4 | threads per connection |
 | SLOTS | 64 | session slots (max 64) |
 | LEASE | 90 | lease seconds |
-| WRITABLE | 0 | anything but `0` enables WRITE, COMMIT, COPY, CREATE, REMOVE, RENAME, LINK |
-| BUFFERS | 0 | shared request/reply buffers; 0 = one per worker |
+| WRITABLE | 0 | anything but `0` allows every change: OPEN for write or create, WRITE, COMMIT, COPY, CREATE, REMOVE, RENAME, LINK, SETATTR, ALLOCATE/DEALLOCATE, CLONE, named-attribute writes |
+| BUFFERS | 0 | request/reply buffers (about 2 MiB each) shared by all connections; 0 = WORKERS buffers in all |
 | SQUASH | 0 | `UID:GID`: every client is this user (all_squash); changes run with these filesystem ids, so permissions and ownership are theirs. `0` = barge's own ids |
 | LOG | 1 | `0` drops the per-operation lines (COMPOUND and each op), for production |
 | DELEGATIONS | 1 | `0` disables read delegation grants for controlled diagnostics |
@@ -77,12 +77,17 @@ nas/bin/             cross-built binaries for the NAS (gitignored)
 to the domain modules. `protocol.zig` defines wire constants and channel limits;
 `compound.zig` dispatches operations; `clients.zig` handles identities, leases,
 sessions and reply caches; `opens.zig` handles open owners and stateids;
+`locks.zig` handles byte-range locks, OPEN_DOWNGRADE and TEST/FREE_STATEID;
 `delegations.zig` handles kernel leases and recalls; `files.zig` handles metadata,
 directory listings, READ, WRITE, COMMIT and COPY; `attributes.zig` encodes
 attributes; `recovery.zig` handles persistent records and restart grace;
-`extended.zig` implements sparse files, allocation and CLONE; `background.zig` runs the sweeper and Linux notification loop.
+`extended.zig` implements sparse files, allocation and CLONE; `named.zig` serves named
+attributes (OPENATTR) as the file's `user.*` xattrs; `background.zig` runs the sweeper and
+Linux notification loop.
 
 The [tools guide](tools/README.md) lists experiment groups and invocation examples.
 
 Branch `part-13` holds the clean per-part trees of the tutorial (Parts 6 to 13); `main`
-is Part 13 with every exercise merged in.
+is Part 13 with every exercise merged in, plus the production work the tutorial does not
+cover (issues #1-#9: squash, SETATTR, locks, named attributes, NFSv4.2 extras, CI).
+[docs/features.md](docs/features.md) says what barge does and why, with known limits.

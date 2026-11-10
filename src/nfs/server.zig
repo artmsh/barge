@@ -16,9 +16,10 @@ state_dir: Io.Dir = .cwd(),
 boot: u64,
 io: Io,
 export_dir: Export,
-/// Writes (OPEN with create, WRITE, COPY) are refused unless this is on,
-/// set by the last positional argument. Default off: barge is a
-/// read-only server until a run asks for writes.
+/// Every change (OPEN for write or create, WRITE, COMMIT, COPY, CREATE,
+/// REMOVE, RENAME, LINK, SETATTR, ALLOCATE, CLONE, named-attribute writes)
+/// is refused unless this is on, set by WRITABLE, the sixth positional
+/// argument. Default off: barge is a read-only server until a run asks for writes.
 writable: bool = false,
 /// Disable delegation grants for controlled recovery tests or clients with broken recovery.
 delegations_enabled: bool = true,
@@ -32,6 +33,9 @@ next_gen: u32 = 1,
 next_cb_xid: u32 = 0x6200_0000,
 /// The inotify instance that watches every delegated inode.
 notify: i32 = -1,
+/// The recaller thread's eventfd: written when a recall is put off, so
+/// that it works out again when to wake (recallsDue).
+wake: i32 = -1,
 mutex: Io.Mutex = .init,
 /// The grace period (§8.4.2.1): until this second on the monotonic
 /// clock, clients may reclaim what the last instance gave them.
@@ -82,6 +86,12 @@ pub const Client = struct {
     /// EXCHANGE_ID needs the record or `courtesy_leases` leases have
     /// passed (§8.4.3). (Part 7, exercise 1)
     courtesy: bool = false,
+    /// SEQUENCE may tell this client that its backchannel is down
+    /// (SEQ4_STATUS_CB_PATH_DOWN), so that it binds a new connection with
+    /// BIND_CONN_TO_SESSION. False for a client that says it is apple.com:
+    /// macOS has no BIND_CONN_TO_SESSION, and its nfs41_sequence_get turns
+    /// that flag into NFSERR_SEQSTATUSERR and a full state recovery.
+    cb_path_down: bool = true,
 
     pub fn ownedBy(c: *const Client, owner: []const u8) bool {
         return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
@@ -120,6 +130,16 @@ pub const Backchannel = struct {
     program: u32 = 0,
     seq: u32 = 0,
     busy: bool = false,
+    /// The delegation whose CB_RECALL is out now, by index and generation:
+    /// if the connection goes before the reply, the recall is sent again
+    /// on the next one with the same sequence id.
+    pending: ?usize = null,
+    pending_gen: u32 = 0,
+    /// No callback before this time (millis), 0 for none: the client
+    /// answered NFS4ERR_DELAY, or bound this connection a moment ago.
+    not_before: i64 = 0,
+    /// The last wait after NFS4ERR_DELAY, doubled each time up to 2 s.
+    backoff: u32 = 0,
 };
 
 /// One slot of the session's reply cache: the last sequence id seen on
@@ -218,6 +238,7 @@ pub const Sequenced = struct {
     replayed: bool = false,
     seq_end: usize = 0,
     second_op: ?Op = null,
+    first_op: bool = false,
     last_op: bool = false,
     trailer: ?Trailer = null,
     /// §16.2.3.1.2: the stateid the last operation returned, which a
@@ -261,6 +282,8 @@ pub const backGranted = clients_ops.backGranted;
 pub const sequenceOp = clients_ops.sequenceOp;
 pub const remember = clients_ops.remember;
 pub const forgetSlot = clients_ops.forgetSlot;
+pub const bindConn = clients_ops.bindConn;
+pub const statusFlags = clients_ops.statusFlags;
 const recovery_ops = @import("recovery.zig");
 pub const recordDeny = recovery_ops.recordDeny;
 pub const sweepDeny = recovery_ops.sweepDeny;
@@ -291,6 +314,9 @@ pub const close = opens_ops.close;
 const delegations_ops = @import("delegations.zig");
 pub const grantRecalled = delegations_ops.grantRecalled;
 pub const forget = delegations_ops.forget;
+pub const loseBackchannel = delegations_ops.loseBackchannel;
+pub const recallLater = delegations_ops.recallLater;
+pub const recallsDue = delegations_ops.recallsDue;
 pub const grant = delegations_ops.grant;
 pub const lease = delegations_ops.lease;
 pub const watchInode = delegations_ops.watchInode;

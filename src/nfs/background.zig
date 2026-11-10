@@ -24,17 +24,28 @@ pub fn laundromat(io: Io, server: *Nfs4.Server) void {
 /// The kernel says a lease is broken with lease_signal, which main blocks in
 /// every thread so that it waits in a signalfd (SIGUSR1 too: it toggles the
 /// per-operation log), and that an inode changed
-/// with an inotify event. This thread waits on both and starts the recalls.
+/// with an inotify event. This thread waits on both and starts the recalls,
+/// and sends the ones put off for a while when their time comes.
 pub fn recaller(server: *Nfs4.Server, signals: i32) void {
     const linux = std.os.linux;
     var fds = [_]linux.pollfd{
         .{ .fd = signals, .events = linux.POLL.IN, .revents = 0 },
         .{ .fd = server.notify, .events = linux.POLL.IN, .revents = 0 },
+        .{ .fd = server.wake, .events = linux.POLL.IN, .revents = 0 },
     };
     while (true) {
-        const ready = linux.poll(&fds, fds.len, -1);
+        // recalls put off by NFS4ERR_DELAY or a fresh BIND_CONN_TO_SESSION
+        server.hold();
+        const due = server.recallsDue();
+        const wait: i32 = if (due == 0) -1 else @intCast(std.math.clamp(due - server.millis(), 0, 60_000));
+        server.release();
+        const ready = linux.poll(&fds, fds.len, wait);
         if (linux.errno(ready) == .INTR) continue;
         if (linux.errno(ready) != .SUCCESS) return log("recaller: {t}", .{linux.errno(ready)});
+        if (fds[2].revents != 0) {
+            var count: u64 = 0;
+            _ = linux.read(server.wake, @ptrCast(&count), 8);
+        }
         if (fds[0].revents != 0) {
             var info: linux.signalfd_siginfo = undefined;
             const n = linux.read(signals, @ptrCast(&info), @sizeOf(linux.signalfd_siginfo));

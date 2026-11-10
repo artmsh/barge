@@ -1,0 +1,265 @@
+# barge features
+
+barge serves the owner of a small NAS: a WD EX2 with one ARMv7 core and 512 MB of RAM, running Alpine on a self-built 6.12 kernel. The owner reads and writes it from three kinds of client: a Mac (macOS 27, NFSv4.1), Linux machines (kernels 6.17 and 6.18, NFSv4.2), and the owner's own NFSv4.2 clients (glance, vitrine through tender, a TV file browser). Its stock kernel nfsd served NFSv3 only, with a 64 KiB `max_block_size`. The founding request (lathe-tutorials#54 (lathe-tutorials#54)) asked for "parallel reads, latest version of protocol and large blocks". barge was built part by part in the Lathe tutorial *nas-nfs-server-zig* (Parts 1–13, verified at NFSv4.2 on 2026-11-09). It has served the NAS on port 2049 in place of kernel nfsd since 2026-11-09 (#2). The same person maintains it as a developer.
+
+Every line below completes the sentence **"As a user I want to …"**; under *Maintaining barge* it is **"As a developer I want to …"**. Each line ends with its origin:
+
+- a tutorial part (`P<n>`);
+- an exercise (`ex<n>-<m>`, 1-based like the repository's branches);
+- an issue on [https://github.com/artmsh/barge](https://github.com/artmsh/barge/issues) (`#n`);
+- or a commit.
+
+A chain such as `P6 → ex7-1 → #9` means each step replaced the one before; the line describes the last. Measurements name the client and host they come from. Known limits are listed separately at the end, so a wanted outcome is not mistaken for a guarantee.
+
+This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits after it. From `fc32cfe` on, main goes beyond the tutorial text: Part 13 still calls SETATTR unsupported. Main reaches the NAS in two steps (see *Running it on the NAS*):
+
+1. CI installs every commit that passes.
+2. A deliberate service restart activates it. Until then the service keeps running the binary it was started with.
+
+## Mounting the NAS
+
+- … mount the NAS from Linux with `vers=4.2` and from the Mac with `vers=4.1`, with nothing but one TCP port, in order to leave kernel nfsd's NFSv3 and 64 KiB blocks behind with a server that is an ordinary program. NFSv4.1 needs no rpcbind or mountd, so barge is an ordinary process: program 100003, version 4, minor versions 1 and 2. It listens on port 20490 by default and on 2049 on the NAS. macOS `mount_nfs` refuses `vers=4.2`; the Mac reaches 4.2 only through barge's own clients. (P1, P13, `aee1177`)
+- … mount shares as `HOST:/<share>` below one exported tree (`/mnt/HD/HD_a2`), in order to run one server with one identity instead of nfsd's eight exports, each squashed to its own owner. The owner chose "one folder is ok" over a pseudo-root that would reproduce the old export paths, so every client's mount line changed at the cutover. (#2, `fc32cfe`)
+- … see true sizes, free space, times and link counts in `ls -l`, `df` and Finder. The Mac asks for 45 attributes at mount, and a GETATTR answers only the bits the server supports. Each fix below has a reason:
+  - Free space (attributes 21–23 and 42–45) is needed because `df` showed 0 without it. (ex2-1, dropped in the Part 13 merge, restored in `fc32cfe`)
+  - `space_used` is counted per object. Before, `ls -l` printed `total 2806883712`. (`45b7368`)
+  - `change` is the ctime. chmod, ln, rm and rename move only the ctime, so a Mac served the old bytes for 70 s after a change. Now it sees them within 10 s. (P2, `169b7b1`)
+- … list directories that are being changed and paths of any length. Two mechanisms carry this:
+  - **READDIR cookies.** A cookie is the entry's own `d_off`. With positions counted by barge, an `rm -r` that removed what it was listing made the next READDIR skip entries. (`fc32cfe`)
+  - **Unreadable entries.** An entry barge cannot describe comes back with `rdattr_error` instead of being dropped. A silent drop cost vitrine 149 photos whose paths exceeded the old 128-byte handle. Since Part 10 a handle carries no path, so path length no longer matters. (`310a0e8`, `592c604`, P10)
+
+## Reading fast
+
+- … read a file in as few round trips as the client allows, in order to load a 457 KB photo in one READ instead of nfsd's seven at 64 KiB. barge grants the request and response sizes the client asks for, up to 1 MiB + 4 KiB, and never lowers `maxread`. On the Mac, a server that lowered it to 64 KiB split each 1 MiB block into 16 READs. (P1, P3)
+- … have bulk reads run as fast as one core and the wire allow, in order to stream video and copy large files off the NAS:
+  - **sendfile.** When READ is the compound's last uncached operation, the data leaves through `sendfile`, which removes one copy. A cold 256 MiB read from the three wired Linux hosts went from 58–64 MB/s to 68–90 MB/s, and a warm one reaches 110.8 MB/s, the gigabit wire. On a Mac build, Darwin's `sendfile` sends the RPC header in the same call. (P5, ex5-1)
+  - **A file that shrinks mid-send.** The connection is closed rather than padded with zeros, and the slot is given back, so the client's retry really runs. (ex5-2, `8dbd508`)
+  - **Workers.** WORKERS threads per connection (4) overlap waiting, not computing. On one core, 1, 2, 4 and 8 workers read at the same speed: 3.2–3.6 s of kernel time against at most 0.13 s in user space. (P4)
+- … get small files and metadata in milliseconds, in order that browsing a folder is not paced by the network stack. Every connection sets `TCP_NODELAY`, as nfsd does. Without it, a READ sent as header plus `sendfile` met Nagle and delayed ACK, and each small file took 46.9 ms; with it, 5.35 ms. (P13)
+- … reopen and reread a file without asking the server again, in order that tools which open the same file repeatedly cost nothing on the wire. barge grants read delegations; a delegation lets the client cache the file until barge recalls it. From laptop-mbp, 1,000 open/read/close cycles cost 2.5–3.3 ms each and 2,017 compounds without a delegation, and 25 µs each and 19 compounds with one. Delegations are granted only for read opens and only to a client with a back channel. A write open never gets one, since the client's own first WRITE would recall it. (P8, `fc32cfe`)
+- … read many small files in one round trip, the vNFS way ([Chen et al., 2017](https://dl.acm.org/doi/10.1145/3116213)), in order that a client which batches is not held to one file per round trip. barge supports this three ways:
+  - A compound may carry up to 256 operations.
+  - The current stateid (§16.2.3.1.2) lets an OPEN, READ and CLOSE share one compound.
+  - A reply that would not fit is cut at the operation that overflowed, which answers REP_TOO_BIG. The connection stays open.
+
+  With 63 files per compound, `vread.py` reads 1,000 1 KiB files at 0.62 ms each, against 5.35 ms through the kernel client. Kernel clients ask for 8 operations per compound and do not batch, so this serves barge's own clients. (P13)
+
+## Seeing changes made on the NAS
+
+- … see a file the NAS changes under me (its shell, rsync, the torrent client) and not a cached copy. Each delegation holds a kernel read lease (`F_SETLEASE`), so any local open for writing breaks it. barge then sends CB_RECALL over the back channel, and the writer waits 2–9 ms. Before the leases, a delegation left the client stale for 60 s after such a change. Design choices and their reasons:
+  - **The break arrives as real-time signal 34 through a signalfd.** Zig's `Io.Threaded` owns SIGIO, and SIGIO does not queue.
+  - **Callbacks carry AUTH_SYS.** Linux refused an AUTH_NONE callback; the local writer then blocked 46.4 s and the client stayed stale.
+  - **CB_COMPOUND carries the session's own minor version**, as RFC 8881 §19.2.3 requires of a 4.2 session.
+  - **A recall unanswered after one lease is revoked.**
+
+  (P8, #5)
+- … keep seeing NAS changes after my client's TCP connection drops (a Wi-Fi roam, a NAT or firewall timeout, a reset), in order that a reconnect does not leave me reading an old copy. The back channel rides the connection, so when it closes barge has no way to recall:
+  - **Before:** the recall was revoked on the spot without telling the client. From laptop-mbp (Linux 6.17, `vers=4.2`), with the connection killed by `ss -K` and a line then appended on the NAS, the writer went through in 1 ms. The client read the old content for the rest of the run, and its DELEGRETURN at unmount got BAD_STATEID.
+  - **Now:** SEQUENCE on the new connection carries CB_PATH_DOWN. Linux answers with BIND_CONN_TO_SESSION, and barge sends the waiting recall over that connection. In the same run the writer waited 4.1 s, until the client's next request, and the client read the new content. A server cannot open the connection itself, so an idle client costs more. At the production lease of 90 s, with no reads, the writer waited 48.3 s, where the kernel's `lease-break-time` of 45 s ends a lease break. The client read the old content until its renewal reconnected it, about 48 s after the drop. nfsd keeps the lease until the delegation comes back (`fl_break_time = 0`), so its writer can wait a whole lease. A recall still waits at most a lease and is then revoked.
+
+  Design choices and their reasons:
+  - **The first recall goes 20 ms after BIND_CONN_TO_SESSION, not with it.** Linux drains its callback slot table while BIND_CONN is out and answers any callback NFS4ERR_DELAY (`callback_proc.c`). Sent at once, the recall got DELAY, and the writer waited 14.7 s, until the client's renew daemon returned the unused delegation.
+  - **NFS4ERR_DELAY is retried, after 100 ms, doubling to 2 s.** The retry keeps the same CB_SEQUENCE id, because a failed CB_SEQUENCE leaves the slot unchanged (RFC 8881 §20.9.3). So does a recall whose connection closed before its reply: one id further would be SEQ_MISORDERED for good.
+  - **Macs are never told.** macOS sends no BIND_CONN_TO_SESSION and turns CB_PATH_DOWN into a full state recovery (`nfs41_sequence_get` maps it to SEQSTATUSERR), the path #7 loops in. barge spots a Mac by its EXCHANGE_ID implementation domain, `apple.com`.
+
+  (`bbc9d0c`)
+- … see a file replaced by rename (rsync's write-then-rename, `mv new.tmp file`) or deleted. A rename or unlink does not break a lease on the NAS's kernel; `F_SETDELEG` arrives only in 6.19. Before this fix, the client read the old file at 0, 5 and 30 s in 4 of 7 runs, and the kernel logged `fileid changed`. barge watches each delegated inode with inotify (`IN_ATTRIB`, `IN_MOVE_SELF`) and recalls in 1–3 ms. A sweep catches lost events by checking `F_GETLEASE` and the ctime. It runs every third of a lease and at least every 10 s, so a lost signal waits no longer than that. barge watches inodes, not directories, so a folder of 4,000 files does not wake it. (P9)
+- … keep a handle valid when a folder above the file is renamed, and see hard links as one file, in order that `mv photos photos-2025` neither breaks open files nor slows the unmount. A handle is 17 bytes:
+  - the kernel's own file handle (`name_to_handle_at`, which holds no path);
+  - a type byte;
+  - a SipHash-2-4 tag keyed by `barge.key`.
+
+  A forged or altered handle fails the tag and gets STALE, as nfsd's `sign_fh` answers. With path handles, that folder rename left two delegations on one inode, and the unmount took 10.26 s after ten CLIENTID_BUSY answers; with kernel handles it takes 0.018 s. The fileid stays `st_ino`: the owner rejected a hashed fileid as "not acceptable" because it breaks `du`, `cp -a` and `rsync -H`. The cost is that barge must run as root, since `open_by_handle_at` needs CAP_DAC_READ_SEARCH. The recall on folder rename that ex9-1 built for path handles was merged without its code, because a kernel handle survives the rename. (P2 → `310a0e8` → P9 → P10, `2c74c8f`)
+
+## Staying correct when clients retry, vanish or multiply
+
+- … have a retransmitted request answered from cache rather than run twice. The Mac resends on the same slot and sequence after a reconnect. Without a cache that leaks an open, answers CLOSE with BAD_STATEID and reads the disk again. Each session has 64 slots, each caching up to 4 KiB of reply:
+  - A request on the same slot and sequence with different arguments gets SEQ_FALSE_RETRY.
+  - A compound that fails after SEQUENCE gives its slot back. Before this, one failure jammed the slot for good (fixed in Parts 4–11 on 2026-11-04).
+  - The reply to CREATE_SESSION is kept as bytes and outlives DESTROY_SESSION, so its retry gets the same session.
+
+  (P4, ex4-1, ex6-1)
+- … mount the NAS from several machines, and several times from one Mac, at once. Each client owner gets its own record and session. History of the limit:
+  - Before Part 6, one session served everyone. Two Linux readers then evicted each other: 30,167 CREATE_SESSIONs, and 1 MB/s for one of them.
+  - Part 6 kept eight records. macOS takes a new client id for every mount and sends no DESTROY_CLIENTID at unmount, so four Mac mounts filled the table and `mount_nfs` failed with EIO.
+  - Now 64 owners are served. The 65th gets RESOURCE, and an active client is never evicted for a new one.
+  - The server state moved to the heap, and I/O threads got 1 MiB stacks, because the NAS's 32-bit address space ran out near 37 connections.
+  - The NAS held 64 sessions in about 154 MiB.
+
+  (P6 → ex7-1 → #9)
+- … have a client that vanished release what it held, while one that only paused keeps everything:
+  - **Lease.** 90 s, renewed by any SEQUENCE.
+  - **Courtesy.** A client whose lease lapses becomes a courtesy client: it keeps its record, session, opens and delegations, and its next SEQUENCE revives them.
+  - **Release.** A courtesy client is released after ten leases (900 s), or earlier when a new owner needs its record. The one released then has the fewest opens, then the longest idle time.
+
+  Part 7 released a client at the first expiry. With a 3 s lease, a paused reader recovered only by reopening its file. Courtesy follows RFC 8881 §8.4.3. (P7 → ex7-1)
+- … unmount promptly. A second OPEN of a file by the same owner upgrades the existing open (§9.9), so one CLOSE ends it. When each OPEN made a new open, the Linux client forgot one after a restart, and its unmount retried DESTROY_CLIENTID ten times over 10.46 s; now it takes 0.19 s. DESTROY_CLIENTID answers CLIENTID_BUSY while the client still has a session, opens or delegations, as §18.50.3 requires. (P11 `325fa94`)
+
+## Surviving a restart
+
+- … keep my handles valid across restarts, in order that open files and mounts outlive a new binary. The MAC key `barge.key` (16 bytes, mode 0600) is created once in the directory barge starts from (`/var/lib/barge` on the NAS). Losing it makes every client's handles STALE. (P10, P11, `fddc0e0`)
+- … have a restarted barge accept connections at once. The listener sets `SO_REUSEADDR` without `SO_REUSEPORT`. Zig's `reuse_address` sets both, and two barges on one port would then split a mount between them. Without the flag, the restart met AddressInUse while old connections sat in TIME_WAIT, and a client's read waited 246.8 s. (P1 → P11)
+- … keep reading through a restart:
+  - **Grace period.** After a restart, clients barge knew may, for one lease, reclaim their opens (CLAIM_PREVIOUS) and delegations.
+  - **Reclaimed delegations are granted already recalled.** Granted plainly, one served a file rewritten during the outage stale for 40 s; recalled, the client returns it in 3 ms and reads the new bytes.
+  - **Only deny-read opens wait out the grace period.** barge hands out only read delegations, so a deny-read reservation is the only state a reclaim can conflict with. Of 461 logged OPENs, every one denied nothing.
+  - **`barge.deny`.** This file records that an earlier instance held a deny-read open; while it exists, every new open waits.
+
+  (P11)
+- … have only clients barge knew reclaim, and never wait out a grace period no one needs:
+  - Each client that holds state has a record `barge.clients/<md5 of owner>`, named as nfsd names its v4recovery entries.
+  - A reclaim from an unrecorded client gets RECLAIM_BAD. Part 11 had let a client reclaim a file it never opened.
+  - With no records there is no grace period. Once every recorded client has sent RECLAIM_COMPLETE the grace period ends; with Linux clients that was 68–78 s early.
+  - The record is written just before an owner's first open, lock or delegation: a temporary file, fsync, rename, then fsync of the directory. Clients that hold no state write none; barge's own clients read with the anonymous stateid and hold none.
+  - Part 12 wrote the record at RECLAIM_COMPLETE, which every kernel client sends. That cost every mount 61–95 ms; completion now takes 4.3–5.4 ms.
+  - A failed write refuses the OPEN with SERVERFAULT rather than grant state that a restart would forget.
+  - Never clean `barge.clients/`: without it every reclaim is refused.
+
+  (P12 → #6)
+- … be told after a restart that reclaim is needed: SEQUENCE carries RESTART_RECLAIM_NEEDED until the client has reclaimed (§18.46.3). This corrects the protocol; it does not cure #7. (`c3bdaf4`)
+
+## Writing from the Mac and Linux
+
+- … create, write, rename, link and delete files, in order to use the NAS as the primary server and not a read cache. Writes need a server started with WRITABLE (on at the NAS), which governs every change. Details:
+  - **WRITE and COMMIT.** WRITE asked to be stable fsyncs; COMMIT fsyncs the whole file.
+  - **OPEN create modes.** OPEN creates files under UNCHECKED, GUARDED and EXCLUSIVE4_1. EXCLUSIVE4_1 is what `O_EXCL` sends at 4.1 and 4.2; without it, `cp` failed with error 524.
+  - **umask 0.** barge clears its own umask because the client already applied its own to the mode it sends.
+  - **CREATE** makes directories and symlinks.
+
+  (P13, #2 `fc32cfe`)
+- … truncate, chmod, `touch` and `cp -p`, in order to keep tools that set attributes working as they did on nfsd: 823 SETATTRs had come from the v3 clients since the NAS last booted. SETATTR sets size, mode, owner, group, and the access and modify times. Two details made it work in practice:
+  - **barge advertises the two `*_set` time attributes.** The Linux client strips any attribute the server does not advertise, so `touch` silently changed nothing.
+  - **barge accepts `hidden = false`.** The Mac sends barge's own answer back on every create, and refusing it failed every Mac create with EIO.
+
+  (#3, `045597c`, `c2b5aab`)
+- … have every client act as one user (SQUASH, `501:1000` on the NAS), in order that files from the Mac, Linux and the TV share an owner and group 1000 decides access. The owner chose one identity over one per top-level folder. Changes run with the squashed ids on the thread doing them, so the kernel's permission checks are those of that user. Two cases are widened, because otherwise one squashed user cannot finish what it starts:
+  - **chmod and utimes on another uid's file.** When the kernel refuses one for want of ownership, it runs again with barge's ids, provided the squashed user may write the file. Before, `copyfile` and `dot_clean -m` merged nothing on files another uid made.
+  - **Owner and group the client asks for.** On a squashed export these become the squashed ids. A Mac `mv` across filesystems sets owner 501, group 20, and got EPERM where nfsd had accepted it. Asking for the ids a file already has changes nothing.
+  - **Still refused:** chown is never retried with barge's ids, so taking a file from another uid stays EPERM, as with nfsd. Without SQUASH, barge's own ids (root on the NAS) apply the owner and group as asked.
+
+  To make the shares writable under this one identity, `private` and `backups` were moved to group 1000 with `g+rwX`, with the old modes saved under `/root`. That was a change on the NAS, not in code. (#2, #3, `f935b0c`, `faea9a6`, `24af8b6`)
+- … lock byte ranges and keep many files open, in order that databases, mail and media scanners run on the share:
+  - LOCK, LOCKT and LOCKU, OPEN_DOWNGRADE, TEST_STATEID and FREE_STATEID.
+  - OPEN advertises POSIX locking; without it Linux refuses `fcntl` locks with ENOLCK.
+  - READ, WRITE and COPY accept a lock stateid, which Linux sends once a process locks. When WRITE refused it, the client looped on TEST_STATEID until laptop-asus's hung-task panic rebooted it.
+  - The open table holds 1,024 opens. A Linux client holds one per file per process, and a media scan opens many.
+  - The locks are barge's own: they order NFS clients, not processes on the NAS. A blocking lock is polled by the client.
+
+  (#2 `fc32cfe`, `882f4c0`)
+
+## Keeping Mac metadata
+
+- … keep a Mac file's extended attributes (Finder tags, quarantine, provenance) in the file itself, in order to stop the `._` AppleDouble files that made the Mac slow on many small files:
+  - **How it works.** A Mac mounted with `namedattr` stores them as named attributes (OPENATTR, RFC 8881 §5.3), and barge keeps those as the file's `user.*` xattrs.
+  - **Why the `._` files were slow.** Every new file got one for `com.apple.provenance`, and `ls -l` opened, locked and read each one: 860 requests for 50 files.
+  - **Measured at the cutover, 200 files:**
+
+    | | before | after | kernel nfsd |
+    |---|---|---|---|
+    | `ls -l` | 18.9 s | 2.1 s | 1.1 s |
+    | create | 40.2 s | 28.7 s | 44.0 s |
+    | `rm` | 19.5 s | 7.2 s | 23.5 s |
+
+  - **VERIFY and NVERIFY.** The Mac puts an NVERIFY in every named-attribute read and spent a second round trip whenever it got NOTSUPP.
+  - **Size limit.** ext4 holds about 4 KB of attributes per file; a larger value fails with NOSPC, which the owner accepted ("failing is ok"). Existing `._` files fold in with `dot_clean -m`.
+
+  (`0bc5b12`, `868ae93`, `eca3578`)
+
+## Copying without moving the bytes, and the rest of NFSv4.2
+
+- … copy a file on the NAS without its bytes crossing the network, as GNU `cp` does on a 4.2 mount. COPY (RFC 7862 §15.2) runs inside barge through `copy_file_range`. How it behaves, and why:
+  - **4 MiB per operation.** One COPY never holds a slot or thread for long; the client asks again for the rest.
+  - **The reply says UNSTABLE.** The client's COMMIT in the same compound makes the copy durable, as with nfsd.
+  - **Large files.** A 128 MiB `cp` takes 3.76 s as 32 COPYs at 4.2, against 4.91 s as 128 WRITEs at 4.1.
+  - **Small files.** The fsync behind each COMMIT is the floor: 36–38 ms per file, against 1.61 ms with the COMMIT removed.
+
+  (P13)
+- … use sparse files, preallocation and hole-aware copies from a Linux 4.2 mount, in order to stop paying a refused round trip per `lseek`, `fallocate` and `cp` and to keep holes when copying. Each operation and the filesystem call behind it:
+
+  | operation | how barge does it |
+  |---|---|
+  | SEEK | `SEEK_DATA` / `SEEK_HOLE` |
+  | ALLOCATE / DEALLOCATE | `fallocate`, with hole punching |
+  | READ_PLUS | one DATA or HOLE segment per reply |
+  | CLONE | native reflink, where the filesystem has it (see *Known limits*) |
+
+  (#4)
+
+## Running it on the NAS
+
+- … run barge as the NAS's NFS service, in order that it starts at boot and keeps its state apart from its binary. barge runs under OpenRC on port 2049, with its arguments in `/etc/conf.d/barge` (see [README](../README.md) for each one). Its state is in `/var/lib/barge`: key, records and deny file. It logs to `/var/log/barge.log`. (#2, `b53b1ac`)
+- … turn the per-operation log on and off without a restart, in order to diagnose a live problem without starting a grace period. The log is off on the NAS because it would fill the small root filesystem; `kill -USR1` toggles it. (`fc32cfe`, `24af8b6`)
+- … switch delegations off with DELEGATIONS=0, in order to rule them out while diagnosing. Added during #7; turning them off does not cure #7. (`c3bdaf4`)
+- … move from kernel nfsd to barge, and back, without rebooting a client. Order matters because laptop-asus sets `kernel.hung_task_panic=1`: a hard mount stalled for 120 s reboots it. So `nas/openrc/cutover.sh` first stops laptop-asus's NFS consumers and unmounts its shares, then stops nfsd, and only then starts barge. It ends with the Mac remount and rollback steps. (`4744b18`)
+
+## Maintaining barge
+
+- … find code by what it does, in order to change one concern without reading 4,000 lines:
+  - **Source.** The single `main.zig` was split into transport, RPC, XDR, export and one module per NFS concern under `src/nfs/`.
+  - **Tools.** Scripts are grouped by topic under `tools/`, each finding its helpers by its own path.
+
+  (#1 `0ef82fa`)
+- … have every commit to `main` tested, built and installed on the NAS without my hands, in order that the NAS never runs code that failed its tests or came from somewhere else. CI runs these steps:
+  1. The installer tests, on laptop-mbp.
+  2. `zig fmt --check` and `zig build test`.
+  3. A cross-build for `arm-linux-musleabi`.
+  4. A provenance record: commit, SHA-256, Zig 0.17.1, target and CPU.
+  5. The install itself. Each release goes into its own immutable directory under atomic `current` and `previous` symlinks, behind a lock and a sequence number that rejects stale runs. Existing configuration and state are left untouched.
+
+  The install never restarts the service, by an agent's decision taken while #7 is open: activation is a supervised `rc-service barge restart` with the Macs unmounted first. (#8, `c3bdaf4`, `62a9e13`)
+- … test protocol behaviour without a network or a NAS, in order to catch regressions on every commit. `zig build test` drives `compound()` against a temporary directory. CI runs it on macOS, so delegations, kernel handles, squash, xattrs, allocation, CLONE and `copy_file_range` are covered only by the probes, on Linux or the NAS. `zig build test-build -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a` builds the same tests to run on the NAS, the back-channel ones included. (`src/tests.zig`)
+- … reproduce each measurement and edge case on demand, in order to check a claim before relying on it:
+  - **Probes and benchmarks.** Grouped by topic in [tools](../tools/README.md). The `tools/protocol/*acceptance.py` probes need a disposable export.
+  - **Tutorial trees.** Branch `part-13` holds the tutorial's own tree for each of Parts 6–13. Main carries the exercises and the production work on top.
+
+  (P1–P13, #1)
+
+## Known limits
+
+| Need | Current limit |
+|---|---|
+| Restart while a Mac has a file open (#7, open) | After a restart or a lapsed lease, macOS 27's NFSv4.1 client can loop forever: its reclaim OPEN gets NO_GRACE and its READ gets BAD_STATEID, until the Mac reboots. It happens with delegations off and against Linux kernel nfsd too. Unmount the Macs before restarting barge. For this reason CI installs but never restarts. Analysis: [macos-recovery.md](macos-recovery.md) |
+| Access control | barge listens on every interface and ignores RPC credentials: any host that reaches the port can mount. Squash governs changes, ACCESS and OPEN. LOOKUP, READDIR, GETATTR, and READ with the anonymous stateid run with barge's root ids and no mode check. A client that skips ACCESS (barge's own clients read anonymously) can therefore read anything under the export. A session id is the clientid and a counter, and BIND_CONN_TO_SESSION checks nothing else, so any host can take a session's back channel; the client's recalls then go unanswered and are revoked (#14) |
+| Several connections per client (`nconnect`) | BIND_CONN_TO_SESSION moves the back channel to the connection that asks, even from one still open: barge keeps one back channel per session, where nfsd keeps a list |
+| Finder "Connect to Server" (`nfs://`) | Fails with -5014, since there is no mountd or rpcbind; mount with `mount_nfs -o vers=4.1,namedattr` |
+| xattrs from Linux | The RFC 8276 xattr operations answer OP_ILLEGAL; only the Mac's named attributes work |
+| A full disk | WRITE answers SERVERFAULT for ENOSPC and EDQUOT, so the client reports EIO instead of "no space" |
+| Locks right after a restart | A new LOCK gets GRACE for the whole grace period, even after the client's RECLAIM_COMPLETE; OPEN is allowed at that point |
+| A Mac that reconnects | Gets no back channel on the new connection, so no further delegations until it makes a new session, and a recall for it is revoked on the spot. Telling it (CB_PATH_DOWN) would start a full recovery |
+| A revoked delegation | Is not announced (no RECALLABLE_STATE_REVOKED in SEQUENCE), so the client keeps reading its cached copy until it next returns the delegation. Linux would check with TEST_STATEID; macOS would start a full recovery |
+| Reflink on the NAS | The export is ext4, so CLONE is NOTSUPP and every `cp` spends one refused CLONE before COPY |
+| READ_PLUS | Checked on the wire only; no kernel client has used it yet |
+| Retried exclusive create | The EXCLUSIVE4_1 verifier is not kept: a retry the slot cache misses gets EXIST |
+| Named attribute writes | Accept the anonymous stateid, where a plain WRITE refuses it (a disabled check in `named.zig`) |
+| Older and secured clients | No NFSv4.0 (MINOR_VERS_MISMATCH), no Kerberos; owners must be numeric (`user@domain` gets BADOWNER) |
+| A Mac-hosted barge | Delegations, kernel handles, squash, allocation and CLONE need Linux; a macOS build serves without them |
+| CI install | Needs ssh from the Mac runner to the NAS. Run 12 (`faea9a6`) passed its tests and build, but its first ssh got `No route to host`, and nothing retries it; `nas/openrc/install.sh` is the manual path, and installed that commit two minutes later |
+| `dot_clean -m` on `private` | Four files still fail with EPERM, with no issue tracking them |
+| Probes written for older parts | Each still expects what an earlier part printed, so its expectation is out of date: <br>• `tools/leases/lease.py` expects RESOURCE at a ninth client; the table holds 64. `courtesy.py` still names its full-table phase `ninth` and explains a 10052 as "its record went to the ninth". <br>• `readdir_verifier.py` expects NOT_SAME; the cookie verifier is ignored. <br>• `readlink.py` and `hardlink_fh.py` assume path handles; a forged path is now BADHANDLE |
+
+## Evidence
+
+Checked on 2026-11-10 against these sources:
+
+- the source at `faea9a6`;
+- the 99 commits on `main` and the merged branches;
+- issues #1–#9 and PRs #10–#13 on Forgejo;
+- the Claude Code, Codex and pi sessions that built barge and its clients;
+- the tutorial in `~/projects/lathe-tutorials/nas-nfs-server-zig/`.
+
+Source by topic:
+
+- [startup and arguments](../src/main.zig)
+- [transport and sendfile](../src/transport.zig)
+- [handles and squash](../src/export.zig)
+- [compound dispatch](../src/nfs/compound.zig)
+- [clients, sessions, courtesy](../src/nfs/clients.zig)
+- [opens](../src/nfs/opens.zig)
+- [locks](../src/nfs/locks.zig)
+- [delegations](../src/nfs/delegations.zig)
+- [READ, WRITE, COPY, SETATTR](../src/nfs/files.zig)
+- [NFSv4.2 extras](../src/nfs/extended.zig)
+- [named attributes](../src/nfs/named.zig)
+- [recovery](../src/nfs/recovery.zig)
+- [NAS service](../nas/openrc/README.md)
+- [CI](../.forgejo/workflows/ci.yml)
