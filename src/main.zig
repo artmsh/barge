@@ -14,6 +14,7 @@ const loadKey = recovery.loadKey;
 const denyRecorded = recovery.denyRecorded;
 const countRecords = recovery.countRecords;
 const logging = @import("log.zig");
+const Allow = @import("allow.zig");
 const log = logging.log;
 
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -56,6 +57,8 @@ pub fn main(init: std.process.Init.Minimal) !void {
     };
     if (args.next()) |arg| logging.verbose = !std.mem.eql(u8, arg, "0");
     const delegations_enabled = if (args.next()) |arg| !std.mem.eql(u8, arg, "0") else true;
+    // CLIENTS (#14): the hosts that may connect; "0" or absent, every host
+    const allow: Allow = if (args.next()) |arg| (if (std.mem.eql(u8, arg, "0")) .{} else try Allow.parse(arg)) else .{};
     // A create's mode is the client's, which has applied its own umask.
     if (@import("builtin").os.tag == .linux) _ = std.os.linux.syscall1(.umask, 0) else _ = std.c.umask(0);
 
@@ -93,6 +96,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var listener = try listen(addr);
     defer listener.deinit(io);
     if (squash) |ids| log("all_squash: every client is uid {d} gid {d}", .{ ids.uid, ids.gid });
+    if (allow.len == 0)
+        log("no CLIENTS list: every host that reaches port {d} may connect", .{port})
+    else
+        log("clients: {f}; other hosts are disconnected at accept", .{&allow});
     log("barge: NFSv4.1 and 4.2 on {f}, exporting \"{s}\" {s}, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} shared buffers, {d} s lease, read delegations {s}", .{ addr, export_path, if (writable) "read-write" else "read-only", limits.max_request, limits.slots, workers, pool.slots.len, limits.lease, if (Nfs4.delegations and delegations_enabled) "on" else "off" });
     if (server.reclaimers == 0)
         log("no client from the last instance to wait for: no grace period", .{})
@@ -103,6 +110,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (Nfs4.delegations) try connections.concurrent(io, recaller, .{ server, signals });
     while (true) {
         const stream = try listener.accept(io);
+        if (!allow.permits(stream.socket.address)) {
+            log("connection from {f}: not in CLIENTS, closed", .{stream.socket.address});
+            stream.close(io);
+            continue;
+        }
         log("connection from {f}", .{stream.socket.address});
         connections.concurrent(io, connection, .{ io, server, pool, stream, workers }) catch |err| {
             log("connection error: {t}", .{err});
