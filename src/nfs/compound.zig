@@ -364,16 +364,16 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
                         log("  DESTROY_CLIENTID {x} with a session -> clientid_busy", .{id});
                         return result(w, op, .clientid_busy);
                     }
-                    const opens = for (s.opens) |o| {
-                        if (o) |held| if (held.clientid == id) break true;
+                    const opens = for (&s.opens) |*o| {
+                        if (o.*) |held| if (held.clientid == id) break true;
                     } else false;
                     if (opens) {
                         // §18.50.3 again: nor is one with an open it has not closed
                         log("  DESTROY_CLIENTID {x} with opens -> clientid_busy", .{id});
                         return result(w, op, .clientid_busy);
                     }
-                    const delegs = for (s.delegs) |d| {
-                        if (d) |held| if (held.clientid == id) break true;
+                    const delegs = for (&s.delegs) |*d| {
+                        if (d.*) |held| if (held.clientid == id) break true;
                     } else false;
                     if (delegs) {
                         // and §18.50.3 names delegations too: the client returns them first
