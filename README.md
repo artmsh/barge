@@ -91,3 +91,15 @@ Branch `part-13` holds the clean per-part trees of the tutorial (Parts 6 to 13);
 is Part 13 with every exercise merged in, plus the production work the tutorial does not
 cover (issues #1-#9: squash, SETATTR, locks, named attributes, NFSv4.2 extras, CI).
 [docs/features.md](docs/features.md) says what barge does and why, with known limits.
+
+## Clients
+
+[tender](https://github.com/artmsh/tender) (`~/projects/tender`) is the reference implementation of the client
+side: the same protocol as barge, written from the client's end in Zig 0.17, with a C ABI and a Babashka
+namespace. Read it before changing what barge sends a client (EXCHANGE_ID, CREATE_SESSION, SEQUENCE,
+READDIR with attributes, READ with the anonymous stateid), and before writing a new client for barge,
+because glance, vitrine and cine build on it. Its `scripts/smoke.sh` starts a barge on a fixture tree and
+checks a walk, byte-identical reads and that no OPEN reached the server, so it is the quickest check that a
+server change still serves a real client. The two repositories each carry their own copy of XDR, ONC RPC and
+the NFSv4 numbers, and the copies have drifted; [docs/shared-core.md](docs/shared-core.md) proposes moving
+them into one shared module.
