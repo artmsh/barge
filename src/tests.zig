@@ -564,7 +564,7 @@ test "a client whose lease ran out is courtesy: its open and session stay, and a
     try std.testing.expect(!server.clients[0].?.courtesy);
 }
 
-test "a courtesy client holding nothing is released after ten leases; one holding an open is kept a day and renewed by its SEQUENCE (#7); past its limit a SEQUENCE is BADSESSION" {
+test "a courtesy client holding nothing is released after ten leases; one holding an open is kept without a time limit and renewed by its SEQUENCE (#7); past its limit a SEQUENCE is BADSESSION" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -594,13 +594,18 @@ test "a courtesy client holding nothing is released after ten leases; one holdin
     try std.testing.expect(!server.clients[0].?.courtesy);
     try std.testing.expect(server.opens[slot] != null);
 
-    // A day of silence releases it, open and all.
-    server.clients[0].?.renewed = server.now() - Nfs4.Server.courtesy_hold_s - 1;
-    try std.testing.expectEqual(1, server.expire());
-    try std.testing.expect(server.clients[0] == null);
-    try std.testing.expect(server.opens[slot] == null);
+    // A week of silence, a Mac asleep over a long weekend: still kept, and
+    // renewed with its open, as nfsd's reaper keeps it.
+    server.clients[0].?.renewed = server.now() - 7 * 24 * 60 * 60;
+    try std.testing.expectEqual(0, server.expire());
+    try std.testing.expect(server.clients[0].?.courtesy);
+    try std.testing.expectEqual(0, try compoundSequence(server, &conn));
+    try std.testing.expect(server.opens[slot] != null);
+    server.clients[0] = null;
+    server.opens[slot] = null;
 
-    // A SEQUENCE that gets there before the sweeper does finds the same.
+    // Holding nothing, a SEQUENCE that gets there before the sweeper does
+    // finds its client released.
     testSession(server, @splat(0xab), 8);
     server.clients[0].?.renewed = server.now() - 40;
     try std.testing.expectEqual(@backingInt(Nfs4.Status.badsession), try compoundSequence(server, &conn));

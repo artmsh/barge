@@ -126,21 +126,30 @@ pub fn expire(s: *Server) u32 {
     return freed;
 }
 
-/// How long a client may stay silent before its record goes: a day if
-/// it holds opens or delegations (locks come with opens), ten leases if
-/// it holds nothing.
+/// How long a client may stay silent before its record goes: ten
+/// leases if it holds nothing; no limit if it holds opens or delegations
+/// (locks come with opens). Such a client is released only for another
+/// client: a conflict (`releaseCourtesy`), a full table (`releaseIdlest`)
+/// or a record a new EXCHANGE_ID needs (`freeRecord`). nfsd's reaper
+/// likewise keeps a courtesy client that holds state until its client
+/// count reaches its limit or memory runs short (nfs4_get_client_reaplist,
+/// the courtesy shrinker). Ten leases for both was 15 minutes on the NAS:
+/// a Mac asleep longer with a file open came back to BADSESSION,
+/// reclaimed its open after RECLAIM_COMPLETE, got NO_GRACE and
+/// BAD_STATEID, and looped (#7); a day would only move that to a
+/// weekend.
 pub fn courtesyLimit(s: *Server, clientid: u64) i64 {
     const holds = s.countOpens(clientid) > 0 or for (&s.delegs) |*d| {
-        if (d.*) |held| if (held.clientid == clientid) break true;
+        if (d.*) |*held| if (held.clientid == clientid) break true;
     } else false;
-    return if (holds) Server.courtesy_hold_s else @as(i64, courtesy_leases) * s.limits.lease;
+    return if (holds) std.math.maxInt(i64) else @as(i64, courtesy_leases) * s.limits.lease;
 }
 
 /// nfsd's lm_lock_expirable and nfs4_resolve_deny_conflicts_locked: a
 /// courtesy client whose state refuses another client's LOCK, LOCKT or
 /// OPEN is released with everything it holds, so a client that went to
 /// sleep holding a lock or a deny reservation does not block the others
-/// for as long as `courtesyLimit` keeps it. A client whose lease has run
+/// while `courtesyLimit` keeps it, which for such a client is indefinitely. A client whose lease has run
 /// out counts before the sweeper has marked it. False for a live client.
 /// Called under the lock.
 pub fn releaseCourtesy(s: *Server, clientid: u64, why: []const u8) bool {
@@ -162,8 +171,8 @@ pub const Table = enum { opens, locks, ranges };
 /// nfsd's shrinker releases courtesy clients, longest idle first
 /// (nfs4_get_courtesy_client_reaplist). Releases the courtesy client
 /// idle longest that holds a slot in `table`, other than the asking
-/// `clientid`, so a day's hold (`courtesy_hold_s`) never keeps a live
-/// client from opening or locking. False if there is none. Called under
+/// `clientid`, so courtesy clients kept without a time limit never keep
+/// a live client from opening or locking. False if there is none. Called under
 /// the lock.
 pub fn releaseIdlest(s: *Server, table: Table, clientid: u64, why: []const u8) bool {
     const t = s.now();
