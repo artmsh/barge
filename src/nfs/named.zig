@@ -178,9 +178,14 @@ fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh) !Status {
 
 /// A stateid READ or WRITE may use on a named attribute: an open of it
 /// (or a lock under one), or the anonymous and bypass values for a read.
+/// WRITE takes the open's stateid (§5.3), as writeOp does: the macOS
+/// client sends it on every named WRITE and the specials only on READ.
+/// Every other all-zeros or all-ones value, the one CLOSE leaves as the
+/// current stateid included, is no open's and so BAD_STATEID (§8.2.3).
 fn ioCheck(s: *Server, sid: Server.Stateid, fh: Export.Fh, clientid: u64, writing: bool) Status {
-    const special = std.mem.allEqual(u8, &sid.other, 0) or std.mem.allEqual(u8, &sid.other, 0xff);
-    if (special) return if (writing and !std.mem.allEqual(u8, &sid.other, 0xff) and false) .bad_stateid else .ok;
+    const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
+    const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
+    if (anonymous or bypass) return if (writing) .bad_stateid else .ok;
     s.hold();
     defer s.release();
     const held = s.ioOpen(sid, fh, clientid) orelse return .bad_stateid;
