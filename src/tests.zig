@@ -108,6 +108,50 @@ test "a first op that does not start a compound gets NFS4ERR_OP_NOT_IN_SESSION a
     try std.testing.expectEqual(0, r.remaining());
 }
 
+test "an RFC 8276 xattr operation is NFS4ERR_NOTSUPP under its own number, an unknown one NFS4ERR_OP_ILLEGAL under OP_ILLEGAL" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const sid: [16]u8 = @splat(0xab);
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    testSession(server, sid, 8);
+    var conn = testConn(server);
+
+    // RFC 8276 §8.4: a server that knows GETXATTR (72) but has no xattr_support says NOTSUPP;
+    // 76 is in no RFC, so it is OP_ILLEGAL, answered under OP_ILLEGAL's number (RFC 8881 §18.52)
+    for ([_]struct { op: u32, resop: u32, status: Nfs4.Status }{
+        .{ .op = @backingInt(Nfs4.Op.getxattr), .resop = 72, .status = .notsupp },
+        .{ .op = 76, .resop = @backingInt(Nfs4.Op.illegal), .status = .op_illegal },
+    }) |case| {
+        var args_buf: [128]u8 = undefined;
+        var a: Xdr.Writer = .{ .buf = &args_buf };
+        try a.bytes("");
+        try a.word(1);
+        try a.word(2);
+        try a.word(@backingInt(Nfs4.Op.sequence));
+        try a.fixed(&sid);
+        for ([_]u32{ nextSeq(server), 0, 0, 0 }) |v| try a.word(v);
+        try a.word(case.op);
+
+        var out_buf: [128]u8 = undefined;
+        var w: Xdr.Writer = .{ .buf = &out_buf };
+        _ = try server.compound(testCall(a.written()), &w, &conn);
+
+        var r: Xdr.Reader = .{ .buf = w.written() };
+        try std.testing.expectEqual(@backingInt(case.status), try r.word());
+        _ = try r.bytes(); // tag
+        try std.testing.expectEqual(2, try r.word());
+        try std.testing.expectEqual(@backingInt(Nfs4.Op.sequence), try r.word());
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.ok), try r.word());
+        _ = try r.fixed(16 + 5 * 4);
+        try std.testing.expectEqual(case.resop, try r.word());
+        try std.testing.expectEqual(@backingInt(case.status), try r.word());
+        try std.testing.expectEqual(0, r.remaining());
+    }
+}
+
 test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OPS on the SEQUENCE and nothing runs" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -1766,43 +1810,43 @@ test "a lost backchannel is CB_PATH_DOWN on SEQUENCE (not to apple.com), and BIN
     // a session made without CONN_BACK_CHAN never asked for one
     try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
     const session = &server.clients[0].?.session.?;
-    session.csr_flags = Nfs4.create_session_flag_conn_back_chan;
+    session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
     session.back = .{ .program = 0x40000000, .seq = 9 };
-    try std.testing.expectEqual(Nfs4.seq4_status_cb_path_down, try sequenceFlags(server, &conn));
+    try std.testing.expectEqual(Nfs4.nfs4.seq4_status_cb_path_down, try sequenceFlags(server, &conn));
     server.clients[0].?.cb_path_down = false; // macOS: SEQSTATUSERR and full recovery
     try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
     server.clients[0].?.cb_path_down = true;
 
     // §18.34.3: only op of its compound, with or without a SEQUENCE before it
-    var res = try bindConnCompound(server, &conn, sid, Nfs4.cdfc4_fore_or_both, true, &out);
+    var res = try bindConnCompound(server, &conn, sid, @backingInt(Nfs4.nfs4.ChannelDirFromClient.fore_or_both), true, &out);
     try std.testing.expectEqual(@backingInt(Nfs4.Status.not_only_op), res.status);
     try expectOp(&res.r, .bind_conn_to_session, .not_only_op);
     var c: Comp = .{};
     var a = try c.begin(server, 1);
     try a.word(@backingInt(Nfs4.Op.bind_conn_to_session));
     try a.fixed(&sid);
-    try a.word(Nfs4.cdfc4_fore_or_both);
+    try a.word(@backingInt(Nfs4.nfs4.ChannelDirFromClient.fore_or_both));
     try a.word(0);
     const ran = try c.run(server, &conn);
     try std.testing.expectEqual(@backingInt(Nfs4.Status.not_only_op), ran.status);
     try std.testing.expectEqual(@as(?*Connection, null), session.back.conn);
-    res = try bindConnCompound(server, &conn, @splat(0xee), Nfs4.cdfc4_fore_or_both, false, &out);
+    res = try bindConnCompound(server, &conn, @splat(0xee), @backingInt(Nfs4.nfs4.ChannelDirFromClient.fore_or_both), false, &out);
     try std.testing.expectEqual(@backingInt(Nfs4.Status.badsession), res.status);
     res = try bindConnCompound(server, &conn, sid, 5, false, &out);
     try std.testing.expectEqual(@backingInt(Nfs4.Status.inval), res.status);
 
-    res = try bindConnCompound(server, &conn, sid, Nfs4.cdfc4_fore_or_both, false, &out);
+    res = try bindConnCompound(server, &conn, sid, @backingInt(Nfs4.nfs4.ChannelDirFromClient.fore_or_both), false, &out);
     try std.testing.expectEqual(0, res.status);
     try expectOp(&res.r, .bind_conn_to_session, .ok);
     try std.testing.expectEqualSlices(u8, &sid, try res.r.fixed(16));
     if (Nfs4.delegations) {
-        try std.testing.expectEqual(Nfs4.cdfs4_both, try res.r.word());
+        try std.testing.expectEqual(@as(u32, @backingInt(Nfs4.nfs4.ChannelDirFromServer.both)), try res.r.word());
         try std.testing.expectEqual(@as(?*Connection, &conn), session.back.conn);
         // the slot's sequence id and the program carry over to the new connection
         try std.testing.expectEqual(9, session.back.seq);
         try std.testing.expectEqual(0x40000000, session.back.program);
     } else {
-        try std.testing.expectEqual(Nfs4.cdfs4_fore, try res.r.word());
+        try std.testing.expectEqual(@as(u32, @backingInt(Nfs4.nfs4.ChannelDirFromServer.fore)), try res.r.word());
         try std.testing.expectEqual(@as(?*Connection, null), session.back.conn);
     }
     try std.testing.expectEqual(0, try res.r.word());
@@ -1810,7 +1854,7 @@ test "a lost backchannel is CB_PATH_DOWN on SEQUENCE (not to apple.com), and BIN
     // the connection closes: the flag comes back
     server.forget(&conn);
     try std.testing.expectEqual(@as(?*Connection, null), session.back.conn);
-    try std.testing.expectEqual(Nfs4.seq4_status_cb_path_down, try sequenceFlags(server, &conn));
+    try std.testing.expectEqual(Nfs4.nfs4.seq4_status_cb_path_down, try sequenceFlags(server, &conn));
 }
 
 test "a recall that lost its connection waits for the rebind with the same CB_SEQUENCE id; without a way back it is revoked" {
@@ -1823,7 +1867,7 @@ test "a recall that lost its connection waits for the rebind with the same CB_SE
     var conn = testConn(server);
     try tmp.dir.writeFile(server.io, .{ .sub_path = "f", .data = "x" });
     const session = &server.clients[0].?.session.?;
-    session.csr_flags = Nfs4.create_session_flag_conn_back_chan;
+    session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
     // CB_RECALL with sequence id 5 is out on `conn`, delegation 3 of generation 11
     session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 3, .pending_gen = 11 };
     server.delegs[3] = .{ .fh = server.export_dir.root, .gen = 11, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
@@ -1877,7 +1921,7 @@ test "a CB_RECALL answered NFS4ERR_DELAY goes again later with the same CB_SEQUE
     var conn = testConn(server);
     try tmp.dir.writeFile(server.io, .{ .sub_path = "f", .data = "x" });
     const session = &server.clients[0].?.session.?;
-    session.csr_flags = Nfs4.create_session_flag_conn_back_chan;
+    session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
     var buf: [128]u8 = undefined;
     // CB_RECALL with sequence id 5 out: Linux mid BIND_CONN_TO_SESSION says DELAY at CB_SEQUENCE
     session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 2, .pending_gen = 11 };

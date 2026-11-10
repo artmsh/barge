@@ -328,7 +328,7 @@ pub fn encodeRecall(s: *Server, session: *Session, d: *Deleg, i: usize, w: *Xdr.
 pub fn sendRecalls(s: *Server, clientid: u64) void {
     const client = s.findClient(clientid);
     const session = if (client) |c| (if (c.session) |*session| session else null) else null;
-    const rebinds = if (client) |c| Server.statusFlags(c) & protocol.seq4_status_cb_path_down != 0 else false;
+    const rebinds = if (client) |c| Server.statusFlags(c) & protocol.nfs4.seq4_status_cb_path_down != 0 else false;
     for (&s.delegs, 0..) |*entry, i| {
         const d = &(entry.* orelse continue);
         if (d.clientid != clientid or d.state != .breaking) continue;

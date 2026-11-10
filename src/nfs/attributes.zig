@@ -3,26 +3,75 @@ const std = @import("std");
 const Export = @import("../export.zig");
 const Xdr = @import("../xdr.zig");
 const Nfs4 = @import("protocol.zig");
+const nfs4 = Nfs4.nfs4;
+pub const A = nfs4.Attr;
+const Ftype = nfs4.Ftype;
 
-pub const supported = [_]u8{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 16, 17, 18, 19, 20, 21, 22, 23, 25, 26, 27, 28, 29, 30, 31, 33, 34, 35, 36, 37, 41, 42, 43, 44, 45, 47, 52, 53, 55, 75, 77 };
-pub const words = 3; // bit 75 lives in the third word
+pub const supported = [_]u8{
+    A.supported_attrs,
+    A.type,
+    A.fh_expire_type,
+    A.change,
+    A.size,
+    A.link_support,
+    A.symlink_support,
+    A.named_attr,
+    A.fsid,
+    A.unique_handles,
+    A.lease_time,
+    A.rdattr_error,
+    A.aclsupport,
+    A.case_insensitive,
+    A.case_preserving,
+    A.chown_restricted,
+    A.filehandle,
+    A.fileid,
+    A.files_avail,
+    A.files_free,
+    A.files_total,
+    A.hidden,
+    A.homogeneous,
+    A.maxfilesize,
+    A.maxlink,
+    A.maxname,
+    A.maxread,
+    A.maxwrite,
+    A.mode,
+    A.no_trunc,
+    A.numlinks,
+    A.owner,
+    A.owner_group,
+    A.rawdev,
+    A.space_avail,
+    A.space_free,
+    A.space_total,
+    A.space_used,
+    A.time_access,
+    A.time_metadata,
+    A.time_modify,
+    A.mounted_on_fileid,
+    A.suppattr_exclcreat,
+    A.clone_blksize,
+};
+pub const words = 3; // suppattr_exclcreat (75) lives in the third word
 
-pub const access_read: u32 = 0x01;
-pub const access_lookup: u32 = 0x02;
-pub const access_modify: u32 = 0x04;
-pub const access_extend: u32 = 0x08;
-pub const access_delete: u32 = 0x10;
-pub const access_execute: u32 = 0x20;
-pub const access_all: u32 = 0x3f;
+pub const access_read: u32 = nfs4.access4_read;
+pub const access_lookup: u32 = nfs4.access4_lookup;
+pub const access_modify: u32 = nfs4.access4_modify;
+pub const access_extend: u32 = nfs4.access4_extend;
+pub const access_delete: u32 = nfs4.access4_delete;
+pub const access_execute: u32 = nfs4.access4_execute;
+/// The six RFC 8881 bits barge answers; the xattr ones (RFC 8276) it does not.
+pub const access_all: u32 = access_read | access_lookup | access_modify | access_extend | access_delete | access_execute;
 
 /// The attributes that need the filesystem's statfs, not the file's stat.
 pub fn wantsFs(b: Bitmap) bool {
-    for ([_]u8{ 21, 22, 23, 42, 43, 44, 77 }) |bit| if (b.has(bit)) return true;
+    for ([_]u8{ A.files_avail, A.files_free, A.files_total, A.space_avail, A.space_free, A.space_total, A.clone_blksize }) |bit| if (b.has(bit)) return true;
     return false;
 }
 
-/// The settable attributes barge applies: size (4), mode (33), owner
-/// (36), owner_group (37), time_access_set (48), time_modify_set (54).
+/// The settable attributes barge applies: size, mode, owner,
+/// owner_group, time_access_set and time_modify_set.
 /// OPEN and CREATE use mode and size; SETATTR all of them. Any other
 /// attribute is NFS4ERR_ATTRNOTSUPP. An owner or group that is not a
 /// number (RFC 8881 §5.9: the macOS client sends user@domain) is the
@@ -45,20 +94,20 @@ pub fn readSettable(r: *Xdr.Reader, squash: ?Export.Ids) !Settable {
     while (bit < words * 32) : (bit += 1) {
         if (!bits.has(bit)) continue;
         switch (bit) {
-            4 => out.size = try v.hyper(),
+            A.size => out.size = try v.hyper(),
             // hidden: barge answers false for every file, and the macOS client
             // sends that back in every create; false is no change, true is one
             // barge cannot make
-            25 => if (try v.word() != 0) {
+            A.hidden => if (try v.word() != 0) {
                 @import("../log.zig").log("  settable attribute hidden = true -> attrnotsupp", .{});
                 return error.AttrNotSupp;
             },
-            33 => out.mode = try v.word() & 0o7777,
-            36 => out.uid = try settableId(try v.bytes(), if (squash) |q| q.uid else null, "owner"),
-            37 => out.gid = try settableId(try v.bytes(), if (squash) |q| q.gid else null, "owner_group"),
-            48, 54 => { // settime4: SET_TO_SERVER_TIME4 0, SET_TO_CLIENT_TIME4 1 and an nfstime4
+            A.mode => out.mode = try v.word() & 0o7777,
+            A.owner => out.uid = try settableId(try v.bytes(), if (squash) |q| q.uid else null, "owner"),
+            A.owner_group => out.gid = try settableId(try v.bytes(), if (squash) |q| q.gid else null, "owner_group"),
+            A.time_access_set, A.time_modify_set => { // settime4: SET_TO_SERVER_TIME4 0, SET_TO_CLIENT_TIME4 1 and an nfstime4
                 const t: Export.SetTime = if (try v.word() == 1) .{ .at = .{ .sec = @bitCast(try v.hyper()), .nsec = try v.word() } } else .now;
-                if (bit == 48) out.atime = t else out.mtime = t;
+                if (bit == A.time_access_set) out.atime = t else out.mtime = t;
             },
             else => {
                 @import("../log.zig").log("  settable attribute {d} is not one barge sets -> attrnotsupp", .{bit});
@@ -105,7 +154,7 @@ pub const Bitmap = struct {
 /// Write-only attributes: SETATTR takes them, GETATTR never answers
 /// them (§5.6). They must be in supported_attrs all the same, or the
 /// Linux client drops them from every SETATTR it sends (touch, utimes).
-pub const write_only = [_]u8{ 48, 54 }; // time_access_set, time_modify_set
+pub const write_only = [_]u8{ A.time_access_set, A.time_modify_set };
 
 pub const supported_bitmap: Bitmap = blk: {
     var b: Bitmap = .{};
@@ -143,11 +192,11 @@ pub fn write(w: *Xdr.Writer, requested: Bitmap, fh: Export.Fh, st: Export.Stat, 
     return n;
 }
 
-/// The fattr4 of an entry READDIR lists but cannot describe: attribute
-/// 11 alone, its value the reason (RFC 8881 §18.23.3).
+/// The fattr4 of an entry READDIR lists but cannot describe: rdattr_error
+/// alone, its value the reason (RFC 8881 §18.23.3).
 pub fn writeError(w: *Xdr.Writer, status: Nfs4.Status) !void {
     var only: Bitmap = .{};
-    only.set(11);
+    only.set(A.rdattr_error);
     try only.write(w);
     var reason: [4]u8 = undefined;
     std.mem.writeInt(u32, &reason, @backingInt(status), .big);
@@ -156,67 +205,69 @@ pub fn writeError(w: *Xdr.Writer, status: Nfs4.Status) !void {
 
 pub fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export.StatFs, limits: Nfs4.Limits) !void {
     switch (bit) {
-        0 => try supported_bitmap.write(v), // supported_attrs
-        1 => try v.word(switch (st.kind) { // type: nfs_ftype4
-            .file => 1,
-            .directory => 2,
-            .symlink => 5,
-            .attrdir => 4, // NF4ATTRDIR
-            .named => 9, // NF4NAMEDATTR
-            .other => 7, // NF4SOCK, the least wrong of the rest
+        A.supported_attrs => try supported_bitmap.write(v), // supported_attrs
+        A.type => try v.word(switch (st.kind) { // type: nfs_ftype4
+            .file => @backingInt(Ftype.reg),
+            .directory => @backingInt(Ftype.dir),
+            .symlink => @backingInt(Ftype.lnk),
+            // 4 is NF4CHR, sent since 0bc5b12 under a comment that called it
+            // NF4ATTRDIR (8); kept here so this commit changes no byte on the wire
+            .attrdir => @backingInt(Ftype.chr),
+            .named => @backingInt(Ftype.namedattr),
+            .other => @backingInt(Ftype.fifo), // 7 is NF4FIFO (an old comment said NF4SOCK, 6)
         }),
-        2 => try v.word(0), // fh_expire_type: FH4_PERSISTENT
-        3 => try v.hyper(st.change()),
-        4 => try v.hyper(st.size),
-        5 => try v.word(1), // link_support
-        6 => try v.word(1), // symlink_support
-        7 => try v.word(@intFromBool(st.has_named)), // named_attr: this object has some
-        8 => { // fsid
+        A.fh_expire_type => try v.word(0), // fh_expire_type: FH4_PERSISTENT
+        A.change => try v.hyper(st.change()),
+        A.size => try v.hyper(st.size),
+        A.link_support => try v.word(1), // link_support
+        A.symlink_support => try v.word(1), // symlink_support
+        A.named_attr => try v.word(@intFromBool(st.has_named)), // named_attr: this object has some
+        A.fsid => { // fsid
             try v.hyper(0x6261_7267); // "barg"
             try v.hyper(0);
         },
-        9 => try v.word(1), // unique_handles: true, one handle per inode
-        10 => try v.word(limits.lease),
-        11 => try v.word(0), // rdattr_error: NFS4_OK, except in a READDIR entry that failed
-        13 => try v.word(0), // aclsupport: none
-        16 => try v.word(0), // case_insensitive
-        17 => try v.word(1), // case_preserving
-        18 => try v.word(1), // chown_restricted
-        19 => try v.bytes(fh.wire()), // filehandle
-        20 => try v.hyper(st.ino), // fileid
-        21 => try v.hyper(fs.files_free), // files_avail: statfs has no per-user count
-        22 => try v.hyper(fs.files_free), // files_free
-        23 => try v.hyper(fs.files_total), // files_total
-        25 => try v.word(0), // hidden
-        26 => try v.word(1), // homogeneous
-        27 => try v.hyper(1 << 63), // maxfilesize
-        28 => try v.word(65000), // maxlink: ext4's EXT4_LINK_MAX
-        29 => try v.word(255), // maxname
-        30 => try v.hyper(limits.max_response - 4096), // maxread
-        31 => try v.hyper(limits.max_request - 4096), // maxwrite
-        33 => try v.word(st.mode), // mode
-        34 => try v.word(1), // no_trunc
-        35 => try v.word(st.nlink), // numlinks
-        36 => try v.bytes(try numeric(st.uid)), // owner
-        37 => try v.bytes(try numeric(st.gid)), // owner_group
-        41 => { // rawdev
+        A.unique_handles => try v.word(1), // unique_handles: true, one handle per inode
+        A.lease_time => try v.word(limits.lease),
+        A.rdattr_error => try v.word(0), // rdattr_error: NFS4_OK, except in a READDIR entry that failed
+        A.aclsupport => try v.word(0), // aclsupport: none
+        A.case_insensitive => try v.word(0), // case_insensitive
+        A.case_preserving => try v.word(1), // case_preserving
+        A.chown_restricted => try v.word(1), // chown_restricted
+        A.filehandle => try v.bytes(fh.wire()), // filehandle
+        A.fileid => try v.hyper(st.ino), // fileid
+        A.files_avail => try v.hyper(fs.files_free), // files_avail: statfs has no per-user count
+        A.files_free => try v.hyper(fs.files_free), // files_free
+        A.files_total => try v.hyper(fs.files_total), // files_total
+        A.hidden => try v.word(0), // hidden
+        A.homogeneous => try v.word(1), // homogeneous
+        A.maxfilesize => try v.hyper(1 << 63), // maxfilesize
+        A.maxlink => try v.word(65000), // maxlink: ext4's EXT4_LINK_MAX
+        A.maxname => try v.word(255), // maxname
+        A.maxread => try v.hyper(limits.max_response - 4096), // maxread
+        A.maxwrite => try v.hyper(limits.max_request - 4096), // maxwrite
+        A.mode => try v.word(st.mode), // mode
+        A.no_trunc => try v.word(1), // no_trunc
+        A.numlinks => try v.word(st.nlink), // numlinks
+        A.owner => try v.bytes(try numeric(st.uid)), // owner
+        A.owner_group => try v.bytes(try numeric(st.gid)), // owner_group
+        A.rawdev => { // rawdev
             try v.word(0);
             try v.word(0);
         },
-        42 => try v.hyper(fs.space_avail), // space_avail
-        43 => try v.hyper(fs.space_free), // space_free
-        44 => try v.hyper(fs.space_total), // space_total
-        45 => try v.hyper(st.used), // space_used: what the object occupies
-        47 => try nfstime(v, st.atime), // time_access
-        52 => try nfstime(v, st.ctime), // time_metadata
-        53 => try nfstime(v, st.mtime), // time_modify
-        55 => try v.hyper(st.ino), // mounted_on_fileid
-        75 => { // suppattr_exclcreat: mode, which EXCLUSIVE4_1 then carries
+        A.space_avail => try v.hyper(fs.space_avail), // space_avail
+        A.space_free => try v.hyper(fs.space_free), // space_free
+        A.space_total => try v.hyper(fs.space_total), // space_total
+        A.space_used => try v.hyper(st.used), // space_used: what the object occupies
+        A.time_access => try nfstime(v, st.atime), // time_access
+        A.time_metadata => try nfstime(v, st.ctime), // time_metadata
+        A.time_modify => try nfstime(v, st.mtime), // time_modify
+        A.mounted_on_fileid => try v.hyper(st.ino), // mounted_on_fileid
+        A.suppattr_exclcreat => { // suppattr_exclcreat: mode, which EXCLUSIVE4_1 then carries
             var b: Bitmap = .{};
-            b.set(33);
+            b.set(A.mode);
             try b.write(v);
         },
-        77 => try v.word(fs.clone_blksize), // native filesystem reflink granularity
+        A.clone_blksize => try v.word(fs.clone_blksize), // native filesystem reflink granularity
         else => unreachable,
     }
 }

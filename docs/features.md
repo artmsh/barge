@@ -222,7 +222,7 @@ This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits aft
 | Access control | barge listens on every interface and ignores RPC credentials: any host that reaches the port can mount. Squash governs changes, ACCESS and OPEN. LOOKUP, READDIR, GETATTR, and READ with the anonymous stateid run with barge's root ids and no mode check. A client that skips ACCESS (barge's own clients read anonymously) can therefore read anything under the export. A session id is the clientid and a counter, and BIND_CONN_TO_SESSION checks nothing else, so any host can take a session's back channel; the client's recalls then go unanswered and are revoked (#14) |
 | Several connections per client (`nconnect`) | BIND_CONN_TO_SESSION moves the back channel to the connection that asks, even from one still open: barge keeps one back channel per session, where nfsd keeps a list |
 | Finder "Connect to Server" (`nfs://`) | Fails with -5014, since there is no mountd or rpcbind; mount with `mount_nfs -o vers=4.1,namedattr` |
-| xattrs from Linux | The RFC 8276 xattr operations answer OP_ILLEGAL; only the Mac's named attributes work |
+| xattrs from Linux | The RFC 8276 xattr operations answer NFS4ERR_NOTSUPP; only the Mac's named attributes work |
 | A full disk | WRITE answers SERVERFAULT for ENOSPC and EDQUOT, so the client reports EIO instead of "no space" |
 | Locks right after a restart | A new LOCK gets GRACE for the whole grace period, even after the client's RECLAIM_COMPLETE; OPEN is allowed at that point |
 | A Mac that reconnects | Gets no back channel on the new connection, so no further delegations until it makes a new session, and a recall for it is revoked on the spot. Telling it (CB_PATH_DOWN) would start a full recovery |
