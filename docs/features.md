@@ -151,6 +151,7 @@ This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits aft
 
 - … keep a Mac file's extended attributes (Finder tags, quarantine, provenance) in the file itself, in order to stop the `._` AppleDouble files that made the Mac slow on many small files:
   - **How it works.** A Mac mounted with `namedattr` stores them as named attributes (OPENATTR, RFC 8881 §5.3), and barge keeps those as the file's `user.*` xattrs.
+  - **The attribute directory is NF4ATTRDIR (8).** Until this was fixed, barge typed it 4 (NF4CHR). The Mac then wrote and read single attributes, but `xattr -l` listed nothing and `xattr -d` failed with "No such xattr", because it never sent READDIR or REMOVE to a directory of that type. Checked with `xattr -w/-l/-p/-d`, `ls -l@` and `cp -p` on a file and a directory against a test barge on the NAS.
   - **Why the `._` files were slow.** Every new file got one for `com.apple.provenance`, and `ls -l` opened, locked and read each one: 860 requests for 50 files.
   - **Measured at the cutover, 200 files:**
 
