@@ -30,6 +30,12 @@ delegs: [max_delegs]?Deleg = @splat(null),
 locks: [max_locks]?LockState = @splat(null),
 ranges: [max_ranges]?Range = @splat(null),
 next_gen: u32 = 1,
+/// The second half of the write verifier (§18.32.3): bumped whenever a
+/// WRITE, COPY or fsync fails, as nfsd's nfsd_reset_write_verifier does,
+/// so a client holding UNSTABLE data that may not have reached the disk
+/// sees a new verifier at COMMIT and sends it again. `boot` cannot change
+/// instead: clientids and stateids carry it.
+write_failures: std.atomic.Value(u32) = .init(0),
 next_cb_xid: u32 = 0x6200_0000,
 /// The inotify instance that watches every delegated inode.
 notify: i32 = -1,

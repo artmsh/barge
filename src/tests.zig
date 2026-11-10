@@ -1763,6 +1763,157 @@ test "record write, file sync and directory sync failures refuse OPEN without pu
     try std.testing.expectEqual(2, Hooks.sync_calls);
 }
 
+/// PUTROOTFH LOOKUP `name`, then WRITE `data` at offset 0 with `stable`
+/// (when `sid` is given) or COMMIT of the whole file: the operation's
+/// status and, when it is OK, the write verifier it returned.
+fn writeOrCommit(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, sid: ?Nfs4.Server.Stateid, stable: u32, data: []const u8) !struct { status: Nfs4.Status, verf: [8]u8 } {
+    var a = try c.begin(srv, 3);
+    try lookupPath(a, &.{name});
+    if (sid) |s| {
+        try a.word(@backingInt(Nfs4.Op.write));
+        try a.word(s.seqid);
+        try a.fixed(&s.other);
+        try a.hyper(0);
+        try a.word(stable);
+        try a.bytes(data);
+    } else {
+        try a.word(@backingInt(Nfs4.Op.commit));
+        try a.hyper(0);
+        try a.word(0);
+    }
+    var res = try c.run(srv, conn);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .lookup, .ok);
+    _ = try res.r.word(); // WRITE or COMMIT
+    const status: Nfs4.Status = @fromBackingInt(try res.r.word());
+    var verf: [8]u8 = @splat(0);
+    if (status == .ok) {
+        if (sid != null) _ = try res.r.fixed(4 + 4); // count, committed
+        @memcpy(&verf, try res.r.fixed(8));
+    }
+    return .{ .status = status, .verf = verf };
+}
+
+test "a full disk, a quota and a failed sync reach the client as NOSPC, DQUOT, FBIG or IO, and move the write verifier (#15)" {
+    const Hooks = struct {
+        var write_err: ?Io.File.WritePositionalError = null;
+        var sync_err: ?Io.File.SyncError = null;
+        fn write(userdata: ?*anyopaque, file: Io.File, header: []const u8, data: []const []const u8, splat: usize, offset: u64) Io.File.WritePositionalError!usize {
+            if (write_err) |e| return e;
+            return std.testing.io.vtable.fileWritePositional(userdata, file, header, data, splat, offset);
+        }
+        fn sync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+            if (sync_err) |e| return e;
+            return std.testing.io.vtable.fileSync(userdata, file);
+        }
+    };
+    // one errno, whichever name it arrives under: barge's own (Export.check) or std's
+    const fsStatus = @import("nfs/compound.zig").fsStatus;
+    try std.testing.expectError(error.InputOutput, Export.check(.IO));
+    try std.testing.expectError(error.NoSpace, Export.check(.NOSPC));
+    const Case = struct { err: anyerror, status: Nfs4.Status };
+    for ([_]Case{
+        .{ .err = error.NoSpace, .status = .nospc },
+        .{ .err = error.NoSpaceLeft, .status = .nospc },
+        .{ .err = error.Quota, .status = .dquot },
+        .{ .err = error.DiskQuota, .status = .dquot },
+        .{ .err = error.FileTooBig, .status = .fbig },
+        .{ .err = error.InputOutput, .status = .io },
+        .{ .err = error.AccessDenied, .status = .access },
+    }) |case| try std.testing.expectEqual(case.status, fsStatus(case.err));
+
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "data" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src", .data = "source bytes" });
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, @splat(0xab), 16);
+    var vtable = std.testing.io.vtable.*;
+    vtable.fileWritePositional = Hooks.write;
+    vtable.fileSync = Hooks.sync;
+    server.io.vtable = &vtable;
+    defer {
+        Hooks.write_err = null;
+        Hooks.sync_err = null;
+    }
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const opened = try openAs(&c, server, &conn, "o", "f", 3, null);
+    try std.testing.expectEqual(0, opened.status);
+    const sid = opened.sid;
+    const clientid = server.clients[0].?.clientid;
+
+    // an UNSTABLE write and its COMMIT agree on the verifier
+    const first = try writeOrCommit(&c, server, &conn, "f", sid, 0, "xy");
+    try std.testing.expectEqual(Nfs4.Status.ok, first.status);
+    var verf = first.verf;
+    try std.testing.expectEqualSlices(u8, &verf, &(try writeOrCommit(&c, server, &conn, "f", null, 0, "")).verf);
+
+    // each write failure is its own status, and each moves the verifier on
+    const WriteCase = struct { err: Io.File.WritePositionalError, status: Nfs4.Status };
+    for ([_]WriteCase{
+        .{ .err = error.NoSpaceLeft, .status = .nospc },
+        .{ .err = error.DiskQuota, .status = .dquot },
+        .{ .err = error.FileTooBig, .status = .fbig },
+        .{ .err = error.InputOutput, .status = .io },
+    }) |case| {
+        Hooks.write_err = case.err;
+        try std.testing.expectEqual(case.status, (try writeOrCommit(&c, server, &conn, "f", sid, 0, "xy")).status);
+        Hooks.write_err = null;
+        const after = try writeOrCommit(&c, server, &conn, "f", null, 0, "");
+        try std.testing.expectEqual(Nfs4.Status.ok, after.status);
+        try std.testing.expect(!std.mem.eql(u8, &verf, &after.verf));
+        verf = after.verf;
+    }
+
+    // a sync that fails: a FILE_SYNC write and a COMMIT both say so, never OK
+    Hooks.sync_err = error.InputOutput;
+    try std.testing.expectEqual(Nfs4.Status.io, (try writeOrCommit(&c, server, &conn, "f", sid, 2, "xy")).status);
+    Hooks.sync_err = error.NoSpaceLeft;
+    try std.testing.expectEqual(Nfs4.Status.nospc, (try writeOrCommit(&c, server, &conn, "f", null, 0, "")).status);
+    Hooks.sync_err = null;
+    const synced = try writeOrCommit(&c, server, &conn, "f", null, 0, "");
+    try std.testing.expectEqual(Nfs4.Status.ok, synced.status);
+    try std.testing.expect(!std.mem.eql(u8, &verf, &synced.verf));
+    // the verifier is quiet when nothing fails, and the boot half has not moved
+    try std.testing.expectEqualSlices(u8, &synced.verf, &(try writeOrCommit(&c, server, &conn, "f", null, 0, "")).verf);
+    try std.testing.expectEqualSlices(u8, verf[0..4], synced.verf[0..4]);
+
+    // the client's state outlived all of it: same clientid, the same open writes
+    try std.testing.expectEqual(clientid, server.clients[0].?.clientid);
+    const last = try writeOrCommit(&c, server, &conn, "f", sid, 2, "ok");
+    try std.testing.expectEqual(Nfs4.Status.ok, last.status);
+    try std.testing.expectEqualSlices(u8, &synced.verf, &last.verf);
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("okta", try tmp.dir.readFile(std.testing.io, "f", &buf));
+
+    // COPY into the file on a full disk: the macOS stand-in for
+    // copy_file_range writes through Io (Linux's copy goes round it)
+    if (@import("builtin").os.tag != .linux) {
+        Hooks.write_err = error.NoSpaceLeft;
+        var a = try c.begin(server, 6);
+        std.mem.writeInt(u32, c.args[8..12], 2, .big); // COPY is minor version 2
+        try lookupPath(a, &.{"src"});
+        try a.word(@backingInt(Nfs4.Op.savefh));
+        try lookupPath(a, &.{"f"});
+        try a.word(@backingInt(Nfs4.Op.copy));
+        try a.word(0); // source: the anonymous stateid
+        try a.fixed(&@as([12]u8, @splat(0)));
+        try a.word(sid.seqid);
+        try a.fixed(&sid.other);
+        for ([_]u64{ 0, 0, 0 }) |v| try a.hyper(v); // offsets, count 0: all of it
+        for ([_]u32{ 1, 1, 0 }) |v| try a.word(v); // consecutive, synchronous, no source server
+        var res = try c.run(server, &conn);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.nospc), res.status);
+        for ([_]Nfs4.Op{ .putrootfh, .lookup, .savefh, .putrootfh, .lookup }) |op| try expectOp(&res.r, op, .ok);
+        try expectOp(&res.r, .copy, .nospc);
+        Hooks.write_err = null;
+        try std.testing.expect(!std.mem.eql(u8, &synced.verf, &(try writeOrCommit(&c, server, &conn, "f", null, 0, "")).verf));
+    }
+}
+
 test "grace purge revokes incomplete reclaimed state and session while preserving completed owners" {
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);

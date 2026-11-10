@@ -201,6 +201,7 @@ pub fn check(errno: std.posix.E) !void {
         .INVAL => error.Invalid,
         .BUSY => error.Busy,
         .FBIG => error.FileTooBig,
+        .IO => error.InputOutput,
         else => |other| std.posix.unexpectedErrno(other),
     };
 }
