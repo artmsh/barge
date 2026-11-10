@@ -85,6 +85,9 @@ separated by commas with no spaces (the init script passes it as one argument). 
 that reaches 2049 may connect and the log's first lines say so. List each host by its static lease, not
 `192.168.88.0/24`, which still holds IoT devices. A change takes effect at the next service restart;
 peers that are refused appear in the log as `not in CLIENTS, closed`.
+The init script reads `/etc/conf.d/barge` itself. `/etc/init.d/barge` links into the current
+release, and openrc-run resolves that link before looking for `conf.d` beside the script, so until
+2026-11-11 the file was never read and every setting was its default.
 
 With one squash identity (501:1000), a client reaches what group 1000 (share) may: `private` and
 `backups` were moved to group 1000 with `g+rwX` on 2026-11-08/09 (old modes and owners in

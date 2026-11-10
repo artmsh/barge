@@ -2,6 +2,13 @@
 # barge as the NAS's NFSv4.1/4.2 server. Install: nas/openrc/install.sh.
 # Cutover (stop kernel nfsd, take 2049) is manual: see nas/openrc/README.md.
 description="barge NFSv4.1/4.2 server"
+# /etc/init.d/barge links into the current release, and openrc-run resolves that
+# link before it looks for conf.d next to the script (openrc-run.c, openrc-run.sh:
+# ${RC_SERVICE%/*}/../conf.d), so it never reads /etc/conf.d/barge. Read it here.
+# BARGE_CONF is for tests; OpenRC passes no environment.
+_conf=${BARGE_CONF:-/etc/conf.d/barge}
+[ -r "$_conf" ] && . "$_conf"
+unset _conf
 : ${BARGE_PORT:=2049}
 : ${BARGE_DIR:=/mnt/HD/HD_a2}
 : ${BARGE_WORKERS:=4}
