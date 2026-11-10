@@ -8,7 +8,7 @@ const Connection = @import("transport.zig").Connection;
 
 // ---------------------------------------------------------------------------
 // Tests. The repository's tests from Parts 3-6 and their exercises, carried
-// onto the Part 13 code. The ones about path handles, statfs attributes and
+// onto the Part 13 code, then the production work's (issues #2-#9). The ones about path handles, statfs attributes and
 // an open's own descriptor are gone with the designs they tested: Part 10
 // made handles the kernel's, and an OPEN no longer holds a file.
 

@@ -16,9 +16,10 @@ state_dir: Io.Dir = .cwd(),
 boot: u64,
 io: Io,
 export_dir: Export,
-/// Writes (OPEN with create, WRITE, COPY) are refused unless this is on,
-/// set by the last positional argument. Default off: barge is a
-/// read-only server until a run asks for writes.
+/// Every change (OPEN for write or create, WRITE, COMMIT, COPY, CREATE,
+/// REMOVE, RENAME, LINK, SETATTR, ALLOCATE, CLONE, named-attribute writes)
+/// is refused unless this is on, set by WRITABLE, the sixth positional
+/// argument. Default off: barge is a read-only server until a run asks for writes.
 writable: bool = false,
 /// Disable delegation grants for controlled recovery tests or clients with broken recovery.
 delegations_enabled: bool = true,

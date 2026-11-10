@@ -82,7 +82,8 @@ pub fn startsCompound(op: Op) bool {
 }
 
 /// The operations that change the client, session or open state run
-/// one at a time; the rest only read the export, and run together.
+/// one at a time; the rest run together, writes to the export included,
+/// and take the lock briefly where they touch state.
 pub fn changesState(op: Op) bool {
     return switch (op) {
         .exchange_id, .create_session, .destroy_session, .destroy_clientid, .open, .close, .delegreturn => true,
