@@ -12,6 +12,7 @@ const Status = protocol.Status;
 const reply_cache_bytes = protocol.reply_cache_bytes;
 const Trailer = protocol.Trailer;
 const Sequenced = Server.Sequenced;
+const files = @import("files.zig");
 
 pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !?Trailer {
     var r: Xdr.Reader = .{ .buf = call.args };
@@ -269,6 +270,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
                 .symlink => return result(w, op, .symlink),
                 else => return result(w, op, .notdir),
             }
+            if (files.refuses(s, op, dir, dst, 1)) return result(w, op, .access); // #14: search on the directory
             const child = s.export_dir.child(dir, name) catch |err| {
                 const st: Status = switch (err) {
                     error.NameTooLong => .nametoolong,
@@ -287,6 +289,9 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         },
         .lookupp => {
             const fh = current.* orelse return result(w, op, .nofilehandle);
+            // #14: ".." is looked up in this directory, so it must be searchable (nfsd_lookup)
+            const here = s.export_dir.stat(s.io, fh) catch |err| return result(w, op, fsStatus(err));
+            if (here.kind == .directory and files.refuses(s, op, fh, here, 1)) return result(w, op, .access);
             const parent = s.export_dir.parent(fh) catch |err| {
                 log("  LOOKUPP from \"{s}\" -> {t}", .{ fh.label(), err });
                 return result(w, op, if (err == error.NotDir) .notdir else if (err == error.Stale) .stale else .noent);

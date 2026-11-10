@@ -68,6 +68,12 @@ For an intentional return to kernel nfsd, stop barge before taking port 2049.
 Clients mount paths below the export, at NFSv4.1 or 4.2:
 `192.168.88.22:/books /mnt/books nfs vers=4.2,...` (no rpcbind/mountd needed).
 
+Which hosts may connect is `BARGE_CLIENTS` in `/etc/conf.d/barge`: IPv4 addresses or CIDR networks,
+separated by commas with no spaces (the init script passes it as one argument). Unset or `0`, every host
+that reaches 2049 may connect and the log's first lines say so. List each host by its static lease, not
+`192.168.88.0/24`, which still holds IoT devices. A change takes effect at the next service restart;
+peers that are refused appear in the log as `not in CLIENTS, closed`.
+
 With one squash identity (501:1000), a client reaches what group 1000 (share) may: `private` and
 `backups` were moved to group 1000 with `g+rwX` on 2026-11-08/09 (old modes and owners in
 `/root/private-modes-2026-11-08.txt` and `/root/backups-modes-2026-11-09.txt.gz`).

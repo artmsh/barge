@@ -118,10 +118,22 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
     };
 }
 
+/// #14: a file's named attributes are as readable as the file. statFh
+/// gives the attribute directory and each attribute the file's read bits
+/// (the directory searchable where readable), so LOOKUP, READDIR and READ
+/// on them all come down to whether the squashed client may read the file.
+fn readable(s: *Server, op: Op, fh: Export.Fh) Status {
+    const base = s.export_dir.baseOf(fh);
+    const st = s.export_dir.stat(s.io, base) catch |err| return fsStatus(err);
+    return if (@import("files.zig").refuses(s, op, base, st, 4)) .access else .ok;
+}
+
 fn lookup(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) !Status {
     const name = try r.bytes();
     const dir = current.*.?;
     if (dir.named() != .dir) return result(w, .lookup, .notdir);
+    const may = readable(s, .lookup, dir);
+    if (may != .ok) return result(w, .lookup, may);
     const fh = s.export_dir.attrFile(dir, name) catch |err| return result(w, .lookup, fsStatus(err));
     _ = s.export_dir.xattrSize(s.export_dir.baseOf(dir), name) catch |err| {
         log("  LOOKUP named \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), attrStatus(err) });
@@ -140,6 +152,8 @@ fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh) !Status {
     const requested = try Attrs.readBitmap(r);
     if (dir.named() != .dir) return result(w, .readdir, .notdir);
     if (cookie == 1 or cookie == 2) return result(w, .readdir, .bad_cookie);
+    const may = readable(s, .readdir, dir);
+    if (may != .ok) return result(w, .readdir, may);
     var buf: [Export.xattr_max]u8 = undefined;
     const names = s.export_dir.xattrList(s.export_dir.baseOf(dir), &buf) catch |err| return result(w, .readdir, attrStatus(err));
     const start = w.pos;
@@ -202,6 +216,8 @@ fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenc
     const sid = resolve(given, seq) orelse return result(w, .read, .bad_stateid);
     const check = ioCheck(s, sid, fh, seq.clientid, false);
     if (check != .ok) return result(w, .read, check);
+    const may = readable(s, .read, fh);
+    if (may != .ok) return result(w, .read, may);
     var buf: [Export.xattr_max]u8 = undefined;
     const len = s.export_dir.xattrGet(s.export_dir.baseOf(fh), fh.attrName(), &buf) catch |err| return result(w, .read, attrStatus(err));
     const from: usize = @intCast(@min(offset, len));
