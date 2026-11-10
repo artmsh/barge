@@ -67,8 +67,8 @@ pub const Op = enum(u32) {
     want_delegation = 56,
     destroy_clientid = 57,
     reclaim_complete = 58,
-    // NFSv4.2 (RFC 7862 §15): unsupported operations are named
-    // so a minor-version-2 compound gets NFS4ERR_NOTSUPP, not OP_ILLEGAL.
+    // NFSv4.2 (RFC 7862 §15): every operation is named, so one barge does not
+    // implement gets NFS4ERR_NOTSUPP in a minor-version-2 compound, not OP_ILLEGAL.
     allocate = 59,
     copy = 60,
     copy_notify = 61,
@@ -149,11 +149,26 @@ pub const Status = enum(u32) {
     too_many_ops = 10070,
     clientid_busy = 10074,
     seq_false_retry = 10076,
+    not_only_op = 10081,
     wrong_type = 10083,
 };
 
 pub const exchgid_flag_use_non_pnfs: u32 = 0x0001_0000;
 pub const create_session_flag_conn_back_chan: u32 = 0x0000_0002;
+/// sr_status_flags (§18.46.3): the client has no backchannel left, and
+/// the client must reclaim after a restart.
+pub const seq4_status_cb_path_down: u32 = 0x0000_0001;
+pub const seq4_status_restart_reclaim_needed: u32 = 0x0000_0100;
+/// BIND_CONN_TO_SESSION's directions (§18.34.1): what the client asks
+/// for (FORE 1, BACK 2, FORE_OR_BOTH 3, BACK_OR_BOTH 7) and what the
+/// server answers (FORE 1, BACK 2, BOTH 3).
+pub const cdfc4_fore: u32 = 0x1;
+pub const cdfc4_back: u32 = 0x2;
+pub const cdfc4_fore_or_both: u32 = 0x3;
+pub const cdfc4_back_or_both: u32 = 0x7;
+pub const cdfs4_fore: u32 = 0x1;
+pub const cdfs4_back: u32 = 0x2;
+pub const cdfs4_both: u32 = 0x3;
 /// The callback program's version, and the two callback operations barge sends (§20).
 pub const cb_version = 1;
 pub const cb_recall: u32 = 4;

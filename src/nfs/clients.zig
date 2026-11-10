@@ -209,6 +209,8 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
         if (client.recorded) log("    the last instance recorded this owner: it may reclaim", .{});
         log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
     }
+    client.cb_path_down = !std.mem.eql(u8, domain, "apple.com");
+    if (!client.cb_path_down) log("    apple.com: a lost backchannel is not announced to it", .{});
     const clientid = client.clientid;
 
     _ = try result(w, .exchange_id, .ok);
@@ -288,9 +290,11 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
     std.mem.writeInt(u64, sessionid[0..8], clientid, .big);
     std.mem.writeInt(u64, sessionid[8..16], seq, .big);
     client.session = .{ .minor = minor, .id = sessionid, .clientid = clientid, .granted = granted, .csr_flags = sessionFlags(flags), .back_attrs = backGranted(back) };
+    // the program stays with the session for a BIND_CONN_TO_SESSION to use
+    client.session.?.back = .{ .program = cb_program };
     if (sessionFlags(flags) & create_session_flag_conn_back_chan != 0) {
         // §18.36.3: this connection is now also the session's backchannel
-        client.session.?.back = .{ .conn = conn, .program = cb_program };
+        client.session.?.back.conn = conn;
         log("    backchannel: this connection, program 0x{x}, 1 slot", .{cb_program});
     }
     client.create_seq = seq + 1;
@@ -309,11 +313,73 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
     return .ok;
 }
 
-/// The flags CREATE_SESSION answers: never PERSIST, since nothing is
-/// on disk; CONN_BACK_CHAN if the client asked and barge can use it.
+/// The flags CREATE_SESSION answers: never PERSIST, since the slot reply
+/// cache is not kept on disk; CONN_BACK_CHAN if the client asked and barge can use it.
 pub fn sessionFlags(asked: u32) u32 {
     const back = if (delegations) create_session_flag_conn_back_chan else 0;
     return asked & back;
+}
+
+/// SEQUENCE's sr_status_flags (§18.46.3). RESTART_RECLAIM_NEEDED until
+/// the client's global RECLAIM_COMPLETE after a restart. CB_PATH_DOWN
+/// while a session that asked for a backchannel has none, because its
+/// connection closed: the client then binds a new one with
+/// BIND_CONN_TO_SESSION (Linux, nfs41_handle_cb_path_down). Never to a
+/// client that cannot (`cb_path_down`).
+pub fn statusFlags(client: *const Client) u32 {
+    var flags: u32 = 0;
+    if (client.recorded and !client.reclaimed) flags |= protocol.seq4_status_restart_reclaim_needed;
+    if (client.session) |session| {
+        const asked = session.csr_flags & create_session_flag_conn_back_chan != 0;
+        if (asked and session.back.conn == null and client.cb_path_down) flags |= protocol.seq4_status_cb_path_down;
+    }
+    return flags;
+}
+
+/// BIND_CONN_TO_SESSION (§18.34): the connection this request came on
+/// joins the session's fore channel, its backchannel, or both. A client
+/// whose connection broke binds the new one this way after SEQUENCE
+/// says its backchannel is down; the recalls held for it go out then.
+/// It must be the compound's only operation (§18.34.3), and it needs no
+/// SEQUENCE. Any connection already carries the fore channel (SP4_NONE),
+/// so only the backchannel changes. Called under the lock.
+pub fn bindConn(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, only: bool) !Status {
+    const sessionid = try r.fixed(16);
+    const dir = try r.word();
+    _ = try r.boolean(); // bctsa_use_conn_in_rdma_mode: barge has TCP only
+    if (!only) {
+        log("  BIND_CONN_TO_SESSION with other operations -> not_only_op", .{});
+        return result(w, .bind_conn_to_session, .not_only_op);
+    }
+    const client = s.findSession(sessionid) orelse {
+        log("  BIND_CONN_TO_SESSION for session {x}, which no client has -> badsession", .{sessionid[0..4]});
+        return result(w, .bind_conn_to_session, .badsession);
+    };
+    const session = &client.session.?;
+    // what this connection becomes: the fore channel always; the
+    // backchannel when asked for and barge can call back (Linux)
+    const answer: u32 = switch (dir) {
+        protocol.cdfc4_fore => protocol.cdfs4_fore,
+        protocol.cdfc4_fore_or_both => if (delegations) protocol.cdfs4_both else protocol.cdfs4_fore,
+        protocol.cdfc4_back => if (delegations) protocol.cdfs4_back else return result(w, .bind_conn_to_session, .inval),
+        protocol.cdfc4_back_or_both => if (delegations) protocol.cdfs4_both else return result(w, .bind_conn_to_session, .inval),
+        else => return result(w, .bind_conn_to_session, .inval),
+    };
+    if (answer & protocol.cdfs4_back != 0 and session.back.conn != conn) {
+        if (session.back.conn != null) s.loseBackchannel(session);
+        session.back.conn = conn;
+        log("  BIND_CONN_TO_SESSION {x} of clientid {x}: this connection is the backchannel now, program 0x{x}, seq {d}", .{ sessionid[0..4], client.clientid, session.back.program, session.back.seq });
+        // Not yet: Linux answers any callback NFS4ERR_DELAY until it has
+        // this reply (its callback slot table drains while BIND_CONN is out).
+        s.recallLater(&session.back, 20);
+    } else {
+        log("  BIND_CONN_TO_SESSION {x} of clientid {x}, direction {d} -> {d}", .{ sessionid[0..4], client.clientid, dir, answer });
+    }
+    _ = try result(w, .bind_conn_to_session, .ok);
+    try w.fixed(sessionid);
+    try w.word(answer);
+    try w.word(0); // bctsr_use_conn_in_rdma_mode: false
+    return .ok;
 }
 
 /// One callback at a time, so one backchannel slot (§18.36.3).
@@ -398,8 +464,7 @@ pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, p
     try w.word(slotid);
     try w.word(granted.maxrequests - 1);
     try w.word(granted.maxrequests - 1);
-    // RFC 8881 §18.46.3: keep reporting restart recovery until global completion.
-    try w.word(if (client.recorded and !client.reclaimed) 0x100 else 0); // RESTART_RECLAIM_NEEDED
+    try w.word(statusFlags(client));
     seq.seq_end = w.pos;
     return .ok;
 }

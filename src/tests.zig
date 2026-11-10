@@ -8,7 +8,7 @@ const Connection = @import("transport.zig").Connection;
 
 // ---------------------------------------------------------------------------
 // Tests. The repository's tests from Parts 3-6 and their exercises, carried
-// onto the Part 13 code. The ones about path handles, statfs attributes and
+// onto the Part 13 code, then the production work's (issues #2-#9). The ones about path handles, statfs attributes and
 // an open's own descriptor are gone with the designs they tested: Part 10
 // made handles the kernel's, and an OPEN no longer holds a file.
 
@@ -1604,4 +1604,201 @@ test "grace purge revokes incomplete reclaimed state and session while preservin
     try std.testing.expect(!server.hasRecord("a"));
     try std.testing.expect(server.hasRecord("b"));
     try std.testing.expect(server.clients[1] != null);
+}
+
+/// BIND_CONN_TO_SESSION for the test session, alone or followed by
+/// PUTROOTFH; returns the compound's status and the reader after it.
+fn bindConnCompound(server: *Nfs4.Server, conn: *Connection, sid: [16]u8, dir: u32, also: bool, out: []u8) !struct { status: u32, r: Xdr.Reader } {
+    var args_buf: [128]u8 = undefined;
+    var a: Xdr.Writer = .{ .buf = &args_buf };
+    try a.bytes("bind");
+    try a.word(1);
+    try a.word(if (also) 2 else 1);
+    try a.word(@backingInt(Nfs4.Op.bind_conn_to_session));
+    try a.fixed(&sid);
+    try a.word(dir);
+    try a.word(0); // no RDMA
+    if (also) try a.word(@backingInt(Nfs4.Op.putrootfh));
+    var w: Xdr.Writer = .{ .buf = out };
+    _ = try server.compound(testCall(a.written()), &w, conn);
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    const status = try r.word();
+    _ = try r.bytes();
+    _ = try r.word();
+    return .{ .status = status, .r = r };
+}
+
+/// SEQUENCE's sr_status_flags for the test session.
+fn sequenceFlags(server: *Nfs4.Server, conn: *Connection) !u32 {
+    var c: Comp = .{};
+    _ = try c.begin(server, 0);
+    var w: Xdr.Writer = .{ .buf = &c.out };
+    _ = try server.compound(testCall(c.a.written()), &w, conn);
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    _ = try r.word();
+    _ = try r.bytes();
+    _ = try r.word();
+    try std.testing.expectEqual(@backingInt(Nfs4.Op.sequence), try r.word());
+    try std.testing.expectEqual(0, try r.word());
+    _ = try r.fixed(16 + 4 * 4);
+    return r.word();
+}
+
+test "a lost backchannel is CB_PATH_DOWN on SEQUENCE (not to apple.com), and BIND_CONN_TO_SESSION alone binds this connection" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    const sid: [16]u8 = @splat(0xcd);
+    testSession(server, sid, 16);
+    var conn = testConn(server);
+    var out: [512]u8 = undefined;
+    // a session made without CONN_BACK_CHAN never asked for one
+    try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
+    const session = &server.clients[0].?.session.?;
+    session.csr_flags = Nfs4.create_session_flag_conn_back_chan;
+    session.back = .{ .program = 0x40000000, .seq = 9 };
+    try std.testing.expectEqual(Nfs4.seq4_status_cb_path_down, try sequenceFlags(server, &conn));
+    server.clients[0].?.cb_path_down = false; // macOS: SEQSTATUSERR and full recovery
+    try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
+    server.clients[0].?.cb_path_down = true;
+
+    // §18.34.3: only op of its compound, with or without a SEQUENCE before it
+    var res = try bindConnCompound(server, &conn, sid, Nfs4.cdfc4_fore_or_both, true, &out);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.not_only_op), res.status);
+    try expectOp(&res.r, .bind_conn_to_session, .not_only_op);
+    var c: Comp = .{};
+    var a = try c.begin(server, 1);
+    try a.word(@backingInt(Nfs4.Op.bind_conn_to_session));
+    try a.fixed(&sid);
+    try a.word(Nfs4.cdfc4_fore_or_both);
+    try a.word(0);
+    const ran = try c.run(server, &conn);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.not_only_op), ran.status);
+    try std.testing.expectEqual(@as(?*Connection, null), session.back.conn);
+    res = try bindConnCompound(server, &conn, @splat(0xee), Nfs4.cdfc4_fore_or_both, false, &out);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.badsession), res.status);
+    res = try bindConnCompound(server, &conn, sid, 5, false, &out);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.inval), res.status);
+
+    res = try bindConnCompound(server, &conn, sid, Nfs4.cdfc4_fore_or_both, false, &out);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .bind_conn_to_session, .ok);
+    try std.testing.expectEqualSlices(u8, &sid, try res.r.fixed(16));
+    if (Nfs4.delegations) {
+        try std.testing.expectEqual(Nfs4.cdfs4_both, try res.r.word());
+        try std.testing.expectEqual(@as(?*Connection, &conn), session.back.conn);
+        // the slot's sequence id and the program carry over to the new connection
+        try std.testing.expectEqual(9, session.back.seq);
+        try std.testing.expectEqual(0x40000000, session.back.program);
+    } else {
+        try std.testing.expectEqual(Nfs4.cdfs4_fore, try res.r.word());
+        try std.testing.expectEqual(@as(?*Connection, null), session.back.conn);
+    }
+    try std.testing.expectEqual(0, try res.r.word());
+    if (Nfs4.delegations) try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
+    // the connection closes: the flag comes back
+    server.forget(&conn);
+    try std.testing.expectEqual(@as(?*Connection, null), session.back.conn);
+    try std.testing.expectEqual(Nfs4.seq4_status_cb_path_down, try sequenceFlags(server, &conn));
+}
+
+test "a recall that lost its connection waits for the rebind with the same CB_SEQUENCE id; without a way back it is revoked" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    testSession(server, @splat(0xcd), 16);
+    var conn = testConn(server);
+    try tmp.dir.writeFile(server.io, .{ .sub_path = "f", .data = "x" });
+    const session = &server.clients[0].?.session.?;
+    session.csr_flags = Nfs4.create_session_flag_conn_back_chan;
+    // CB_RECALL with sequence id 5 is out on `conn`, delegation 3 of generation 11
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 3, .pending_gen = 11 };
+    server.delegs[3] = .{ .fh = server.export_dir.root, .gen = 11, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
+    server.forget(&conn);
+    try std.testing.expectEqual(.breaking, server.delegs[3].?.state);
+    try std.testing.expectEqual(4, session.back.seq); // callRecall adds one: 5 again
+    try std.testing.expect(!session.back.busy);
+    try std.testing.expectEqual(@as(?usize, null), session.back.pending);
+    // CB_PATH_DOWN is out, so the recall waits for BIND_CONN_TO_SESSION
+    server.sendRecalls(1);
+    try std.testing.expect(server.delegs[3] != null);
+    try std.testing.expectEqual(.breaking, server.delegs[3].?.state);
+    // a client that cannot rebind has no way to be asked: revoked (§10.4.5)
+    server.clients[0].?.cb_path_down = false;
+    server.sendRecalls(1);
+    try std.testing.expectEqual(@as(?Nfs4.Server.Deleg, null), server.delegs[3]);
+    // a pending slot reused by another delegation is not touched
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 3, .pending_gen = 11 };
+    server.delegs[3] = .{ .fh = server.export_dir.root, .gen = 12, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
+    server.forget(&conn);
+    try std.testing.expectEqual(.recalled, server.delegs[3].?.state);
+    try std.testing.expectEqual(5, session.back.seq);
+    server.freeDeleg(3);
+}
+
+/// The client's reply to a CB_COMPOUND whose CB_SEQUENCE got `seq_status`
+/// and whose compound status is `status`.
+fn callbackReplyRecord(buf: []u8, status: Nfs4.Status, seq_status: Nfs4.Status) ![]const u8 {
+    var w: Xdr.Writer = .{ .buf = buf };
+    try w.word(0x62000001); // xid
+    try w.word(1); // REPLY
+    try w.word(0); // MSG_ACCEPTED
+    try w.word(0); // verifier AUTH_NONE
+    try w.word(0);
+    try w.word(0); // SUCCESS
+    try w.word(@backingInt(status));
+    try w.bytes("");
+    try w.word(1);
+    try w.word(Nfs4.cb_sequence);
+    try w.word(@backingInt(seq_status));
+    return w.written();
+}
+
+test "a CB_RECALL answered NFS4ERR_DELAY goes again later with the same CB_SEQUENCE id; a recognised retry keeps the slot's id" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    testSession(server, @splat(0xcd), 16);
+    var conn = testConn(server);
+    try tmp.dir.writeFile(server.io, .{ .sub_path = "f", .data = "x" });
+    const session = &server.clients[0].?.session.?;
+    session.csr_flags = Nfs4.create_session_flag_conn_back_chan;
+    var buf: [128]u8 = undefined;
+    // CB_RECALL with sequence id 5 out: Linux mid BIND_CONN_TO_SESSION says DELAY at CB_SEQUENCE
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 2, .pending_gen = 11 };
+    server.delegs[2] = .{ .fh = server.export_dir.root, .gen = 11, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
+    server.callbackReply(&conn, try callbackReplyRecord(&buf, .delay, .delay));
+    try std.testing.expectEqual(.breaking, server.delegs[2].?.state);
+    try std.testing.expectEqual(4, session.back.seq);
+    try std.testing.expect(!session.back.busy);
+    try std.testing.expectEqual(100, session.back.backoff);
+    try std.testing.expect(session.back.not_before > 0);
+    // not before its time: recallsDue leaves it and says when
+    try std.testing.expectEqual(session.back.not_before, server.recallsDue());
+    // a second DELAY doubles the wait
+    session.back.busy = true;
+    session.back.seq = 5;
+    session.back.pending = 2;
+    server.delegs[2].?.state = .recalled;
+    server.callbackReply(&conn, try callbackReplyRecord(&buf, .delay, .delay));
+    try std.testing.expectEqual(200, session.back.backoff);
+    // the client had it already: the slot moved, the recall is not sent again
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 2, .pending_gen = 11, .backoff = 200 };
+    server.delegs[2].?.state = .recalled;
+    server.callbackReply(&conn, try callbackReplyRecord(&buf, .retry_uncached_rep, .retry_uncached_rep));
+    try std.testing.expectEqual(5, session.back.seq);
+    try std.testing.expectEqual(.recalled, server.delegs[2].?.state);
+    try std.testing.expectEqual(0, session.back.backoff);
+    // CB_SEQUENCE fine, CB_RECALL DELAY: the slot moved, the recall waits
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 6, .busy = true, .pending = 2, .pending_gen = 11 };
+    server.callbackReply(&conn, try callbackReplyRecord(&buf, .delay, .ok));
+    try std.testing.expectEqual(6, session.back.seq);
+    try std.testing.expectEqual(.breaking, server.delegs[2].?.state);
+    server.freeDeleg(2);
 }

@@ -79,6 +79,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         server.export_dir.groups_len = if (std.os.linux.errno(n) == .SUCCESS) @intCast(n) else 0;
     }
     if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC));
+    if (Nfs4.delegations) server.wake = @intCast(std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK));
     const pool = try Pool.init(server, if (buffers == 0) workers else buffers);
     const recorded = try denyRecorded(io);
     server.deny_grace = recorded != null;
