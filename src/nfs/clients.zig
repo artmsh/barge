@@ -66,8 +66,8 @@ pub fn dropOpens(s: *Server, clientid: u64) u32 {
 
 pub fn countOpens(s: *Server, clientid: u64) u32 {
     var n: u32 = 0;
-    for (s.opens) |o| {
-        if (o) |held| n += @intFromBool(held.clientid == clientid);
+    for (&s.opens) |*o| {
+        if (o.*) |held| n += @intFromBool(held.clientid == clientid);
     }
     return n;
 }
@@ -135,7 +135,7 @@ pub fn freeRecord(s: *Server) ?*?Client {
     var best_opens: u32 = 0;
     var best_idle: i64 = 0;
     for (&s.clients, 0..) |*entry, i| {
-        const c = entry.* orelse return entry; // a free record
+        const c = &(entry.* orelse return entry); // a free record
         const idle = t - c.renewed;
         if (!c.courtesy and idle <= s.limits.lease) continue;
         const opens = s.countOpens(c.clientid);
@@ -334,7 +334,7 @@ pub fn sessionFlags(asked: u32) u32 {
 pub fn statusFlags(client: *const Client) u32 {
     var flags: u32 = 0;
     if (client.recorded and !client.reclaimed) flags |= nfs4.seq4_status_restart_reclaim_needed;
-    if (client.session) |session| {
+    if (client.session) |*session| {
         const asked = session.csr_flags & create_session_flag_conn_back_chan != 0;
         if (asked and session.back.conn == null and client.cb_path_down) flags |= nfs4.seq4_status_cb_path_down;
     }

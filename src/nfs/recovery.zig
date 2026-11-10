@@ -30,7 +30,7 @@ pub fn recordDeny(s: *Server) !void {
 /// no open denies reads. Called under the lock.
 pub fn sweepDeny(s: *Server) void {
     if (!s.deny_recorded or s.inGrace()) return;
-    for (s.opens) |entry| if (entry) |o| if (o.deny & deny_read != 0) return;
+    for (&s.opens) |*entry| if (entry.*) |o| if (o.deny & deny_read != 0) return;
     s.state_dir.deleteFile(s.io, "barge.deny") catch |err| return log("barge.deny not removed: {t}", .{err});
     s.deny_recorded = false;
     log("barge.deny removed: the grace period is over and no open denies reads", .{});
