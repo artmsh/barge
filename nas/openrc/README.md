@@ -59,9 +59,21 @@ the next sequence; the next CI run with that same number is skipped. Prefer CI
 for normal installs. A retry verifies and reuses an immutable release left by an interrupted
 promotion. Never remove the current or previous release.
 
-Activation is a separate, supervised maintenance operation: coordinate mounted
-clients, run `rc-service barge restart`, verify process/OpenRC health and an NFS
-read, and roll back installed files if activation fails. Do not delete or restore
+Activation is a separate, supervised maintenance operation, never a CI step (#7):
+
+1. Check what will run: `cat /usr/local/lib/barge/current/sha` is the commit you
+   mean to activate, and `ls -l /proc/$(pidof barge)/exe` shows what runs now.
+2. Unmount the share on every Mac, after quitting apps that hold files on it. A
+   Mac that has a file open across the restart can loop on reclaim
+   (CLAIM_PREVIOUS → NO_GRACE, READ → BAD_STATEID) until it reboots. Kernel nfsd
+   does the same to it, so this is a client defect (docs/macos-recovery.md).
+   Linux clients reclaim and need nothing.
+3. `rc-service barge restart`. The log's first lines name the CLIENTS list, the
+   lease and whether a grace period runs.
+4. Verify process/OpenRC health and an NFS read from a Linux client.
+5. Remount the Macs (`vers=4.1,namedattr`).
+
+If activation fails, roll back the installed files. Do not delete or restore
 `barge.key`, `barge.clients/` or `barge.deny` when rolling back executable files.
 For an intentional return to kernel nfsd, stop barge before taking port 2049.
 
