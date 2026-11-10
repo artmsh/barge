@@ -1888,6 +1888,78 @@ fn bindConnCompound(server: *Nfs4.Server, conn: *Connection, sid: [16]u8, dir: u
     return .{ .status = status, .r = r };
 }
 
+test "CLIENTS: hosts and CIDR networks are let in, the rest are not; empty lets every host in (#14)" {
+    const Allow = @import("allow.zig");
+    const peer = struct {
+        fn of(text: []const u8) Io.net.IpAddress {
+            return Io.net.IpAddress.parse(text, 2049) catch unreachable;
+        }
+    };
+    const none: Allow = .{};
+    try std.testing.expect(none.permits(peer.of("192.168.20.10")));
+    try std.testing.expect(none.permits(peer.of("::1")));
+
+    const allow = try Allow.parse("192.168.88.10,10.1.0.0/16 192.168.88.30/32");
+    try std.testing.expectEqual(3, allow.len);
+    for ([_][]const u8{ "192.168.88.10", "192.168.88.30", "10.1.0.1", "10.1.255.254" }) |ok| try std.testing.expect(allow.permits(peer.of(ok)));
+    for ([_][]const u8{ "192.168.88.11", "192.168.20.10", "10.2.0.1", "127.0.0.1", "::ffff:192.168.88.10" }) |no| try std.testing.expect(!allow.permits(peer.of(no)));
+    var buf: [128]u8 = undefined;
+    try std.testing.expectEqualStrings("192.168.88.10/32,10.1.0.0/16,192.168.88.30/32", try std.fmt.bufPrint(&buf, "{f}", .{&allow}));
+    try std.testing.expect((try Allow.parse("0.0.0.0/0")).permits(peer.of("8.8.8.8")));
+
+    try std.testing.expectError(error.HostBitsSet, Allow.parse("192.168.88.5/24"));
+    try std.testing.expectError(error.InvalidPrefix, Allow.parse("192.168.88.5/33"));
+    try std.testing.expect(std.meta.isError(Allow.parse("192.168.88")));
+    try std.testing.expect(std.meta.isError(Allow.parse("nas.example")));
+    var list: [(Allow.max + 1) * 16]u8 = undefined;
+    var n: usize = 0;
+    for (0..Allow.max + 1) |i| n += (try std.fmt.bufPrint(list[n..], "10.0.{d}.1,", .{i})).len;
+    try std.testing.expectError(error.TooManyClients, Allow.parse(list[0..n]));
+}
+
+test "a session id is the clientid and eight random bytes: one guessed from the clientid and a counter is BADSESSION (#14)" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    var conn = testConn(server);
+    var ids: [2][16]u8 = undefined;
+    for (&ids, 0..) |*id, record| {
+        const clientid: u64 = 5 + record;
+        testClient(server, record, clientid, 0);
+        var args: [512]u8 = undefined;
+        var out: [512]u8 = undefined;
+        var a: Xdr.Writer = .{ .buf = &args };
+        try a.bytes("create");
+        try a.word(1);
+        try a.word(1);
+        try a.word(@backingInt(Nfs4.Op.create_session));
+        try a.hyper(clientid);
+        try a.word(1); // csa_sequence
+        try a.word(0); // no flags
+        const attrs: Nfs4.ChannelAttrs = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 4096, .maxoperations = 16, .maxrequests = 4, .rdma_ird = null };
+        try attrs.write(&a);
+        try attrs.write(&a);
+        try a.word(0);
+        try a.word(0);
+        var w: Xdr.Writer = .{ .buf = &out };
+        _ = try server.compound(testCall(a.written()), &w, &conn);
+        id.* = server.clients[record].?.session.?.id;
+        try std.testing.expectEqual(clientid, std.mem.readInt(u64, id[0..8], .big));
+        // what the second half used to be: csa_sequence, 1 for both clients
+        try std.testing.expect(std.mem.readInt(u64, id[8..16], .big) != 1);
+    }
+    try std.testing.expect(!std.mem.eql(u8, ids[0][8..16], ids[1][8..16]));
+
+    var out: [256]u8 = undefined;
+    var guessed: [16]u8 = undefined;
+    std.mem.writeInt(u64, guessed[0..8], 5, .big);
+    std.mem.writeInt(u64, guessed[8..16], 1, .big);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.badsession), (try bindConnCompound(server, &conn, guessed, Nfs4.cdfc4_fore, false, &out)).status);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.ok), (try bindConnCompound(server, &conn, ids[0], Nfs4.cdfc4_fore, false, &out)).status);
+}
+
 /// SEQUENCE's sr_status_flags for the test session.
 fn sequenceFlags(server: *Nfs4.Server, conn: *Connection) !u32 {
     var c: Comp = .{};
