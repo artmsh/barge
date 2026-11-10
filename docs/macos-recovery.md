@@ -89,7 +89,7 @@ Each run ended with a forced unmount, after which the Mac sent nothing more.
 state as a courtesy client until memory runs short, its client count reaches
 its limit, or a conflict comes (`nfs4_get_client_reaplist`). barge released it after ten leases, 15 minutes
 at the NAS's 90 s lease, so a Mac asleep longer with a file open woke up to
-the loop. barge now keeps such a client for a day. Another client's LOCK, LOCKT
+the loop. barge now keeps such a client with no time limit. Another client's LOCK, LOCKT
 or OPEN that the courtesy client's lock or share reservation refuses releases
 it first, as nfsd does (`lm_lock_expirable`, `nfs4_resolve_deny_conflicts_locked`).
 So does an OPEN or LOCK that finds a table full, taking the courtesy client idle
