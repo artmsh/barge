@@ -252,7 +252,7 @@ This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits aft
 | A Mac-hosted barge | Delegations, kernel handles, squash, allocation and CLONE need Linux; a macOS build serves without them |
 | CI install | Needs ssh from the Mac runner to the NAS. Run 12 (`faea9a6`) passed its tests and build, but its first ssh got `No route to host`, and nothing retries it; `nas/openrc/install.sh` is the manual path, and installed that commit two minutes later (#20) |
 | `dot_clean -m` on `private` | Four files still fail with EPERM. The failing run sent barge no named-attribute operation, and nothing has been re-run on a fresh `namedattr` mount; the evidence to collect is in #22 |
-| Probes written for older parts | Out of date with main: <br>• `tools/leases/lease.py` expects RESOURCE at a ninth client; the table holds 64, and it asserts nothing, so it exits 0. `courtesy.py` gives the right results under a stale phase name, `ninth`. <br>• `readdir_verifier.py` expects NOT_SAME; the cookie verifier is ignored, as RFC 8881 §18.23 allows. <br>• `readlink.py` forges path handles, which are now BADHANDLE; `hardlink_fh.py` works and only its docstring is stale. <br>• The `session()` they share reuses one client identity, so a second run against the same server gets SEQ_MISORDERED (#21) |
+| Probes written for older parts | Out of date with main: <br>• `tools/leases/lease.py` expects RESOURCE at a ninth client; the table holds 64, and it asserts nothing, so it exits 0. `courtesy.py` gives the right results under a stale phase name, `ninth`. <br>• `readdir_verifier.py` expects NOT_SAME; the cookie verifier is ignored, as RFC 8881 §18.23 allows. <br>• `readlink.py` forges path handles, which are now BADHANDLE (#21) |
 
 ## Evidence
 
