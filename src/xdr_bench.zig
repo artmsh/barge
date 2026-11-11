@@ -91,18 +91,19 @@ fn buildSetup(buf: []u8) ![]u8 {
 fn decodeCall(_: std.mem.Allocator, record: []const u8) anyerror!u64 {
     var sum: u64 = record.len;
     if (decoder == .none) return support.fold(sum, record[record.len / 2]);
-    const call = try Rpc.parseCall(record);
+    const stub = decoder == .stub;
+    const call = if (stub) fakeCall(record) else try Rpc.parseCall(record);
     sum = support.fold(sum, call.xid);
     sum = support.fold(sum, call.proc);
     sum = support.fold(sum, call.cred.uid);
     sum = support.fold(sum, call.cred.gids);
     sum = support.fold(sum, call.cred.machine.len);
     var r: Xdr.Reader = .{ .buf = call.args };
-    const h = try args.compoundHeader(&r);
+    const h: args.CompoundHeader = if (stub) .{ .tag = record[0..2], .minorversion = record[1], .nops = record[2] } else try args.compoundHeader(&r);
     sum = support.fold(sum, h.minorversion);
     sum = support.fold(sum, h.nops);
     sum = support.fold(sum, try r.word());
-    const s = try args.sequence(&r);
+    const s: args.Sequence = if (stub) .{ .sessionid = record[0..16], .sequenceid = record[1], .slotid = record[2], .highest = record[3], .cachethis = record[4] != 0 } else try args.sequence(&r);
     sum = support.fold(sum, s.sessionid[3]);
     sum = support.fold(sum, s.sequenceid);
     sum = support.fold(sum, s.slotid);
@@ -114,23 +115,51 @@ fn decodeCall(_: std.mem.Allocator, record: []const u8) anyerror!u64 {
 fn decodeSetup(_: std.mem.Allocator, record: []const u8) anyerror!u64 {
     var sum: u64 = record.len;
     if (decoder == .none) return support.fold(sum, record[record.len / 2]);
-    const call = try Rpc.parseCall(record);
+    const stub = decoder == .stub;
+    const call = if (stub) fakeCall(record) else try Rpc.parseCall(record);
     var r: Xdr.Reader = .{ .buf = call.args };
-    const h = try args.compoundHeader(&r);
+    const h: args.CompoundHeader = if (stub) .{ .tag = record[0..2], .minorversion = record[1], .nops = record[2] } else try args.compoundHeader(&r);
     sum = support.fold(sum, h.nops);
     sum = support.fold(sum, try r.word());
-    const e = try args.exchangeId(&r);
+    const e: args.ExchangeId = if (stub) .{ .verifier = record[0..8], .ownerid = record[8..12], .flags = record[1], .domain = record[2..4], .name = record[4..9] } else try args.exchangeId(&r);
     sum = support.fold(sum, e.flags);
     sum = support.fold(sum, e.ownerid.len);
     sum = support.fold(sum, e.domain.len);
     sum = support.fold(sum, e.name.len);
     sum = support.fold(sum, try r.word());
-    const c = try args.createSession(&r);
+    const c: args.CreateSession = if (stub) fakeSession(record) else try args.createSession(&r);
     sum = support.fold(sum, c.clientid);
     sum = support.fold(sum, c.fore.maxrequestsize);
     sum = support.fold(sum, c.back.maxrequests);
     sum = support.fold(sum, c.cb_program);
     return support.fold(sum, r.pos);
+}
+
+/// What the decoders return, made up from the record without decoding it:
+/// the baseline that already has the checksum and the logging in it.
+fn fakeCall(record: []const u8) Rpc.Call {
+    return .{
+        .xid = record[0],
+        .prog = record[1],
+        .vers = record[2],
+        .proc = record[3],
+        .cred = .{ .flavor = .sys, .uid = record[4], .gid = record[5], .gids = record[6], .machine = record[8..16] },
+        .args = record[16..],
+    };
+}
+
+fn fakeSession(record: []const u8) args.CreateSession {
+    const attrs: @FieldType(args.CreateSession, "fore") = .{
+        .headerpadsize = record[0],
+        .maxrequestsize = record[1],
+        .maxresponsesize = record[2],
+        .maxresponsesize_cached = record[3],
+        .maxoperations = record[4],
+        .maxrequests = record[5],
+        .rdma_ird = null,
+    };
+    if (record[6] == 0xff) @import("log.zig").log("    callback credentials: AUTH_SYS uid {d} gid {d} from \"{s}\"", .{ @as(u32, record[1]), @as(u32, record[2]), record[8..16] });
+    return .{ .clientid = record[7], .seq = record[8], .flags = record[9], .fore = attrs, .back = attrs, .cb_program = record[10] };
 }
 
 pub fn main(init: std.process.Init) !void {

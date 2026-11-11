@@ -6,31 +6,26 @@
 //! from `ksy/nfs4_xdr.ksy`; `-Dxdr=pure` keeps the hand-written sequence of
 //! reads it replaced, which is the second half of every function here.
 const std = @import("std");
+const kaitai = @import("kaitai");
 const Xdr = @import("../xdr.zig");
 const Rpc = @import("../rpc.zig");
 const wire = @import("../wire.zig");
 const log = @import("../log.zig").log;
 const protocol = @import("protocol.zig");
 const ChannelAttrs = protocol.ChannelAttrs;
-const Gen = wire.Nfs4Xdr;
+const Gen = wire.Gen;
 
 pub const CompoundHeader = struct { tag: []const u8, minorversion: u32, nops: u32 };
 
 pub fn compoundHeader(r: *Xdr.Reader) !CompoundHeader {
-    if (wire.generated) {
-        const h = wire.decode(Gen.CompoundHeader, r, .failing) catch |err| return wire.garbage(err);
-        return .{ .tag = h.tag.data, .minorversion = h.minorversion, .nops = h.num_ops };
-    }
+    if (wire.generated) return wire.decode(CompoundHeader, Gen.CompoundHeader, r);
     return .{ .tag = try r.bytes(), .minorversion = try r.word(), .nops = try r.word() };
 }
 
 pub const Sequence = struct { sessionid: []const u8, sequenceid: u32, slotid: u32, highest: u32, cachethis: bool };
 
 pub fn sequence(r: *Xdr.Reader) !Sequence {
-    if (wire.generated) {
-        const a = wire.decode(Gen.SequenceArgs, r, .failing) catch |err| return wire.garbage(err);
-        return .{ .sessionid = a.sessionid, .sequenceid = a.sequenceid, .slotid = a.slotid, .highest = a.highest_slotid, .cachethis = a.cachethis != 0 };
-    }
+    if (wire.generated) return wire.decode(Sequence, Gen.SequenceArgs, r);
     return .{
         .sessionid = try r.fixed(16),
         .sequenceid = try r.word(),
@@ -43,10 +38,7 @@ pub fn sequence(r: *Xdr.Reader) !Sequence {
 pub const BindConn = struct { sessionid: []const u8, dir: u32 };
 
 pub fn bindConn(r: *Xdr.Reader) !BindConn {
-    if (wire.generated) {
-        const a = wire.decode(Gen.BindConnArgs, r, .failing) catch |err| return wire.garbage(err);
-        return .{ .sessionid = a.sessionid, .dir = a.dir };
-    }
+    if (wire.generated) return wire.decode(BindConn, Gen.BindConnArgs, r);
     const sessionid = try r.fixed(16);
     const dir = try r.word();
     _ = try r.boolean(); // bctsa_use_conn_in_rdma_mode: barge has TCP only
@@ -63,22 +55,7 @@ pub const ExchangeId = struct {
 };
 
 pub fn exchangeId(r: *Xdr.Reader) !ExchangeId {
-    if (wire.generated) {
-        // room for the one implementation id the description allows
-        var buf: [512]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
-        const a = wire.decode(Gen.ExchangeIdArgs, r, fba.allocator()) catch |err| return switch (err) {
-            error.ValidationNotEqual => error.StateProtectUnsupported,
-            error.ValidationGreaterThan => error.BadLength,
-            else => wire.garbage(err),
-        };
-        var out: ExchangeId = .{ .verifier = a.verifier, .ownerid = a.ownerid.data, .flags = a.flags };
-        if (a.impl_ids.len == 1) {
-            out.domain = a.impl_ids[0].domain.data;
-            out.name = a.impl_ids[0].name.data;
-        }
-        return out;
-    }
+    if (wire.generated) return wire.decode(ExchangeId, Gen.ExchangeIdArgs, r);
     var out: ExchangeId = .{ .verifier = try r.fixed(8), .ownerid = try r.bytes(), .flags = try r.word() };
     const state_protect = try r.word();
     if (state_protect != 0) return error.StateProtectUnsupported;
@@ -95,40 +72,14 @@ pub fn exchangeId(r: *Xdr.Reader) !ExchangeId {
 
 pub const CreateSession = struct { clientid: u64, seq: u32, flags: u32, fore: ChannelAttrs, back: ChannelAttrs, cb_program: u32 };
 
-fn channelAttrs(c: Gen.ChannelAttrs) ChannelAttrs {
-    return .{
-        .headerpadsize = c.headerpadsize,
-        .maxrequestsize = c.maxrequestsize,
-        .maxresponsesize = c.maxresponsesize,
-        .maxresponsesize_cached = c.maxresponsesize_cached,
-        .maxoperations = c.maxoperations,
-        .maxrequests = c.maxrequests,
-        .rdma_ird = if (c.rdma_ird.len == 1) c.rdma_ird[0] else null,
-    };
-}
-
 pub fn createSession(r: *Xdr.Reader) !CreateSession {
     if (wire.generated) {
-        // The callback credentials are a list, and each AUTH_SYS one has a
-        // group list. They are only logged, so they live as long as this call;
-        // a request with more of them than fit here is refused as garbage.
-        var buf: [8192]u8 = undefined;
-        var fba = std.heap.FixedBufferAllocator.init(&buf);
-        const a = wire.decode(Gen.CreateSessionArgs, r, fba.allocator()) catch |err| return switch (err) {
-            error.ValidationNotAnyOf => error.CallbackSecurityUnsupported,
-            else => wire.garbage(err),
-        };
-        for (a.sec_parms) |parms| if (parms.sys) |sys| {
-            log("    callback credentials: AUTH_SYS uid {d} gid {d} from \"{s}\"", .{ sys.uid, sys.gid, sys.machine.data });
-        };
-        return .{
-            .clientid = a.clientid,
-            .seq = a.sequence,
-            .flags = a.flags,
-            .fore = channelAttrs(a.fore_chan_attrs),
-            .back = channelAttrs(a.back_chan_attrs),
-            .cb_program = a.cb_program,
-        };
+        const a = try wire.decode(Gen.CreateSessionArgs, Gen.CreateSessionArgs, r);
+        for (0..a.num_sec_parms) |_| {
+            const parms = try wire.decode(Gen.CallbackSecParms, Gen.CallbackSecParms, r);
+            if (parms.sys) |sys| log("    callback credentials: AUTH_SYS uid {d} gid {d} from \"{s}\"", .{ sys.uid, sys.gid, sys.machine.value });
+        }
+        return kaitai.into(CreateSession, a);
     }
     const out: CreateSession = .{
         .clientid = try r.hyper(),

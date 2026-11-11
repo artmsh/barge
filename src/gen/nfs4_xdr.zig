@@ -3,116 +3,101 @@
 const std = @import("std");
 const kaitai = @import("kaitai");
 
-/// The XDR structures barge decodes before it can route a request: the RPC
-/// call header with its AUTH_SYS credential, the COMPOUND header, and the
-/// arguments of the operations that set up and use a session.
-///
-/// This file is a library of types. A COMPOUND is decoded one operation at
-/// a time, because an operation that fails ends the compound and what
-/// follows it is never looked at, so each type is read on its own from the
-/// position the previous one left.
-///
-/// Limits the protocol puts on a field are `valid` keys, each of a
-/// different kind, so that the caller can tell them apart by the error.
 pub const Nfs4Xdr = struct {
+    /// The errors this type's `-error` keys name, its own and those of what it reads.
+    pub const Named = error{};
+
     pub const AuthFlavor = enum(u32) {
         none = 0,
         sys = 1,
         _,
     };
 
-    /// RFC 5531 appendix A. The group list itself is not read, only its length.
     pub const AuthSys = struct {
-        stamp: u32 = undefined,
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{};
+
         machine: Nfs4Xdr.Opaque = undefined,
         uid: u32 = undefined,
         gid: u32 = undefined,
-        num_gids: u32 = undefined,
+        gids: u32 = undefined,
 
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*Nfs4Xdr.RpcCall, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.AuthSys {
-            _ = parent;
-            var _self: Nfs4Xdr.AuthSys = .{};
-            const self = &_self;
-            self.stamp = try io.readU4be();
-            self.machine = try Nfs4Xdr.Opaque.read(arena, io, self, root);
-            self.uid = try io.readU4be();
-            self.gid = try io.readU4be();
-            self.num_gids = try io.readU4be();
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.AuthSys.Named)!Nfs4Xdr.AuthSys {
+            var _self: Nfs4Xdr.AuthSys = undefined;
+            try Nfs4Xdr.AuthSys.readInto(&_self, arena, io, parent, root);
             return _self;
+        }
+
+        pub fn readInto(self: *Nfs4Xdr.AuthSys, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.AuthSys.Named)!void {
+            _ = parent;
+            _ = kaitai.load(u32, try io.take(4), .big);
+            try Nfs4Xdr.Opaque.readInto(&self.machine, arena, io, self, root);
+            {
+                const _b = try io.take(12);
+                self.uid = kaitai.load(u32, _b[0..][0..4], .big);
+                self.gid = kaitai.load(u32, _b[4..][0..4], .big);
+                self.gids = kaitai.load(u32, _b[8..][0..4], .big);
+            }
         }
     };
 
-    /// BIND_CONN_TO_SESSION4args (section 18.34).
     pub const BindConnArgs = struct {
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{};
+
         sessionid: []const u8 = undefined,
         dir: u32 = undefined,
-        use_conn_in_rdma_mode: u32 = undefined,
 
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.BindConnArgs {
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.BindConnArgs.Named)!Nfs4Xdr.BindConnArgs {
+            var _self: Nfs4Xdr.BindConnArgs = undefined;
+            try Nfs4Xdr.BindConnArgs.readInto(&_self, arena, io, parent, root);
+            return _self;
+        }
+
+        pub fn readInto(self: *Nfs4Xdr.BindConnArgs, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.BindConnArgs.Named)!void {
             _ = parent;
             _ = root;
             _ = arena;
-            var _self: Nfs4Xdr.BindConnArgs = .{};
-            const self = &_self;
-            self.sessionid = try io.readBytes(16);
-            self.dir = try io.readU4be();
-            self.use_conn_in_rdma_mode = try io.readU4be();
-            return _self;
-        }
-    };
-
-    /// authsys_parms in line, group list included.
-    pub const CallbackAuthSys = struct {
-        stamp: u32 = undefined,
-        machine: Nfs4Xdr.Opaque = undefined,
-        uid: u32 = undefined,
-        gid: u32 = undefined,
-        num_gids: u32 = undefined,
-        gids: []u32 = &.{},
-
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*Nfs4Xdr.CallbackSecParms, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.CallbackAuthSys {
-            _ = parent;
-            var _self: Nfs4Xdr.CallbackAuthSys = .{};
-            const self = &_self;
-            self.stamp = try io.readU4be();
-            self.machine = try Nfs4Xdr.Opaque.read(arena, io, self, root);
-            self.uid = try io.readU4be();
-            self.gid = try io.readU4be();
-            self.num_gids = try io.readU4be();
             {
-                const _n = try kaitai.usizeOf(self.num_gids);
-                var _list = try std.ArrayList(u32).initCapacity(arena, kaitai.listCapacity(io, _n));
-                self.gids = _list.items;
-                var _i: usize = 0;
-                while (_i < _n) : (_i += 1) {
-                    try _list.append(arena, try io.readU4be());
-                    self.gids = _list.items;
-                }
+                const _b = try io.take(24);
+                self.sessionid = _b[0..][0..16];
+                self.dir = kaitai.load(u32, _b[16..][0..4], .big);
             }
-            return _self;
         }
     };
 
-    /// callback_sec_parms4, for the flavors barge accepts.
     pub const CallbackSecParms = struct {
-        flavor: Nfs4Xdr.AuthFlavor = undefined,
-        sys: ?Nfs4Xdr.CallbackAuthSys = null,
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{ CallbackSecurityUnsupported };
 
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*Nfs4Xdr.CreateSessionArgs, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.CallbackSecParms {
-            _ = parent;
-            var _self: Nfs4Xdr.CallbackSecParms = .{};
-            const self = &_self;
-            self.flavor = @as(Nfs4Xdr.AuthFlavor, @enumFromInt(try io.readU4be()));
-            if (!((self.flavor == Nfs4Xdr.AuthFlavor.none) or (self.flavor == Nfs4Xdr.AuthFlavor.sys))) return error.ValidationNotAnyOf;
-            if ((self.flavor == Nfs4Xdr.AuthFlavor.sys)) {
-                self.sys = try Nfs4Xdr.CallbackAuthSys.read(arena, io, self, root);
-            }
+        flavor: Nfs4Xdr.AuthFlavor = undefined,
+        sys: ?Nfs4Xdr.AuthSys = null,
+
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.CallbackSecParms.Named)!Nfs4Xdr.CallbackSecParms {
+            var _self: Nfs4Xdr.CallbackSecParms = undefined;
+            try Nfs4Xdr.CallbackSecParms.readInto(&_self, arena, io, parent, root);
             return _self;
+        }
+
+        pub fn readInto(self: *Nfs4Xdr.CallbackSecParms, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.CallbackSecParms.Named)!void {
+            _ = parent;
+            self.sys = null;
+            self.flavor = @as(Nfs4Xdr.AuthFlavor, @enumFromInt(kaitai.load(u32, try io.take(4), .big)));
+            if (!((self.flavor == Nfs4Xdr.AuthFlavor.none) or (self.flavor == Nfs4Xdr.AuthFlavor.sys))) return error.CallbackSecurityUnsupported;
+            if ((self.flavor == Nfs4Xdr.AuthFlavor.sys)) {
+                self.sys = @as(Nfs4Xdr.AuthSys, undefined);
+                try Nfs4Xdr.AuthSys.readInto(&self.sys.?, arena, io, self, root);
+            }
+            if ((self.flavor == Nfs4Xdr.AuthFlavor.sys)) {
+                _ = try io.readBytes(try kaitai.usizeOf((kaitai.int((if (self.sys) |*_p| _p else return error.NullValue).gids) *% 4)));
+            }
         }
     };
 
-    /// channel_attrs4 (section 18.36).
     pub const ChannelAttrs = struct {
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{};
+
         headerpadsize: u32 = undefined,
         maxrequestsize: u32 = undefined,
         maxresponsesize: u32 = undefined,
@@ -120,246 +105,273 @@ pub const Nfs4Xdr = struct {
         maxoperations: u32 = undefined,
         maxrequests: u32 = undefined,
         num_rdma_ird: u32 = undefined,
-        rdma_ird: []u32 = &.{},
+        rdma_ird: ?u32 = null,
 
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*Nfs4Xdr.CreateSessionArgs, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.ChannelAttrs {
-            _ = parent;
-            _ = root;
-            var _self: Nfs4Xdr.ChannelAttrs = .{};
-            const self = &_self;
-            self.headerpadsize = try io.readU4be();
-            self.maxrequestsize = try io.readU4be();
-            self.maxresponsesize = try io.readU4be();
-            self.maxresponsesize_cached = try io.readU4be();
-            self.maxoperations = try io.readU4be();
-            self.maxrequests = try io.readU4be();
-            self.num_rdma_ird = try io.readU4be();
-            if (!(self.num_rdma_ird <= 1)) return error.ValidationGreaterThan;
-            {
-                const _n = try kaitai.usizeOf(self.num_rdma_ird);
-                var _list = try std.ArrayList(u32).initCapacity(arena, kaitai.listCapacity(io, _n));
-                self.rdma_ird = _list.items;
-                var _i: usize = 0;
-                while (_i < _n) : (_i += 1) {
-                    try _list.append(arena, try io.readU4be());
-                    self.rdma_ird = _list.items;
-                }
-            }
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*Nfs4Xdr.CreateSessionArgs, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.ChannelAttrs.Named)!Nfs4Xdr.ChannelAttrs {
+            var _self: Nfs4Xdr.ChannelAttrs = undefined;
+            try Nfs4Xdr.ChannelAttrs.readInto(&_self, arena, io, parent, root);
             return _self;
         }
-    };
 
-    /// COMPOUND4args up to the first operation.
-    pub const CompoundHeader = struct {
-        tag: Nfs4Xdr.Opaque = undefined,
-        minorversion: u32 = undefined,
-        num_ops: u32 = undefined,
-
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.CompoundHeader {
-            _ = parent;
-            var _self: Nfs4Xdr.CompoundHeader = .{};
-            const self = &_self;
-            self.tag = try Nfs4Xdr.Opaque.read(arena, io, self, root);
-            self.minorversion = try io.readU4be();
-            self.num_ops = try io.readU4be();
-            return _self;
-        }
-    };
-
-    /// CREATE_SESSION4args (section 18.36).
-    pub const CreateSessionArgs = struct {
-        clientid: u64 = undefined,
-        sequence: u32 = undefined,
-        flags: u32 = undefined,
-        fore_chan_attrs: Nfs4Xdr.ChannelAttrs = undefined,
-        back_chan_attrs: Nfs4Xdr.ChannelAttrs = undefined,
-        cb_program: u32 = undefined,
-        num_sec_parms: u32 = undefined,
-        sec_parms: []Nfs4Xdr.CallbackSecParms = &.{},
-
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.CreateSessionArgs {
-            _ = parent;
-            var _self: Nfs4Xdr.CreateSessionArgs = .{};
-            const self = &_self;
-            self.clientid = try io.readU8be();
-            self.sequence = try io.readU4be();
-            self.flags = try io.readU4be();
-            self.fore_chan_attrs = try Nfs4Xdr.ChannelAttrs.read(arena, io, self, root);
-            self.back_chan_attrs = try Nfs4Xdr.ChannelAttrs.read(arena, io, self, root);
-            self.cb_program = try io.readU4be();
-            self.num_sec_parms = try io.readU4be();
-            {
-                const _n = try kaitai.usizeOf(self.num_sec_parms);
-                var _list = try std.ArrayList(Nfs4Xdr.CallbackSecParms).initCapacity(arena, kaitai.listCapacity(io, _n));
-                self.sec_parms = _list.items;
-                var _i: usize = 0;
-                while (_i < _n) : (_i += 1) {
-                    try _list.append(arena, try Nfs4Xdr.CallbackSecParms.read(arena, io, self, root));
-                    self.sec_parms = _list.items;
-                }
-            }
-            return _self;
-        }
-    };
-
-    /// EXCHANGE_ID4args (section 18.35), for a client that asks for no state
-    /// protection and names at most one implementation.
-    pub const ExchangeIdArgs = struct {
-        verifier: []const u8 = undefined,
-        ownerid: Nfs4Xdr.Opaque = undefined,
-        flags: u32 = undefined,
-        /// SP4_NONE
-        state_protect: u32 = undefined,
-        num_impl_ids: u32 = undefined,
-        impl_ids: []Nfs4Xdr.ImplId = &.{},
-
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.ExchangeIdArgs {
-            _ = parent;
-            var _self: Nfs4Xdr.ExchangeIdArgs = .{};
-            const self = &_self;
-            self.verifier = try io.readBytes(8);
-            self.ownerid = try Nfs4Xdr.Opaque.read(arena, io, self, root);
-            self.flags = try io.readU4be();
-            self.state_protect = try io.readU4be();
-            if (!(self.state_protect == 0)) return error.ValidationNotEqual;
-            self.num_impl_ids = try io.readU4be();
-            if (!(self.num_impl_ids <= 1)) return error.ValidationGreaterThan;
-            {
-                const _n = try kaitai.usizeOf(self.num_impl_ids);
-                var _list = try std.ArrayList(Nfs4Xdr.ImplId).initCapacity(arena, kaitai.listCapacity(io, _n));
-                self.impl_ids = _list.items;
-                var _i: usize = 0;
-                while (_i < _n) : (_i += 1) {
-                    try _list.append(arena, try Nfs4Xdr.ImplId.read(arena, io, self, root));
-                    self.impl_ids = _list.items;
-                }
-            }
-            return _self;
-        }
-    };
-
-    pub const ImplId = struct {
-        domain: Nfs4Xdr.Opaque = undefined,
-        name: Nfs4Xdr.Opaque = undefined,
-        date_seconds: u64 = undefined,
-        date_nseconds: u32 = undefined,
-
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*Nfs4Xdr.ExchangeIdArgs, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.ImplId {
-            _ = parent;
-            var _self: Nfs4Xdr.ImplId = .{};
-            const self = &_self;
-            self.domain = try Nfs4Xdr.Opaque.read(arena, io, self, root);
-            self.name = try Nfs4Xdr.Opaque.read(arena, io, self, root);
-            self.date_seconds = try io.readU8be();
-            self.date_nseconds = try io.readU4be();
-            return _self;
-        }
-    };
-
-    /// Variable-length opaque data, padded with zeroes to a multiple of four bytes.
-    pub const Opaque = struct {
-        len: u32 = undefined,
-        data: []const u8 = undefined,
-        padding: []const u8 = undefined,
-
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.Opaque {
+        pub fn readInto(self: *Nfs4Xdr.ChannelAttrs, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*Nfs4Xdr.CreateSessionArgs, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.ChannelAttrs.Named)!void {
             _ = parent;
             _ = root;
             _ = arena;
-            var _self: Nfs4Xdr.Opaque = .{};
-            const self = &_self;
-            self.len = try io.readU4be();
-            self.data = try io.readBytes(try kaitai.usizeOf(self.len));
-            self.padding = try io.readBytes(try kaitai.usizeOf((try kaitai.mod((4 -% (try kaitai.mod(kaitai.int(self.len), 4))), 4))));
-            return _self;
+            self.rdma_ird = null;
+            {
+                const _b = try io.take(28);
+                self.headerpadsize = kaitai.load(u32, _b[0..][0..4], .big);
+                self.maxrequestsize = kaitai.load(u32, _b[4..][0..4], .big);
+                self.maxresponsesize = kaitai.load(u32, _b[8..][0..4], .big);
+                self.maxresponsesize_cached = kaitai.load(u32, _b[12..][0..4], .big);
+                self.maxoperations = kaitai.load(u32, _b[16..][0..4], .big);
+                self.maxrequests = kaitai.load(u32, _b[20..][0..4], .big);
+                self.num_rdma_ird = kaitai.load(u32, _b[24..][0..4], .big);
+                if (!(self.num_rdma_ird <= 1)) return error.ValidationGreaterThan;
+            }
+            if ((self.num_rdma_ird == 1)) {
+                self.rdma_ird = kaitai.load(u32, try io.take(4), .big);
+            }
         }
     };
 
-    /// RFC 5531 section 9, up to the procedure's own arguments.
+    pub const CompoundHeader = struct {
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{};
+
+        tag: Nfs4Xdr.Opaque = undefined,
+        minorversion: u32 = undefined,
+        nops: u32 = undefined,
+
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.CompoundHeader.Named)!Nfs4Xdr.CompoundHeader {
+            var _self: Nfs4Xdr.CompoundHeader = undefined;
+            try Nfs4Xdr.CompoundHeader.readInto(&_self, arena, io, parent, root);
+            return _self;
+        }
+
+        pub fn readInto(self: *Nfs4Xdr.CompoundHeader, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.CompoundHeader.Named)!void {
+            _ = parent;
+            try Nfs4Xdr.Opaque.readInto(&self.tag, arena, io, self, root);
+            {
+                const _b = try io.take(8);
+                self.minorversion = kaitai.load(u32, _b[0..][0..4], .big);
+                self.nops = kaitai.load(u32, _b[4..][0..4], .big);
+            }
+        }
+    };
+
+    pub const CreateSessionArgs = struct {
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{};
+
+        clientid: u64 = undefined,
+        seq: u32 = undefined,
+        flags: u32 = undefined,
+        fore: Nfs4Xdr.ChannelAttrs = undefined,
+        back: Nfs4Xdr.ChannelAttrs = undefined,
+        cb_program: u32 = undefined,
+        num_sec_parms: u32 = undefined,
+
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.CreateSessionArgs.Named)!Nfs4Xdr.CreateSessionArgs {
+            var _self: Nfs4Xdr.CreateSessionArgs = undefined;
+            try Nfs4Xdr.CreateSessionArgs.readInto(&_self, arena, io, parent, root);
+            return _self;
+        }
+
+        pub fn readInto(self: *Nfs4Xdr.CreateSessionArgs, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.CreateSessionArgs.Named)!void {
+            _ = parent;
+            {
+                const _b = try io.take(16);
+                self.clientid = kaitai.load(u64, _b[0..][0..8], .big);
+                self.seq = kaitai.load(u32, _b[8..][0..4], .big);
+                self.flags = kaitai.load(u32, _b[12..][0..4], .big);
+            }
+            try Nfs4Xdr.ChannelAttrs.readInto(&self.fore, arena, io, self, root);
+            try Nfs4Xdr.ChannelAttrs.readInto(&self.back, arena, io, self, root);
+            {
+                const _b = try io.take(8);
+                self.cb_program = kaitai.load(u32, _b[0..][0..4], .big);
+                self.num_sec_parms = kaitai.load(u32, _b[4..][0..4], .big);
+            }
+        }
+    };
+
+    pub const ExchangeIdArgs = struct {
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{ StateProtectUnsupported };
+
+        verifier: []const u8 = undefined,
+        ownerid: Nfs4Xdr.Opaque = undefined,
+        flags: u32 = undefined,
+        state_protect: u32 = undefined,
+        num_impl_ids: u32 = undefined,
+        domain: ?Nfs4Xdr.Opaque = null,
+        name: ?Nfs4Xdr.Opaque = null,
+
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.ExchangeIdArgs.Named)!Nfs4Xdr.ExchangeIdArgs {
+            var _self: Nfs4Xdr.ExchangeIdArgs = undefined;
+            try Nfs4Xdr.ExchangeIdArgs.readInto(&_self, arena, io, parent, root);
+            return _self;
+        }
+
+        pub fn readInto(self: *Nfs4Xdr.ExchangeIdArgs, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.ExchangeIdArgs.Named)!void {
+            _ = parent;
+            self.domain = null;
+            self.name = null;
+            self.verifier = try io.readBytes(8);
+            try Nfs4Xdr.Opaque.readInto(&self.ownerid, arena, io, self, root);
+            {
+                const _b = try io.take(8);
+                self.flags = kaitai.load(u32, _b[0..][0..4], .big);
+                self.state_protect = kaitai.load(u32, _b[4..][0..4], .big);
+                if (!(self.state_protect == 0)) return error.StateProtectUnsupported;
+            }
+            self.num_impl_ids = kaitai.load(u32, try io.take(4), .big);
+            if (!(self.num_impl_ids <= 1)) return error.ValidationGreaterThan;
+            if ((self.num_impl_ids == 1)) {
+                self.domain = @as(Nfs4Xdr.Opaque, undefined);
+                try Nfs4Xdr.Opaque.readInto(&self.domain.?, arena, io, self, root);
+            }
+            if ((self.num_impl_ids == 1)) {
+                self.name = @as(Nfs4Xdr.Opaque, undefined);
+                try Nfs4Xdr.Opaque.readInto(&self.name.?, arena, io, self, root);
+            }
+            if ((self.num_impl_ids == 1)) {
+                _ = try io.readBytes(12);
+            }
+        }
+    };
+
+    pub const Opaque = struct {
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{};
+
+        len: u32 = undefined,
+        value: []const u8 = undefined,
+
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.Opaque.Named)!Nfs4Xdr.Opaque {
+            var _self: Nfs4Xdr.Opaque = undefined;
+            try Nfs4Xdr.Opaque.readInto(&_self, arena, io, parent, root);
+            return _self;
+        }
+
+        pub fn readInto(self: *Nfs4Xdr.Opaque, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.Opaque.Named)!void {
+            _ = parent;
+            _ = root;
+            _ = arena;
+            self.len = kaitai.load(u32, try io.take(4), .big);
+            self.value = try io.readBytes(try kaitai.usizeOf(self.len));
+            _ = try io.readBytes(try kaitai.usizeOf(@mod((4 -% @mod(kaitai.int(self.len), 4)), 4)));
+        }
+    };
+
     pub const RpcCall = struct {
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{ BadCall, RpcVersion };
+
         pub const CredVariant = union(enum) {
             auth_sys: Nfs4Xdr.AuthSys,
             bytes: []const u8,
         };
 
         xid: u32 = undefined,
-        /// CALL
         msg_type: u32 = undefined,
         rpc_version: u32 = undefined,
         prog: u32 = undefined,
         vers: u32 = undefined,
-        procedure: u32 = undefined,
-        cred_flavor: Nfs4Xdr.AuthFlavor = undefined,
+        proc: u32 = undefined,
+        flavor: Nfs4Xdr.AuthFlavor = undefined,
         len_cred: u32 = undefined,
         cred: Nfs4Xdr.RpcCall.CredVariant = undefined,
-        cred_padding: []const u8 = undefined,
-        verf_flavor: u32 = undefined,
         verf: Nfs4Xdr.Opaque = undefined,
         args: []const u8 = undefined,
 
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.RpcCall {
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.RpcCall.Named)!Nfs4Xdr.RpcCall {
+            var _self: Nfs4Xdr.RpcCall = undefined;
+            try Nfs4Xdr.RpcCall.readInto(&_self, arena, io, parent, root);
+            return _self;
+        }
+
+        pub fn readInto(self: *Nfs4Xdr.RpcCall, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.RpcCall.Named)!void {
             _ = parent;
-            var _self: Nfs4Xdr.RpcCall = .{};
-            const self = &_self;
-            self.xid = try io.readU4be();
-            self.msg_type = try io.readU4be();
-            if (!(self.msg_type == 0)) return error.ValidationNotEqual;
-            self.rpc_version = try io.readU4be();
-            if (!(self.rpc_version >= 2)) return error.ValidationLessThan;
-            if (!(self.rpc_version <= 2)) return error.ValidationGreaterThan;
-            self.prog = try io.readU4be();
-            self.vers = try io.readU4be();
-            self.procedure = try io.readU4be();
-            self.cred_flavor = @as(Nfs4Xdr.AuthFlavor, @enumFromInt(try io.readU4be()));
-            self.len_cred = try io.readU4be();
             {
-                const _on = self.cred_flavor;
+                const _b = try io.take(8);
+                self.xid = kaitai.load(u32, _b[0..][0..4], .big);
+                self.msg_type = kaitai.load(u32, _b[4..][0..4], .big);
+                if (!(self.msg_type == 0)) return error.BadCall;
+            }
+            self.rpc_version = kaitai.load(u32, try io.take(4), .big);
+            if (!(self.rpc_version == 2)) return error.RpcVersion;
+            {
+                const _b = try io.take(20);
+                self.prog = kaitai.load(u32, _b[0..][0..4], .big);
+                self.vers = kaitai.load(u32, _b[4..][0..4], .big);
+                self.proc = kaitai.load(u32, _b[8..][0..4], .big);
+                self.flavor = @as(Nfs4Xdr.AuthFlavor, @enumFromInt(kaitai.load(u32, _b[12..][0..4], .big)));
+                self.len_cred = kaitai.load(u32, _b[16..][0..4], .big);
+            }
+            {
+                const _on = self.flavor;
+                const _raw_cred = try io.readBytes(try kaitai.usizeOf(self.len_cred));
                 if ((_on == Nfs4Xdr.AuthFlavor.sys)) {
-                    var _io_cred = kaitai.Stream.init(try io.readBytes(try kaitai.usizeOf(self.len_cred)));
-                    self.cred = .{ .auth_sys = try Nfs4Xdr.AuthSys.read(arena, &_io_cred, self, root) };
+                    var _io_cred = kaitai.Stream.init(_raw_cred);
+                    self.cred = .{ .auth_sys = undefined };
+                    try Nfs4Xdr.AuthSys.readInto(&self.cred.auth_sys, arena, &_io_cred, self, root);
                 } else {
-                    self.cred = .{ .bytes = try io.readBytes(try kaitai.usizeOf(self.len_cred)) };
+                    self.cred = .{ .bytes = _raw_cred };
                 }
             }
-            self.cred_padding = try io.readBytes(try kaitai.usizeOf((try kaitai.mod((4 -% (try kaitai.mod(kaitai.int(self.len_cred), 4))), 4))));
-            self.verf_flavor = try io.readU4be();
-            self.verf = try Nfs4Xdr.Opaque.read(arena, io, self, root);
+            _ = try io.readBytes(try kaitai.usizeOf(@mod((4 -% @mod(kaitai.int(self.len_cred), 4)), 4)));
+            _ = kaitai.load(u32, try io.take(4), .big);
+            try Nfs4Xdr.Opaque.readInto(&self.verf, arena, io, self, root);
             self.args = io.readBytesFull();
-            return _self;
         }
     };
 
-    /// SEQUENCE4args (RFC 8881 section 18.46).
     pub const SequenceArgs = struct {
+        /// The errors this type's `-error` keys name, its own and those of what it reads.
+        pub const Named = error{};
+
         sessionid: []const u8 = undefined,
         sequenceid: u32 = undefined,
         slotid: u32 = undefined,
-        highest_slotid: u32 = undefined,
+        highest: u32 = undefined,
         cachethis: u32 = undefined,
 
-        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) kaitai.Error!Nfs4Xdr.SequenceArgs {
+        pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.SequenceArgs.Named)!Nfs4Xdr.SequenceArgs {
+            var _self: Nfs4Xdr.SequenceArgs = undefined;
+            try Nfs4Xdr.SequenceArgs.readInto(&_self, arena, io, parent, root);
+            return _self;
+        }
+
+        pub fn readInto(self: *Nfs4Xdr.SequenceArgs, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.SequenceArgs.Named)!void {
             _ = parent;
             _ = root;
             _ = arena;
-            var _self: Nfs4Xdr.SequenceArgs = .{};
-            const self = &_self;
-            self.sessionid = try io.readBytes(16);
-            self.sequenceid = try io.readU4be();
-            self.slotid = try io.readU4be();
-            self.highest_slotid = try io.readU4be();
-            self.cachethis = try io.readU4be();
-            return _self;
+            {
+                const _b = try io.take(32);
+                self.sessionid = _b[0..][0..16];
+                self.sequenceid = kaitai.load(u32, _b[16..][0..4], .big);
+                self.slotid = kaitai.load(u32, _b[20..][0..4], .big);
+                self.highest = kaitai.load(u32, _b[24..][0..4], .big);
+                self.cachethis = kaitai.load(u32, _b[28..][0..4], .big);
+            }
         }
     };
 
 
-    pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) kaitai.Error!*Nfs4Xdr {
+    pub fn read(arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.Named)!*Nfs4Xdr {
+        const self = try arena.create(Nfs4Xdr);
+        try Nfs4Xdr.readInto(self, arena, io, parent, root);
+        return self;
+    }
+
+    pub fn readInto(self: *Nfs4Xdr, arena: std.mem.Allocator, io: *kaitai.Stream, parent: ?*anyopaque, root: ?*Nfs4Xdr) (kaitai.Error || Nfs4Xdr.Named)!void {
         _ = io;
         _ = parent;
         _ = root;
-        const self = try arena.create(Nfs4Xdr);
+        _ = arena;
         self.* = .{};
-        return self;
     }
 };
 
