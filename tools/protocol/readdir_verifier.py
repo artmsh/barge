@@ -22,14 +22,19 @@ STATUS = {0: "OK", 10027: "NFS4ERR_NOT_SAME", 10005: "NFS4ERR_TOOSMALL", 10003: 
 
 
 def session(c):
-    status, res = c.compound(b"exchangeid", [(42, b"rdv_ver!" + opaque(b"readdir_verifier.py")
+    """A session for a new client: a random verifier and owner per run, so a
+    second run against the same server is not the first run's client coming
+    back to a session whose SEQUENCE ids it has already used (SEQ_MISORDERED)."""
+    owner = b"readdir_verifier.py " + os.urandom(8).hex().encode()
+    status, res = c.compound(b"exchangeid", [(42, os.urandom(8) + opaque(owner)
                                               + word(0x0001_0000) + word(0) + word(0))])
-    assert status == 0
-    clientid = res[0][2].hyper()
-    status, res = c.compound(b"createsession", [(43, hyper(clientid) + word(1) + word(0)
+    assert status == 0, f"EXCHANGE_ID {status}"
+    r = res[0][2]
+    clientid, create_seq = r.hyper(), r.word()    # eir_clientid, eir_sequenceid
+    status, res = c.compound(b"createsession", [(43, hyper(clientid) + word(create_seq) + word(0)
                                                  + channel_attrs() + channel_attrs()
                                                  + word(0x4000_0000) + word(1) + word(0))])
-    assert status == 0
+    assert status == 0, f"CREATE_SESSION {status}"
     return res[0][2].fixed(16)
 
 
