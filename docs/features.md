@@ -11,14 +11,14 @@ Every line below completes the sentence **"As a user I want to …"**; under *Ma
 
 A chain such as `P6 → ex7-1 → #9` means each step replaced the one before; the line describes the last. Measurements name the client and host they come from. Known limits are listed separately at the end, so a wanted outcome is not mistaken for a guarantee.
 
-This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits after it. From `fc32cfe` on, main goes beyond the tutorial text: Part 13 still calls SETATTR unsupported. Main reaches the NAS in two steps (see *Running it on the NAS*):
+This file describes `main` at `aa915ce`. From `fc32cfe` on, main goes beyond the tutorial text: Part 13 still calls SETATTR unsupported. Main reaches the NAS in two steps (see *Running it on the NAS*):
 
 1. CI installs every commit that passes.
 2. A deliberate service restart activates it. Until then the service keeps running the binary it was started with.
 
 ## Mounting the NAS
 
-- … mount the NAS from Linux with `vers=4.2` and from the Mac with `vers=4.1`, with nothing but one TCP port, in order to leave kernel nfsd's NFSv3 and 64 KiB blocks behind with a server that is an ordinary program. NFSv4.1 needs no rpcbind or mountd, so barge is an ordinary process: program 100003, version 4, minor versions 1 and 2. It listens on port 20490 by default and on 2049 on the NAS. macOS `mount_nfs` refuses `vers=4.2`; the Mac reaches 4.2 only through barge's own clients. (P1, P13, `aee1177`)
+- … mount the NAS from Linux with `vers=4.2` and from the Mac with `vers=4.1`, with nothing but one TCP port, in order to leave kernel nfsd's NFSv3 and 64 KiB blocks behind with a server that is an ordinary program. NFSv4.1 needs no rpcbind or mountd, so barge is an ordinary process: program 100003, version 4, minor versions 1 and 2. It listens on port 20490 by default and on 2049 on the NAS. macOS `mount_nfs` refuses `vers=4.2`; the Mac reaches 4.2 only through barge's own clients. EXCHANGE_ID takes client owners up to 1024 bytes: macOS 27 sends 151, and a 128-byte limit failed every Mac mount with EIO. (P1, P13, `aee1177`, `f767d48`)
 - … mount shares as `HOST:/<share>` below one exported tree (`/mnt/HD/HD_a2`), in order to run one server with one identity instead of nfsd's eight exports, each squashed to its own owner. The owner chose "one folder is ok" over a pseudo-root that would reproduce the old export paths, so every client's mount line changed at the cutover. (#2, `fc32cfe`)
 - … see true sizes, free space, times and link counts in `ls -l`, `df` and Finder. The Mac asks for 45 attributes at mount, and a GETATTR answers only the bits the server supports. Each fix below has a reason:
   - Free space (attributes 21–23 and 42–45) is needed because `df` showed 0 without it. (ex2-1, dropped in the Part 13 merge, restored in `fc32cfe`)
@@ -136,10 +136,10 @@ This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits aft
   (#3, `045597c`, `c2b5aab`)
 - … have every client act as one user (SQUASH, `501:1000` on the NAS), in order that files from the Mac, Linux and the TV share an owner and group 1000 decides access. The owner chose one identity over one per top-level folder. Changes run with the squashed ids on the thread doing them, so the kernel's permission checks are those of that user. Two cases are widened, because otherwise one squashed user cannot finish what it starts:
   - **chmod and utimes on another uid's file.** When the kernel refuses one for want of ownership, it runs again with barge's ids, provided the squashed user may write the file. Before, `copyfile` and `dot_clean -m` merged nothing on files another uid made.
-  - **Owner and group the client asks for.** On a squashed export these become the squashed ids. A Mac `mv` across filesystems sets owner 501, group 20, and got EPERM where nfsd had accepted it. Asking for the ids a file already has changes nothing.
+  - **Owner and group the client asks for.** On a squashed export these become the squashed ids, numbers and `user@domain` names alike. A Mac `mv` across filesystems sets owner 501, group 20 (or `user@domain`), and got EPERM where nfsd had accepted it. Asking for the ids a file already has changes nothing.
   - **Still refused:** chown is never retried with barge's ids, so taking a file from another uid stays EPERM, as with nfsd. Without SQUASH, barge's own ids (root on the NAS) apply the owner and group as asked.
 
-  To make the shares writable under this one identity, `private` and `backups` were moved to group 1000 with `g+rwX`, with the old modes saved under `/root`. That was a change on the NAS, not in code. (#2, #3, `f935b0c`, `faea9a6`, `24af8b6`)
+  To make the shares writable under this one identity, `private` and `backups` were moved to group 1000 with `g+rwX`, with the old modes saved under `/root`. That was a change on the NAS, not in code. (#2, #3, `f935b0c`, `faea9a6`, `24af8b6`, `0e41337`)
 - … keep a host that is not mine, and a client that skips ACCESS, out of files the squashed user may not read, in order that the LAN (a guest's phone, the IoT devices still on it) sees no more than nfsd's exports let it see:
   - **CLIENTS** (`BARGE_CLIENTS`) lists the IPv4 hosts and networks that may connect; every other peer is disconnected at accept, before any COMPOUND. Unset, every host may connect and barge says so at start: an install keeps the existing `/etc/conf.d/barge`, so a default that refused everyone would lock every client out at the next restart. The production list is a human decision, one entry per host's static lease.
   - **The mode on every read path.** LOOKUP and LOOKUPP need search on the directory, READDIR read on it, and a file's named attributes are as readable as the file, by the squashed user's class of the mode, as nfsd_permission asks. READ, READ_PLUS, SEEK and the COPY and CLONE source need read on the file, ALLOCATE, DEALLOCATE and the CLONE target write, with any stateid; as nfsd asks these with `NFSD_MAY_OWNER_OVERRIDE`, the file's owner passes whatever the mode (a file created with mode 0, or chmod'ed to 0 after its OPEN, still reads and writes), and for anyone else execute is as good as read. GETATTR asks nothing, as with nfsd: handles are signed, so a client only holds handles a LOOKUP or READDIR gave it. A kernel client already asked ACCESS first, so mounts behave as before; what changed is barge's own clients reading with the anonymous stateid. From the Mac against laptop-mbp, with SQUASH 501:1000, tender read another user's 0600 file and listed a 0700 directory before; now both are NFS4ERR_ACCESS, and the group-1000 share still reads, writes and keeps named attributes from the Mac (`namedattr`) and Linux.
@@ -205,7 +205,7 @@ This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits aft
 
 ## Running it on the NAS
 
-- … run barge as the NAS's NFS service, in order that it starts at boot and keeps its state apart from its binary. barge runs under OpenRC on port 2049, with its arguments in `/etc/conf.d/barge` (see [README](../README.md) for each one). Its state is in `/var/lib/barge`: key, records and deny file. It logs to `/var/log/barge.log`. (#2, `b53b1ac`)
+- … run barge as the NAS's NFS service, in order that it starts at boot and keeps its state apart from its binary. barge runs under OpenRC on port 2049, with its arguments in `/etc/conf.d/barge` (see [README](../README.md) for each one). The init script reads that file itself: OpenRC resolves `/etc/init.d/barge`, a link into the current release, and looked for `conf.d` beside the release, so until `604e174` every setting was the script's default, which matched the file except for CLIENTS. Its state is in `/var/lib/barge`: key, records and deny file. It logs to `/var/log/barge.log`. (#2, `b53b1ac`, `604e174`)
 - … turn the per-operation log on and off without a restart, in order to diagnose a live problem without starting a grace period. The log is off on the NAS because it would fill the small root filesystem; `kill -USR1` toggles it. (`fc32cfe`, `24af8b6`)
 - … switch delegations off with DELEGATIONS=0, in order to rule them out while diagnosing. Added during #7; turning them off does not cure #7. (`c3bdaf4`)
 - … move from kernel nfsd to barge, and back, without rebooting a client. Order matters because laptop-asus sets `kernel.hung_task_panic=1`: a hard mount stalled for 120 s reboots it. So `nas/openrc/cutover.sh` first stops laptop-asus's NFS consumers and unmounts its shares, then stops nfsd, and only then starts barge. It ends with the Mac remount and rollback steps. (`4744b18`)
@@ -248,7 +248,7 @@ This file describes `main` at `faea9a6` and the BIND_CONN_TO_SESSION commits aft
 | Reflink on the NAS | The export is ext4, so CLONE is NOTSUPP and every `cp` spends one refused CLONE before COPY |
 | READ_PLUS | Checked on the wire only; no kernel client has used it yet |
 | Retried exclusive create | The EXCLUSIVE4 and EXCLUSIVE4_1 verifiers are not kept: a retry the slot cache misses, after a restart or a released client, gets EXIST for the file its own first attempt made. OPEN with create also makes the file before it checks grace (#19) |
-| Older and secured clients | No NFSv4.0 (MINOR_VERS_MISMATCH), no Kerberos; owners must be numeric (`user@domain` gets BADOWNER) |
+| Older and secured clients | No NFSv4.0 (MINOR_VERS_MISMATCH), no Kerberos; without SQUASH, owners must be numeric (`user@domain` gets BADOWNER) |
 | A Mac-hosted barge | Delegations, kernel handles, squash, allocation and CLONE need Linux; a macOS build serves without them |
 | CI install | Needs ssh from the Mac runner to the NAS. Run 12 (`faea9a6`) passed its tests and build, but its first ssh got `No route to host`, and nothing retries it; `nas/openrc/install.sh` is the manual path, and installed that commit two minutes later (#20) |
 | `dot_clean -m` on `private` | Four files still fail with EPERM. The failing run sent barge no named-attribute operation, and nothing has been re-run on a fresh `namedattr` mount; the evidence to collect is in #22 |
@@ -264,9 +264,12 @@ Checked on 2026-11-10 against these sources:
 - the Claude Code, Codex and pi sessions that built barge and its clients;
 - the tutorial in `~/projects/lathe-tutorials/nas-nfs-server-zig/`.
 
+Brought up to `aa915ce` on 2026-11-11 against the 32 commits `faea9a6..aa915ce` (131 on `main` in all) and PRs #16–#29.
+
 Source by topic:
 
 - [startup and arguments](../src/main.zig)
+- [who may connect](../src/allow.zig)
 - [transport and sendfile](../src/transport.zig)
 - [handles and squash](../src/export.zig)
 - [compound dispatch](../src/nfs/compound.zig)
