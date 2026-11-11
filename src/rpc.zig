@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Xdr = @import("xdr.zig");
+const wire = @import("wire.zig");
 
 pub const version = 2;
 
@@ -55,7 +56,26 @@ pub fn writeRecord(out: *Io.Writer, body: []const u8) !void {
     try out.writeAll(body);
     try out.flush();
 }
+/// The call header of one record. With `-Dxdr=kaitai` (the default) it is
+/// read by the parser generated from `ksy/nfs4_xdr.ksy`, whose `valid` keys
+/// are what tells a reply from a call and RPC version 2 from any other.
 pub fn parseCall(record: []const u8) Error!Call {
+    if (!wire.generated) return parseCallPure(record);
+    var r: Xdr.Reader = .{ .buf = record };
+    const c = wire.decode(wire.Nfs4Xdr.RpcCall, &r, .failing) catch |err| return switch (err) {
+        error.ValidationNotEqual => error.BadCall,
+        error.ValidationLessThan, error.ValidationGreaterThan => error.RpcVersion,
+        else => wire.garbage(err),
+    };
+    const flavor: AuthFlavor = @fromBackingInt(@intFromEnum(c.cred_flavor));
+    const cred: Cred = switch (c.cred) {
+        .auth_sys => |a| .{ .flavor = flavor, .uid = a.uid, .gid = a.gid, .gids = a.num_gids, .machine = a.machine.data },
+        .bytes => .{ .flavor = flavor },
+    };
+    return .{ .xid = c.xid, .prog = c.prog, .vers = c.vers, .proc = c.procedure, .cred = cred, .args = c.args };
+}
+
+pub fn parseCallPure(record: []const u8) Error!Call {
     var r: Xdr.Reader = .{ .buf = record };
     const xid = try r.word();
     if (try r.word() != @backingInt(MsgType.call)) return error.BadCall;
