@@ -17,6 +17,7 @@ const max_clients = Server.max_clients;
 const courtesy_leases = Server.courtesy_leases;
 const Sequenced = Server.Sequenced;
 const result = @import("compound.zig").result;
+const args = @import("args.zig");
 
 /// The client that named this owner in EXCHANGE_ID, if any.
 pub fn findOwner(s: *Server, owner: []const u8) ?*Client {
@@ -232,21 +233,12 @@ pub fn freeRecord(s: *Server) ?*?Client {
 }
 
 pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
-    const verifier = try r.fixed(8);
-    const ownerid = try r.bytes();
-    const flags = try r.word();
-    const state_protect = try r.word();
-    if (state_protect != 0) return error.StateProtectUnsupported;
-    const n_impl = try r.word();
-    if (n_impl > 1) return error.BadLength;
-    var domain: []const u8 = "";
-    var name: []const u8 = "";
-    if (n_impl == 1) {
-        domain = try r.bytes();
-        name = try r.bytes();
-        _ = try r.hyper(); // nii_date seconds
-        _ = try r.word(); // nii_date nseconds
-    }
+    const a = try args.exchangeId(r);
+    const verifier = a.verifier;
+    const ownerid = a.ownerid;
+    const flags = a.flags;
+    const domain = a.domain;
+    const name = a.name;
     log("  EXCHANGE_ID verifier {x} owner {d} bytes flags 0x{x:0>8}", .{ verifier, ownerid.len, flags });
     log("    client says it is {s} \"{s}\"", .{ domain, std.mem.trimEnd(u8, name, "\x00") });
 
@@ -311,31 +303,13 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
 }
 
 pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, minor: u32) !Status {
-    const clientid = try r.hyper();
-    const seq = try r.word();
-    const flags = try r.word();
-    const fore = try ChannelAttrs.read(r);
-    const back = try ChannelAttrs.read(r);
-    const cb_program = try r.word();
-    const n_sec = try r.word();
-    var i: u32 = 0;
-    while (i < n_sec) : (i += 1) {
-        const flavor: Rpc.AuthFlavor = @fromBackingInt(@intCast(try r.word()));
-        switch (flavor) {
-            .none => {},
-            .sys => {
-                _ = try r.word();
-                const machine = try r.bytes();
-                const uid = try r.word();
-                const gid = try r.word();
-                const gids = try r.word();
-                var g: u32 = 0;
-                while (g < gids) : (g += 1) _ = try r.word();
-                log("    callback credentials: AUTH_SYS uid {d} gid {d} from \"{s}\"", .{ uid, gid, machine });
-            },
-            _ => return error.CallbackSecurityUnsupported,
-        }
-    }
+    const a = try args.createSession(r);
+    const clientid = a.clientid;
+    const seq = a.seq;
+    const flags = a.flags;
+    const fore = a.fore;
+    const back = a.back;
+    const cb_program = a.cb_program;
     log("  CREATE_SESSION clientid {x} seq {d} flags 0x{x} cb_program 0x{x}", .{ clientid, seq, flags, cb_program });
     log("    asked:   request {d} response {d} cached {d} ops {d} slots {d}", .{ fore.maxrequestsize, fore.maxresponsesize, fore.maxresponsesize_cached, fore.maxoperations, fore.maxrequests });
 
@@ -430,9 +404,9 @@ pub fn statusFlags(client: *const Client) u32 {
 /// SEQUENCE. Any connection already carries the fore channel (SP4_NONE),
 /// so only the backchannel changes. Called under the lock.
 pub fn bindConn(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, only: bool) !Status {
-    const sessionid = try r.fixed(16);
-    const dir: nfs4.ChannelDirFromClient = @fromBackingInt(try r.word());
-    _ = try r.boolean(); // bctsa_use_conn_in_rdma_mode: barge has TCP only
+    const a = try args.bindConn(r);
+    const sessionid = a.sessionid;
+    const dir: nfs4.ChannelDirFromClient = @fromBackingInt(a.dir);
     if (!only) {
         log("  BIND_CONN_TO_SESSION with other operations -> not_only_op", .{});
         return result(w, .bind_conn_to_session, .not_only_op);
@@ -476,11 +450,12 @@ pub fn backGranted(asked: ChannelAttrs) ChannelAttrs {
 }
 
 pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, position: u32, nops: u32) !Status {
-    const sessionid = try r.fixed(16);
-    const sequenceid = try r.word();
-    const slotid = try r.word();
-    const highest = try r.word();
-    const cachethis = try r.boolean();
+    const a = try args.sequence(r);
+    const sessionid = a.sessionid;
+    const sequenceid = a.sequenceid;
+    const slotid = a.slotid;
+    const highest = a.highest;
+    const cachethis = a.cachethis;
     if (position != 0) {
         log("  SEQUENCE at position {d} -> sequence_pos", .{position});
         return result(w, .sequence, .sequence_pos);
