@@ -62,17 +62,13 @@ pub fn writeRecord(out: *Io.Writer, body: []const u8) !void {
 pub fn parseCall(record: []const u8) Error!Call {
     if (!wire.generated) return parseCallPure(record);
     var r: Xdr.Reader = .{ .buf = record };
-    const c = wire.decode(wire.Nfs4Xdr.RpcCall, &r, .failing) catch |err| return switch (err) {
-        error.ValidationNotEqual => error.BadCall,
-        error.ValidationLessThan, error.ValidationGreaterThan => error.RpcVersion,
-        else => wire.garbage(err),
-    };
-    const flavor: AuthFlavor = @fromBackingInt(@intFromEnum(c.cred_flavor));
+    const c = try wire.decode(wire.Gen.RpcCall, wire.Gen.RpcCall, &r);
+    const flavor: AuthFlavor = @fromBackingInt(@backingInt(c.flavor));
     const cred: Cred = switch (c.cred) {
-        .auth_sys => |a| .{ .flavor = flavor, .uid = a.uid, .gid = a.gid, .gids = a.num_gids, .machine = a.machine.data },
+        .auth_sys => |a| .{ .flavor = flavor, .uid = a.uid, .gid = a.gid, .gids = a.gids, .machine = a.machine.value },
         .bytes => .{ .flavor = flavor },
     };
-    return .{ .xid = c.xid, .prog = c.prog, .vers = c.vers, .proc = c.procedure, .cred = cred, .args = c.args };
+    return .{ .xid = c.xid, .prog = c.prog, .vers = c.vers, .proc = c.proc, .cred = cred, .args = c.args };
 }
 
 pub fn parseCallPure(record: []const u8) Error!Call {

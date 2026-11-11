@@ -18,7 +18,7 @@ pub fn build(b: *std.Build) void {
 
     // The decoder of the RPC call header and the session arguments: generated
     // from ksy/nfs4_xdr.ksy, or the hand-written reads it replaced.
-    const XdrDecoder = enum { kaitai, pure, none };
+    const XdrDecoder = enum { kaitai, pure, none, stub };
     const xdr = b.option(XdrDecoder, "xdr", "which request decoder to build with (default: kaitai)") orelse .kaitai;
     const options = b.addOptions();
     options.addOption(XdrDecoder, "xdr", xdr);
@@ -38,7 +38,7 @@ pub fn build(b: *std.Build) void {
             .root_source_file = b.path("src/xdr_bench.zig"),
             .target = target,
             .optimize = optimize,
-            .strip = true,
+            .strip = b.option(bool, "bench-strip", "strip the benchmark") orelse true,
         }),
     });
     bench.root_module.addImport("keel", keel.module("keel"));

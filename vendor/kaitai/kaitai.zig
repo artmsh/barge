@@ -53,6 +53,105 @@ pub const Error = error{
     OutOfMemory,
 };
 
+/// The allocator a parse is given: memory that is released all at once.
+///
+/// It is not thread-safe, which is what makes it cheaper than
+/// `std.heap.ArenaAllocator`: an allocation is an add and a compare. It can
+/// start in a buffer of the caller's (usually on the stack), so a small tree
+/// never reaches the heap, and `reset` empties it for the next item of a
+/// caller that reads items one at a time.
+pub const Arena = struct {
+    child: Allocator,
+    /// The chunk being filled, and how much of it is used.
+    chunk: []u8 = &.{},
+    used: usize = 0,
+    /// Heap chunks, newest first; each starts with its header.
+    chunks: ?*Chunk = null,
+    next_len: usize = 2048,
+
+    const Chunk = struct { next: ?*Chunk, len: usize };
+
+    pub fn init(child: Allocator) Arena {
+        return .{ .child = child };
+    }
+
+    /// Starts in `buffer`; the heap is used only for what does not fit.
+    pub fn initBuffer(child: Allocator, buffer: []u8) Arena {
+        return .{ .child = child, .chunk = buffer };
+    }
+
+    pub fn deinit(self: *Arena) void {
+        var chunk = self.chunks;
+        while (chunk) |c| {
+            chunk = c.next;
+            self.child.rawFree(@as([*]u8, @ptrCast(c))[0..c.len], .of(Chunk), @returnAddress());
+        }
+        self.* = undefined;
+    }
+
+    /// Releases everything and starts over in `buffer`, the one the arena
+    /// was given (or an empty one): for a caller that reads items one at a
+    /// time and is done with each before it asks for the next.
+    pub fn reset(self: *Arena, buffer: []u8) void {
+        const child = self.child;
+        self.deinit();
+        self.* = .{ .child = child, .chunk = buffer };
+    }
+
+    pub fn allocator(self: *Arena) Allocator {
+        return .{ .ptr = self, .vtable = &.{ .alloc = alloc, .resize = resize, .remap = remap, .free = free } };
+    }
+
+    fn bump(self: *Arena, len: usize, alignment: std.mem.Alignment) ?[*]u8 {
+        const base = @intFromPtr(self.chunk.ptr);
+        const start = alignment.forward(base + self.used) - base;
+        if (start > self.chunk.len or len > self.chunk.len - start) return null;
+        self.used = start + len;
+        return self.chunk.ptr + start;
+    }
+
+    fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ra: usize) ?[*]u8 {
+        const self: *Arena = @ptrCast(@alignCast(ctx));
+        if (self.bump(len, alignment)) |p| return p;
+        const room = std.math.add(usize, len, @sizeOf(Chunk) + alignment.toByteUnits()) catch return null;
+        const want = @max(self.next_len, room);
+        const raw = self.child.rawAlloc(want, .of(Chunk), ra) orelse return null;
+        const c: *Chunk = @ptrCast(@alignCast(raw));
+        c.* = .{ .next = self.chunks, .len = want };
+        self.chunks = c;
+        self.chunk = raw[0..want];
+        self.used = @sizeOf(Chunk);
+        self.next_len = @min(self.next_len * 2, 1 << 16);
+        return self.bump(len, alignment);
+    }
+
+    fn isLast(self: *Arena, memory: []u8) bool {
+        return self.chunk.len != 0 and memory.ptr + memory.len == self.chunk.ptr + self.used;
+    }
+
+    fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) bool {
+        _ = alignment;
+        _ = ra;
+        const self: *Arena = @ptrCast(@alignCast(ctx));
+        if (!self.isLast(memory)) return new_len <= memory.len;
+        const start = @intFromPtr(memory.ptr) - @intFromPtr(self.chunk.ptr);
+        if (new_len > self.chunk.len - start) return false;
+        self.used = start + new_len;
+        return true;
+    }
+
+    fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ra: usize) ?[*]u8 {
+        return if (resize(ctx, memory, alignment, new_len, ra)) memory.ptr else null;
+    }
+
+    fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ra: usize) void {
+        _ = alignment;
+        _ = ra;
+        const self: *Arena = @ptrCast(@alignCast(ctx));
+        if (self.isLast(memory)) self.used -= memory.len;
+    }
+};
+
 pub const Stream = struct {
     bytes: []const u8,
     offset: usize = 0,
@@ -112,13 +211,26 @@ pub const Stream = struct {
     // Byte arrays
 
     /// Exactly `count` bytes, borrowed from the underlying buffer.
-    pub fn readBytes(self: *Stream, count: usize) error{EndOfStream}![]const u8 {
+    pub inline fn readBytes(self: *Stream, count: usize) error{EndOfStream}![]const u8 {
         if (count > self.bytes.len - self.offset) return error.EndOfStream;
         const end = self.offset + count;
         const result = self.bytes[self.offset..end];
         self.offset = end;
         self.alignToByte();
         return result;
+    }
+
+    /// Exactly `n` bytes as an array: the storage of a run of fixed-size fields.
+    pub inline fn take(self: *Stream, comptime n: usize) error{EndOfStream}!*const [n]u8 {
+        return (try self.readBytes(n))[0..n];
+    }
+
+    /// Leaves `left` bits of `byte` pending, as a bit-sized read that stopped
+    /// inside it would: the low bits when read most significant bit first, the
+    /// high bits otherwise.
+    pub fn pendBits(self: *Stream, byte: u8, comptime left: u4, comptime msb_first: bool) void {
+        self.bits_left = left;
+        self.bits = if (msb_first) byte & ((@as(u8, 1) << left) - 1) else byte >> (8 - left);
     }
 
     /// Everything up to the end of the stream.
@@ -160,64 +272,83 @@ pub const Stream = struct {
 
     // Integers and floats
 
-    fn readInt(self: *Stream, comptime T: type, comptime endian: std.builtin.Endian) error{EndOfStream}!T {
+    inline fn readInt(self: *Stream, comptime T: type, comptime endian: std.builtin.Endian) error{EndOfStream}!T {
         const n = @divExact(@typeInfo(T).int.bits, 8);
-        return std.mem.readInt(T, (try self.readBytes(n))[0..n], endian);
+        return load(T, (try self.readBytes(n))[0..n], endian);
     }
 
-    pub fn readU1(self: *Stream) error{EndOfStream}!u8 {
+    pub inline fn readU1(self: *Stream) error{EndOfStream}!u8 {
         return (try self.readBytes(1))[0];
     }
-    pub fn readS1(self: *Stream) error{EndOfStream}!i8 {
+    pub inline fn readS1(self: *Stream) error{EndOfStream}!i8 {
         return @bitCast((try self.readBytes(1))[0]);
     }
-    pub fn readU2le(self: *Stream) error{EndOfStream}!u16 {
+    pub inline fn readU2le(self: *Stream) error{EndOfStream}!u16 {
         return self.readInt(u16, .little);
     }
-    pub fn readU2be(self: *Stream) error{EndOfStream}!u16 {
+    pub inline fn readU2be(self: *Stream) error{EndOfStream}!u16 {
         return self.readInt(u16, .big);
     }
-    pub fn readU4le(self: *Stream) error{EndOfStream}!u32 {
+    pub inline fn readU4le(self: *Stream) error{EndOfStream}!u32 {
         return self.readInt(u32, .little);
     }
-    pub fn readU4be(self: *Stream) error{EndOfStream}!u32 {
+    pub inline fn readU4be(self: *Stream) error{EndOfStream}!u32 {
         return self.readInt(u32, .big);
     }
-    pub fn readU8le(self: *Stream) error{EndOfStream}!u64 {
+    pub inline fn readU8le(self: *Stream) error{EndOfStream}!u64 {
         return self.readInt(u64, .little);
     }
-    pub fn readU8be(self: *Stream) error{EndOfStream}!u64 {
+    pub inline fn readU8be(self: *Stream) error{EndOfStream}!u64 {
         return self.readInt(u64, .big);
     }
-    pub fn readS2le(self: *Stream) error{EndOfStream}!i16 {
+    pub inline fn readS2le(self: *Stream) error{EndOfStream}!i16 {
         return self.readInt(i16, .little);
     }
-    pub fn readS2be(self: *Stream) error{EndOfStream}!i16 {
+    pub inline fn readS2be(self: *Stream) error{EndOfStream}!i16 {
         return self.readInt(i16, .big);
     }
-    pub fn readS4le(self: *Stream) error{EndOfStream}!i32 {
+    pub inline fn readS4le(self: *Stream) error{EndOfStream}!i32 {
         return self.readInt(i32, .little);
     }
-    pub fn readS4be(self: *Stream) error{EndOfStream}!i32 {
+    pub inline fn readS4be(self: *Stream) error{EndOfStream}!i32 {
         return self.readInt(i32, .big);
     }
-    pub fn readS8le(self: *Stream) error{EndOfStream}!i64 {
+    pub inline fn readS8le(self: *Stream) error{EndOfStream}!i64 {
         return self.readInt(i64, .little);
     }
-    pub fn readS8be(self: *Stream) error{EndOfStream}!i64 {
+    pub inline fn readS8be(self: *Stream) error{EndOfStream}!i64 {
         return self.readInt(i64, .big);
     }
-    pub fn readF4le(self: *Stream) error{EndOfStream}!f32 {
+    pub inline fn readF4le(self: *Stream) error{EndOfStream}!f32 {
         return @bitCast(try self.readInt(u32, .little));
     }
-    pub fn readF4be(self: *Stream) error{EndOfStream}!f32 {
+    pub inline fn readF4be(self: *Stream) error{EndOfStream}!f32 {
         return @bitCast(try self.readInt(u32, .big));
     }
-    pub fn readF8le(self: *Stream) error{EndOfStream}!f64 {
+    pub inline fn readF8le(self: *Stream) error{EndOfStream}!f64 {
         return @bitCast(try self.readInt(u64, .little));
     }
-    pub fn readF8be(self: *Stream) error{EndOfStream}!f64 {
+    pub inline fn readF8be(self: *Stream) error{EndOfStream}!f64 {
         return @bitCast(try self.readInt(u64, .big));
+    }
+
+    /// An unsigned integer of `width` bytes, a width only the input knows.
+    /// `allowed` has bit n set for every n the format accepts; any other size
+    /// reads nothing and gives null.
+    pub fn readSized(self: *Stream, comptime endian: std.builtin.Endian, width: i64, allowed: u16) error{EndOfStream}!?u64 {
+        if (width < 0 or width > 8 or (@as(u16, 1) << @intCast(width)) & allowed == 0) return null;
+        return try self.readUint(endian, @intCast(width));
+    }
+
+    /// An unsigned integer of `width` bytes (at most 8), for a field whose
+    /// width the input decides: one read whatever the width turns out to be.
+    pub fn readUint(self: *Stream, comptime endian: std.builtin.Endian, width: usize) error{EndOfStream}!u64 {
+        const bytes = try self.readBytes(width);
+        var value: u64 = 0;
+        for (bytes, 0..) |b, i| {
+            value = if (endian == .big) value << 8 | b else value | @as(u64, b) << @intCast(8 * i);
+        }
+        return value;
     }
 
     /// One byte at an absolute position, without moving the cursor.
@@ -617,9 +748,205 @@ pub fn bytesIndexOf(bytes: []const u8, byte: i64) i64 {
     return if (std.mem.findScalar(u8, bytes, b)) |i| @intCast(i) else -1;
 }
 
+/// A list of a given length that was not read: the stream at its first item
+/// that is still to come, and how many are. The generated `next<Name>` reads
+/// one.
+pub const Counted = struct {
+    left: usize,
+    io: Stream,
+};
+
 /// Storage for a repeated field: room for `count` items, capped by what the
 /// stream could still hold so that a hostile count cannot reserve memory the
 /// input never backs.
 pub fn listCapacity(io: *const Stream, count: usize) usize {
     return @min(count, io.size() - io.pos());
+}
+
+// Storage for repeated fields that does not multiply with the item type: the
+// allocation and growth below are compiled once, whatever a parser repeats.
+
+noinline fn allocErased(arena: Allocator, count: usize, item_size: usize, alignment: std.mem.Alignment) error{OutOfMemory}![*]u8 {
+    const bytes = std.math.mul(usize, count, item_size) catch return error.OutOfMemory;
+    if (bytes == 0) return @ptrFromInt(alignment.toByteUnits());
+    return arena.rawAlloc(bytes, alignment, @returnAddress()) orelse error.OutOfMemory;
+}
+
+noinline fn growErased(arena: Allocator, ptr: *[*]u8, capacity: *usize, item_size: usize, alignment: std.mem.Alignment) error{OutOfMemory}!void {
+    const old = capacity.*;
+    const new = old + old / 2 + 4;
+    const old_mem = ptr.*[0 .. old * item_size];
+    const new_bytes = std.math.mul(usize, new, item_size) catch return error.OutOfMemory;
+    if (old != 0 and arena.rawResize(old_mem, alignment, new_bytes, @returnAddress())) {
+        capacity.* = new;
+        return;
+    }
+    const fresh = arena.rawAlloc(new_bytes, alignment, @returnAddress()) orelse return error.OutOfMemory;
+    @memcpy(fresh[0..old_mem.len], old_mem);
+    if (old != 0) arena.rawFree(old_mem, alignment, @returnAddress());
+    ptr.* = fresh;
+    capacity.* = new;
+}
+
+/// A repeated field being read when its length is not known in advance.
+pub fn List(comptime T: type) type {
+    return struct {
+        items: []T = &.{},
+        capacity: usize = 0,
+
+        const Self = @This();
+        pub const empty: Self = .{};
+
+        pub fn initCapacity(arena: Allocator, capacity: usize) error{OutOfMemory}!Self {
+            if (@sizeOf(T) == 0) return .{};
+            const ptr: [*]T = @ptrCast(@alignCast(try allocErased(arena, capacity, @sizeOf(T), .of(T))));
+            return .{ .items = ptr[0..0], .capacity = capacity };
+        }
+
+        pub fn append(self: *Self, arena: Allocator, item: T) error{OutOfMemory}!void {
+            (try self.addOne(arena)).* = item;
+        }
+
+        /// Makes room for one more item and returns where it goes.
+        pub fn addOne(self: *Self, arena: Allocator) error{OutOfMemory}!*T {
+            if (@sizeOf(T) != 0 and self.items.len == self.capacity) {
+                var ptr: [*]u8 = @ptrCast(self.items.ptr);
+                try growErased(arena, &ptr, &self.capacity, @sizeOf(T), .of(T));
+                self.items.ptr = @ptrCast(@alignCast(ptr));
+            }
+            self.items.len += 1;
+            return &self.items[self.items.len - 1];
+        }
+    };
+}
+
+/// Storage for exactly `count` items that take at least `min_size` bytes of
+/// input each. A count the rest of the stream cannot back is the end-of-stream
+/// error the reads would run into, reported before anything is reserved.
+/// `min_size` is zero when an item can be empty; the generator only says so
+/// for a count that is small by its type.
+pub fn allocItems(comptime T: type, arena: Allocator, io: *const Stream, count: usize, comptime min_size: usize) error{ EndOfStream, OutOfMemory }![]T {
+    if (min_size != 0 and count > (io.size() - io.pos()) / min_size) return error.EndOfStream;
+    const ptr: [*]T = @ptrCast(@alignCast(try allocErased(arena, count, @sizeOf(T), .of(T))));
+    return ptr[0..count];
+}
+
+fn readWords(comptime U: type, comptime endian: std.builtin.Endian, arena: Allocator, io: *Stream, count: usize) error{ EndOfStream, OutOfMemory }![]U {
+    const size = @sizeOf(U);
+    if (count > (io.size() - io.pos()) / size) return error.EndOfStream;
+    const ptr: [*]U = @ptrCast(@alignCast(try allocErased(arena, count, size, .of(U))));
+    const out = ptr[0..count];
+    @memcpy(std.mem.sliceAsBytes(out), io.readBytes(count * size) catch unreachable);
+    if (size > 1 and endian != @import("builtin").cpu.arch.endian()) {
+        for (out) |*v| v.* = @byteSwap(v.*);
+    }
+    return out;
+}
+
+/// `count` integers or floats in one go: one bounds check, one allocation.
+pub fn readArray(comptime T: type, comptime endian: std.builtin.Endian, arena: Allocator, io: *Stream, count: usize) error{ EndOfStream, OutOfMemory }![]T {
+    const U = @Int(.unsigned, @bitSizeOf(T));
+    return @ptrCast(try readWords(U, endian, arena, io, count));
+}
+
+/// `count` integers or floats as a list that is the input itself when the
+/// input already holds them the way this machine does, and a decoded copy
+/// otherwise. Either way the items may be unaligned.
+pub fn readInts(comptime T: type, comptime endian: std.builtin.Endian, arena: Allocator, io: *Stream, count: usize) error{ EndOfStream, OutOfMemory }![]align(1) const T {
+    const size = @sizeOf(T);
+    if (size > 1 and endian != @import("builtin").cpu.arch.endian()) return readArray(T, endian, arena, io, count);
+    if (count > (io.size() - io.pos()) / size) return error.EndOfStream;
+    return std.mem.bytesAsSlice(T, io.readBytes(count * size) catch unreachable);
+}
+
+// Fixed-layout runs: consecutive fields of known size are taken from the
+// stream with one bounds check and picked out of the array.
+
+/// The integer that `bytes` spell. For 1, 2, 4 and 8 bytes this is one
+/// unaligned load: `std.mem.readInt` goes through an array-to-integer
+/// `@bitCast`, which stays a loop over the bytes unless the optimiser unrolls
+/// it, and ReleaseSmall does not.
+pub inline fn load(comptime T: type, bytes: *const [@divExact(@bitSizeOf(T), 8)]u8, comptime endian: std.builtin.Endian) T {
+    if (@sizeOf(T) * 8 != @bitSizeOf(T)) return std.mem.readInt(T, bytes, endian);
+    const value = @as(*align(1) const T, @ptrCast(bytes)).*;
+    return if (endian == @import("builtin").cpu.arch.endian()) value else @byteSwap(value);
+}
+
+/// Bits `[shift, shift + width)` counted from the least significant end of the
+/// big-endian integer that `bytes` spell: a bit field read most significant
+/// bit first.
+pub inline fn bitsBe(comptime n: usize, bytes: *const [n]u8, comptime shift: comptime_int, comptime width: comptime_int) u64 {
+    const U = @Int(.unsigned, 8 * n);
+    return @as(u64, load(U, bytes, .big) >> shift) & bitMask(width);
+}
+
+/// The same for a bit field read least significant bit first.
+pub inline fn bitsLe(comptime n: usize, bytes: *const [n]u8, comptime shift: comptime_int, comptime width: comptime_int) u64 {
+    const U = @Int(.unsigned, 8 * n);
+    return @as(u64, load(U, bytes, .little) >> shift) & bitMask(width);
+}
+
+fn bitMask(comptime width: comptime_int) u64 {
+    return if (width >= 64) std.math.maxInt(u64) else (@as(u64, 1) << width) - 1;
+}
+
+// Handing a parsed value to the application.
+
+/// `src` as a `T`, field by field. A struct takes the fields of `src` that
+/// have its field names and keeps its defaults for the rest; a field `src`
+/// has and `T` lacks is dropped. Along the way an integer widens, becomes a
+/// `bool` (non-zero) or an enum of the same value, an absent optional leaves
+/// the default, and a struct with a field named `value` stands for that
+/// value, which is how a wrapper such as a length-prefixed string unwraps.
+/// Nothing is copied or checked at run time: slices still point where they
+/// did, and a conversion that could lose something does not compile.
+pub fn into(comptime T: type, src: anytype) T {
+    const S = @TypeOf(src);
+    if (S == T) return src;
+    const s = @typeInfo(S);
+    switch (@typeInfo(T)) {
+        .optional => |o| return if (s == .optional) (if (src) |v| into(o.child, v) else null) else into(o.child, src),
+        .bool => if (s == .int) return src != 0,
+        .int => |ti| if (s == .int and ti.signedness == s.int.signedness and ti.bits >= s.int.bits) return src,
+        .@"enum" => |e| switch (s) {
+            .int => return @enumFromInt(into(e.tag_type, src)),
+            .@"enum" => return @enumFromInt(into(e.tag_type, @intFromEnum(src))),
+            else => {},
+        },
+        .@"struct" => |st| if (s == .@"struct") {
+            var out: T = undefined;
+            inline for (st.field_names, st.field_types, st.field_attrs) |name, F, attrs| {
+                const have = @hasField(S, name);
+                const absent = have and @typeInfo(@FieldType(S, name)) == .optional and @typeInfo(F) != .optional;
+                if (have and !absent) {
+                    @field(out, name) = into(F, @field(src, name));
+                } else {
+                    const default = attrs.defaultValue(F) orelse @compileError(@typeName(S) ++ " has nothing for " ++ @typeName(T) ++ "." ++ name);
+                    @field(out, name) = if (absent) (if (@field(src, name)) |v| into(F, v) else default) else default;
+                }
+            }
+            return out;
+        },
+        else => {},
+    }
+    if (s == .@"struct" and @hasField(S, "value")) return into(T, src.value);
+    @compileError("no conversion from " ++ @typeName(S) ++ " to " ++ @typeName(T));
+}
+
+/// Sets the fields of `dst` that `src` has by the same name, each converted
+/// as `into` converts it.
+pub fn update(dst: anytype, src: anytype) void {
+    const D = @TypeOf(dst.*);
+    inline for (@typeInfo(@TypeOf(src)).@"struct".field_names) |name| {
+        if (@hasField(D, name)) @field(dst, name) = into(@FieldType(D, name), @field(src, name));
+    }
+}
+
+/// `err` as a member of `Set`, or null when it is not one. Lets a caller
+/// pass on the errors a description names (`-error`) and fold the rest.
+pub fn errorIn(comptime Set: type, err: anyerror) ?Set {
+    inline for (@typeInfo(Set).error_set.error_names.?) |name| {
+        if (err == @field(anyerror, name)) return @field(anyerror, name);
+    }
+    return null;
 }
