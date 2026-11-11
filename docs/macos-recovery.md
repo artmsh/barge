@@ -72,8 +72,13 @@ mounting `vers=4.1,port=PORT,timeo=10,retrans=2` (hard, attribute cache on) and
 running `macos_held_read.py`. An nft rule that drops the Mac's traffic to the
 port in both directions stood in for sleep. That is not the same as sleep: the
 Mac's TCP keeps retransmitting, and a sleeping Mac does not. Each run kept its
-server log (per-operation lines) and a pcap. Counts are for the 60 s after
-traffic resumed.
+server log (per-operation lines) and a pcap. Counts run to 60 s after the
+block ended, or, for (b) and (d), to 60 s after the conflicting append returned,
+which made those windows about 86 s and 73 s after traffic resumed.
+[`tools/recovery/triggers/`](../tools/recovery/triggers/) holds the harness:
+`server.sh` on the Linux host, driven from the Mac by
+`mac_trigger.sh barge|nfsd <label> <kind> <block-s> <observe-s>`. It observes
+from the end of the block, not from the append's return.
 
 | Trigger | main (`bf36e8c`) | With courtesy kept for clients that hold state |
 |---|---|---|
@@ -99,8 +104,9 @@ longest, as nfsd's shrinker does under memory pressure.
 Linux 6.17.13-2-pve kernel nfsd on laptop-mbp. It was set up like barge: 10 s
 lease and grace, an export squashed to 501:1000, the same Mac, mount options,
 probe and nft drop. Counts come from nfsd's tracepoints (`nfsd_compound_status`,
-`nfsd_cb_recall`, `nfsd_mark_client_expired`, `nfsd_clid_purged`) and are for
-the 60 s after traffic resumed:
+`nfsd_cb_recall`, `nfsd_mark_client_expired`, `nfsd_clid_purged`) and run to
+60 s after the conflicting append returned, about 70 s (d) and 75 s (b) after
+traffic resumed:
 
 | Trigger | kernel nfsd |
 |---|---|
@@ -119,3 +125,16 @@ is a possible improvement on nfsd and has not been tried.
 SEQ_MISORDERED for a skipped slot sequence id is what nfsd's `check_slot_seqid`
 answers too.
 
+**In one 5 s `deleg` run each, a recall during a blackout shorter than the
+lease looped the Mac against nfsd but not against barge.** These were smoke
+runs of the committed harness on 2026-11-11, one per server: nfsd's CB_RECALL
+went unanswered, and nfsd set SEQ4_STATUS_BACKCHANNEL_FAULT on the Mac's next
+SEQUENCE. The Mac returned the delegation, started over with a fresh
+EXCHANGE_ID and looped: 6 NO_GRACE, 5 COMPLETE_ALREADY and 6 BAD_STATEID in the
+5 s observed, and no read completed after it. barge does not announce a lost
+backchannel to an apple.com client (`bbc9d0c`) and got the recall reply once
+the block ended. The Mac's DELEGRETURN reused the slot sequence id of a request
+sent during the block and got SEQ_FALSE_RETRY; the Mac tried one reclaim (one
+NO_GRACE, one COMPLETE_ALREADY), reopened the file with CLAIM_FH, and its reads
+went on, 17 in all. barge revoked the unreturned delegation 12.8 s after the
+recall.

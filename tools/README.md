@@ -9,7 +9,7 @@ with their shebang's shell; most use zsh. Python probes use Python 3.
 | `delegations/` | Open counts, recalls, replacements, hard links, renames and unprivileged exports |
 | `leases/` | Lease expiry, courtesy clients and readers paused across a lease |
 | `protocol/` | Sessions, reply replay, operation ordering, READDIR verifiers, handles and READLINK |
-| `recovery/` | Restarted servers, persistent client records, reclaim, deny modes and grace periods |
+| `recovery/` | Restarted servers, persistent client records, reclaim, deny modes and grace periods; `triggers/` runs #7's no-restart triggers from a Mac against barge or kernel nfsd |
 | `transport/` | Listener restart and address reuse |
 | `vnfs/` | Batched small-file reads and NFSv4.2 server-side copy |
 | `ci/` | Release provenance, NAS install and the installer's own tests (run by CI) |
