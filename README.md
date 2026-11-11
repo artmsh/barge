@@ -1,21 +1,131 @@
-# barge
+<h1 align="center">barge</h1>
+<p align="center">An NFSv4.1/4.2 server in Zig that serves one directory of a small Linux NAS to Linux and macOS clients.</p>
+<p align="center">
+  <b>Stage:</b> beta · <b>Target:</b> personal, the code of a tutorial · <b>License:</b> <a href="LICENSE">Apache-2.0</a>
+  <br>
+  <a href="#installation">Installation</a> · <a href="#usage">Usage</a> · <a href="#configuration">Configuration</a> · <a href="docs/features.md">Features in depth</a> · <a href="docs/GUIDE.md">Developer guide</a>
+</p>
 
-A small NFSv4.1/4.2 server in Zig 0.17.1, written one part at a time for the
-nas-nfs-server-zig tutorial. It serves one directory
-over TCP without rpcbind, mountd or any kernel support: sessions with a slot reply cache,
-read delegations recalled over the backchannel, a lease, a restart grace period with client
-records, and NFSv4.2 Server Side Copy. Linux and macOS clients mount it as is. Read-only
-unless asked.
-
-## Build and run
-
+```console
+$ mkdir -p share mnt && echo 'hello from barge' > share/notes.txt
+$ barge 20490 share &
+[0] no CLIENTS list: every host that reaches port 20490 may connect
+[0] barge: NFSv4.1 and 4.2 on 0.0.0.0:20490, exporting "share" read-only, …
+[0] no client from the last instance to wait for: no grace period
+…
+$ mount_nfs -o vers=4.1,port=20490,rsize=1048576 127.0.0.1:/ mnt
+…
+[1]     asked:   request 36864 response 1052672 cached 8192 ops 20 slots 64
+[1]     granted: request 36864 response 1052672 cached 4096 ops 20 slots 64
+…
+$ cat mnt/notes.txt
+…
+[4]   READ "/notes.txt" offset 0 count 1048576 -> 17 bytes from the file, eof=true
+hello from barge
 ```
+<p align="center"><sub>Server and client on one Mac (macOS 27); barge's log is trimmed with …</sub></p>
+
+> [!WARNING]
+> **Beta.** A Mac that holds a file open while barge restarts can loop on reclaim until it
+> reboots (#7 (barge#7)), so unmount the Macs before a restart.
+> barge has served one NAS on port 2049 since 2026-11-09; 43 regression tests run in CI on
+> macOS, and the Linux-only paths are checked by the probes in `tools/`. Beta ends when #7 has
+> a restart policy and the open protocol defects (#18, #19, #23) are fixed.
+
+## Rationale
+
+barge was written for a WD My Cloud EX2 NAS with one ARMv7 core and 512 MB of RAM, running
+Alpine on a self-built 6.12 kernel. The NAS served its shares through kernel nfsd at NFSv3
+only, with a 64 KiB `max_block_size`; the request that started the project asked for
+"parallel reads, latest version of protocol and large blocks"
+(lathe-tutorials#54 (lathe-tutorials#54)). Raising either limit
+meant stopping the server that held the data or rebuilding the kernel. NFSv4.1 clients need
+no rpcbind or mountd, so a second server can run as an ordinary program on its own port beside
+the kernel's. barge is that program, built part by part in the
+nas-nfs-server-zig tutorial, and it has replaced nfsd on
+the NAS since 2026-11-09.
+
+## Features
+
+- Serves one directory at NFSv4.1 (macOS) and NFSv4.2 (Linux) on one TCP port, and grants
+  reads of up to 1 MiB. READ data leaves through `sendfile`; a warm 256 MiB read from the NAS
+  to three wired Linux hosts reached 110.8 MB/s, the gigabit wire.
+- Grants read delegations backed by kernel read leases and inotify, and recalls them over the
+  back channel when the file changes on the NAS, also after a Linux client's connection
+  drops. Delegations need a Linux server.
+- Keeps handles valid across restarts and folder renames: a handle is the kernel's file handle
+  plus a SipHash tag keyed by `barge.key`. After a restart, the clients recorded in
+  `barge.clients/` reclaim their opens and delegations in a grace period that ends when the
+  last of them sends RECLAIM_COMPLETE.
+- With WRITABLE, creates, writes, renames, links and removes files, sets attributes, and holds
+  byte-range locks; a full disk or quota reaches the client as NOSPC or DQUOT.
+- Implements NFSv4.2 server-side COPY through `copy_file_range` (a 128 MiB `cp` takes 3.76 s
+  as 32 COPYs, against 4.91 s as 128 WRITEs at 4.1), plus SEEK, ALLOCATE, DEALLOCATE,
+  READ_PLUS, and CLONE where the filesystem has reflinks (btrfs; ext4 returns NOTSUPP).
+- Stores the extended attributes a Mac writes through a `namedattr` mount as the file's
+  `user.*` xattrs, instead of `._` AppleDouble files.
+
+Each feature, with its measurements and reasons, is in [docs/features.md](docs/features.md).
+
+## Comparison
+
+Compared with Linux kernel nfsd at v6.12 and NFS-Ganesha V15.11, from their source and
+configuration reference.
+
+| | barge | [Linux nfsd](https://github.com/torvalds/linux/tree/v6.12/fs/nfsd) 6.12 | [NFS-Ganesha](https://github.com/nfs-ganesha/nfs-ganesha) V15.11 |
+|---|---|---|---|
+| Runs as | a user-space process (Zig) | part of the kernel | a user-space daemon (C) |
+| NFS versions | 4.1, 4.2 | 3, 4.0, 4.1, 4.2 | 3, 4.0, 4.1, 4.2 |
+| Exports | one directory; one uid:gid for every client, or barge's own | many in `/etc/exports`, options per export and client | many `EXPORT` blocks, options per export and client |
+| Security | AUTH_SYS, credentials not used; IPv4 host list | AUTH_SYS, Kerberos (krb5, krb5i, krb5p), RPC over TLS | AUTH_SYS, Kerberos, RPC over TLS |
+
+nfsd and NFS-Ganesha are the choice for NFSv3 or 4.0 clients, Kerberos, or several exports
+with their own options (open for barge as #27 (barge#27)); Ganesha
+also serves 9P and pNFS.
+
+## Requirements
+
+- Zig 0.17.1 exactly, to build; CI checks the version.
+- Linux, with barge running as root, for read delegations, kernel file handles, SQUASH,
+  ALLOCATE and CLONE (`open_by_handle_at` needs CAP_DAC_READ_SEARCH). A macOS build serves
+  without them.
+- Clients that speak NFSv4.1 or 4.2; there is no NFSv3 or 4.0.
+
+## Installation
+
+```sh
+git clone https://github.com/artmsh/barge.git
+cd barge
 zig build -Doptimize=ReleaseFast
-zig build test
-./zig-out/bin/barge PORT DIR WORKERS SLOTS LEASE WRITABLE BUFFERS SQUASH LOG DELEGATIONS CLIENTS
+install -m 755 zig-out/bin/barge ~/.local/bin/
 ```
 
-Every argument is optional and positional.
+For the NAS, `zig build -Doptimize=ReleaseSafe -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a --prefix nas`
+cross-builds a static ARM binary, and [nas/openrc](nas/openrc/README.md) installs it as an
+OpenRC service. CI installs every passing commit on `main` but never restarts the service.
+
+## Usage
+
+Start barge from the directory that should hold its state; the second argument is the
+export. Linux mounts with `sudo mount -t nfs -o vers=4.2,port=20490 HOST:/ /mnt/barge`; on a
+Mac, `mount_nfs -o vers=4.1,port=20490,rsize=1048576,namedattr HOST:/ DIR` runs as your own user. Finder's
+"Connect to Server" (`nfs://`) fails with -5014, because there is no mountd.
+
+barge writes into the directory it is started from, not into the export: `barge.key`
+(handle MAC key, created on first start; a new key makes every client's handles STALE),
+`barge.clients/` (one record per client, drives the grace period after a restart),
+`barge.deny` (present while a grace period is in force). Start it from the same directory
+every time, so the key and the records survive restarts. On Linux, `kill -USR1` turns the
+per-operation log on and off without a restart.
+
+## Configuration
+
+```sh
+barge PORT DIR WORKERS SLOTS LEASE WRITABLE BUFFERS SQUASH LOG DELEGATIONS CLIENTS
+```
+
+Every argument is optional and positional. On the NAS they are the `BARGE_*` variables in
+`/etc/conf.d/barge` ([barge.confd](nas/openrc/barge.confd)).
 
 | arg | default | meaning |
 |---|---|---|
@@ -31,76 +141,31 @@ Every argument is optional and positional.
 | DELEGATIONS | 1 | `0` disables read delegation grants for controlled diagnostics |
 | CLIENTS | 0 | IPv4 hosts and CIDR networks that may connect, separated by commas (`192.168.88.10,10.1.0.0/16`); other peers are disconnected at accept. `0` = every host, which barge logs at start |
 
-```
-sudo mount -t nfs -o vers=4.2,port=20490 HOST:/ /mnt/barge
-```
+## Scope
 
-barge writes into the directory it is started from, not into the export: `barge.key`
-(handle MAC key, created on first start; a new key makes every client's handles STALE),
-`barge.clients/` (one record per client, drives the grace period after a restart),
-`barge.deny` (present while a grace period is in force). Start it from the same directory
-every time, so the key and the records survive restarts.
+For the author's NAS and its Linux and macOS clients, and for readers of the tutorial (its
+per-part trees are on branch `part-13`); for other needs see [Comparison](#comparison).
+Personal tool, published as-is; the [issues](https://github.com/artmsh/barge/issues) are the author's task list.
 
-SETATTR supports truncation, modes, ownership and timestamps. NFSv4.2 SEEK,
-ALLOCATE/DEALLOCATE, READ_PLUS (data and holes) and filesystem-dependent CLONE
-are implemented. Linux fallocate supplies allocation and hole punching; CLONE
-uses native reflinks (btrfs works; ext4 returns NOTSUPP). macOS server builds
-return NOTSUPP for allocation and CLONE. Byte-range locks are barge's own: they order NFS clients, not processes on the server. The NAS service is in `nas/openrc/`.
+## Limitations
 
-Up to 64 live owners retain independent sessions; a 65th live owner receives
-RESOURCE. Recovery records are synced once before each owner first receives
-state; stateless sessions and anonymous reads create none.
+- Macs and restarts (#7 (barge#7)): see [docs/macos-recovery.md](docs/macos-recovery.md).
+- Throughput is single-core bound per connection: on the NAS's one core, 1 to 8 workers read
+  at the same speed.
+- Byte-range locks are barge's own: they order NFS clients, not processes on the server.
+- The RFC 8276 xattr operations from Linux answer NOTSUPP; only the Mac's named attributes work.
+- Without SQUASH, owners must be numeric (`user@domain` gets BADOWNER).
 
-macOS restart recovery can still livelock (#7 (barge#7)),
-including with delegation grants disabled. Automated installs do not restart
-the running service.
+The full list, with issue links, is under [Known limits](docs/features.md#known-limits).
 
-Delegations need Linux (inotify, `open_by_handle_at`); on macOS the server runs without
-them. Throughput is single-core bound per connection.
+## Development
 
-## Layout
-
-```
-src/main.zig         arguments, startup and accept loop
-src/transport.zig    TCP workers, buffer pool and sendfile
-src/xdr.zig          XDR encoding and decoding
-src/rpc.zig          ONC RPC framing and authentication
-src/export.zig       filesystem handles and export access
-src/log.zig          worker-prefixed logging
-src/nfs/             protocol, state and operations (see below)
-src/tests.zig        server regression tests, run by zig build test
-build.zig            build, run, test
-tools/               tutorial experiments and protocol probes, grouped by topic
-nas/bin/             cross-built binaries for the NAS (gitignored)
+```sh
+zig build test
+zig fmt --check src build.zig build.zig.zon
+zig build test-build -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a
 ```
 
-`src/nfs/server.zig` owns the shared state and exposes its methods through aliases
-to the domain modules. `protocol.zig` re-exports the NFSv4 numbers from [keel](https://github.com/artmsh/keel) and defines channel limits;
-`compound.zig` dispatches operations; `clients.zig` handles identities, leases,
-sessions and reply caches; `opens.zig` handles open owners and stateids;
-`locks.zig` handles byte-range locks, OPEN_DOWNGRADE and TEST/FREE_STATEID;
-`delegations.zig` handles kernel leases and recalls; `files.zig` handles metadata,
-directory listings, READ, WRITE, COMMIT and COPY; `attributes.zig` encodes
-attributes; `recovery.zig` handles persistent records and restart grace;
-`extended.zig` implements sparse files, allocation and CLONE; `named.zig` serves named
-attributes (OPENATTR) as the file's `user.*` xattrs; `background.zig` runs the sweeper and
-Linux notification loop.
-
-The [tools guide](tools/README.md) lists experiment groups and invocation examples.
-
-Branch `part-13` holds the clean per-part trees of the tutorial (Parts 6 to 13); `main`
-is Part 13 with every exercise merged in, plus the production work the tutorial does not
-cover (issues #1-#9: squash, SETATTR, locks, named attributes, NFSv4.2 extras, CI).
-[docs/features.md](docs/features.md) says what barge does and why, with known limits.
-
-## Clients
-
-[tender](https://github.com/artmsh/tender) (`~/projects/tender`) is the reference implementation of the client
-side: the same protocol as barge, written from the client's end in Zig 0.17, with a C ABI and a Babashka
-namespace. Read it before changing what barge sends a client (EXCHANGE_ID, CREATE_SESSION, SEQUENCE,
-READDIR with attributes, READ with the anonymous stateid), and before writing a new client for barge,
-because glance, vitrine and cine build on it. Its `scripts/smoke.sh` starts a barge on a fixture tree and
-checks a walk, byte-identical reads and that no OPEN reached the server, so it is the quickest check that a
-server change still serves a real client. Both take the NFSv4 numbers from
-[keel](https://github.com/artmsh/keel). Each still carries its own copy of XDR and ONC RPC; [docs/shared-core.md](docs/shared-core.md)
-lays out moving those into keel too.
+`zig build test` runs 43 tests against a temporary directory; `test-build` builds them for the
+NAS, the back-channel ones included. Probes and benchmarks are in [tools](tools/README.md);
+source layout and the [tender](https://github.com/artmsh/tender) client are in [docs/GUIDE.md](docs/GUIDE.md).
