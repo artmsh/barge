@@ -231,7 +231,7 @@ This file describes `main` at `aa915ce`. From `fc32cfe` on, main goes beyond the
   - **Probes and benchmarks.** Grouped by topic in [tools](../tools/README.md). The `tools/protocol/*acceptance.py` probes need a disposable export.
   - **Tutorial trees.** Branch `part-13` holds the tutorial's own tree for each of Parts 6–13. Main carries the exercises and the production work on top.
 
-  (P1–P13, #1)
+  (P1–P13, #1, #21)
 
 ## Known limits
 
@@ -252,7 +252,6 @@ This file describes `main` at `aa915ce`. From `fc32cfe` on, main goes beyond the
 | Older and secured clients | No NFSv4.0 (MINOR_VERS_MISMATCH), no Kerberos; without SQUASH, owners must be numeric (`user@domain` gets BADOWNER) |
 | A Mac-hosted barge | Delegations, kernel handles, squash, allocation and CLONE need Linux; a macOS build serves without them |
 | `dot_clean -m` on `private` | Four files still fail with EPERM. The failing run sent barge no named-attribute operation, and nothing has been re-run on a fresh `namedattr` mount; the evidence to collect is in #22 |
-| Probes written for older parts | Out of date with main: <br>• `tools/leases/lease.py` expects RESOURCE at a ninth client; the table holds 64, and it asserts nothing, so it exits 0. `courtesy.py` gives the right results under a stale phase name, `ninth`. <br>• `readdir_verifier.py` expects NOT_SAME; the cookie verifier is ignored, as RFC 8881 §18.23 allows. <br>• `readlink.py` forges path handles, which are now BADHANDLE (#21) |
 
 ## Evidence
 

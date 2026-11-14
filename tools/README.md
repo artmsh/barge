@@ -18,10 +18,6 @@ Shell scripts resolve local Python helpers relative to their own location. Outpu
 files and relative binary/export arguments still use the caller's working directory.
 The protocol probes that share `two_sequence.py` and `readdir_verifier.py` live
 together in `protocol/` and can be run directly without setting `PYTHONPATH`.
-Some protocol probes still expect what an earlier part printed: `readdir_verifier.py`
-expects NOT_SAME (READDIR now ignores the cookie verifier), `readlink.py` assumes
-path handles (a forged path is now BADHANDLE), and
-`leases/lease.py` expects RESOURCE at a ninth client (the table holds 64).
 
 For a server already running locally on port 20490:
 

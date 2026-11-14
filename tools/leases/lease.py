@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
-"""Leases and ownership: a stateid is its client's, a silent client loses everything, a full table expires the silent."""
-import socket, struct, sys, os, time
+"""Stateid ownership, same-verifier EXCHANGE_ID reuse, and non-grace CLAIM_PREVIOUS refusal.
+
+Part 7's tutorial keeps its own 8-client/hard-expiry copy (branch `part-13`);
+64-client capacity and courtesy expiry live in `courtesy.py`. Exits 0 if every
+check matches main, 1 otherwise.
+
+usage: lease.py HOST PORT FILE"""
+import socket, struct, sys, os
 
 def word(v): return struct.pack('>I', v)
 def hyper(v): return struct.pack('>Q', v)
@@ -49,8 +55,8 @@ def reply_body(raw):
     assert r.word() == 0  # success
     return raw[r.p:]
 
-SEQUENCE, PUTROOTFH, GETFH, OPEN, READ, CREATE_SESSION, EXCHANGE_ID = 53, 24, 10, 18, 25, 43, 42
-RECLAIM_COMPLETE = 58
+SEQUENCE, PUTROOTFH, PUTFH, GETFH, OPEN, READ, CLOSE = 53, 24, 22, 10, 18, 25, 4
+CREATE_SESSION, EXCHANGE_ID, DESTROY_SESSION, DESTROY_CLIENTID, RECLAIM_COMPLETE = 43, 42, 44, 57, 58
 
 def results(body):
     """status, {op: status}, and the decoded OPEN stateid / GETFH handle / READ data if present"""
@@ -60,12 +66,13 @@ def results(body):
         op = r.word(); st = r.word(); out[op] = st
         if st != 0: break
         if op == SEQUENCE: r.fixed(16); r.word(); r.word(); r.word(); r.word(); r.word()
-        elif op == PUTROOTFH: pass
+        elif op == PUTROOTFH or op == PUTFH: pass
         elif op == GETFH: out['fh'] = r.opaque()
         elif op == OPEN:
             out['stateid'] = r.fixed(16); r.word(); r.hyper(); r.hyper(); r.word()
             for _ in range(r.word()): r.word()
             r.word()
+        elif op == CLOSE: out['closed'] = r.fixed(16)
         elif op == READ: r.word(); out['data'] = r.opaque()
         else: break
     return status, out
@@ -74,22 +81,25 @@ def seq(sid, seqid, slot): return word(SEQUENCE) + sid + word(seqid) + word(slot
 chan = word(0) + word(1 << 20) + word(1 << 20) + word(4096) + word(16) + word(16) + word(0)
 
 class Client:
-    def __init__(self, name, verifier=None):
-        self.sock = socket.create_connection((host, port)); self.name = name
+    def __init__(self, host, port, name, verifier=None):
+        self.sock = socket.create_connection((host, port), timeout=10); self.name = name
         self.verifier = verifier or os.urandom(8); self.seqid = 0
+        self.clientid = None; self.create_seq = 0; self.sid = None
     def exchange(self):
         body = reply_body(rpc(self.sock, compound([word(EXCHANGE_ID) + self.verifier + opaque(self.name) + word(0) + word(0) + word(0)])))
         r = R(body); r.word(); r.opaque(); r.word(); assert r.word() == EXCHANGE_ID
         st = r.word()
         if st: return st
         self.clientid, self.create_seq = r.hyper(), r.word(); return 0
-    def create(self):
+    def create(self, complete=True):
         body = reply_body(rpc(self.sock, compound([word(CREATE_SESSION) + hyper(self.clientid) + word(self.create_seq) + word(0) + chan + chan + word(0x40000000) + word(1) + word(0) + opaque(b'')])))
         r = R(body); r.word(); r.opaque(); r.word(); assert r.word() == CREATE_SESSION
         st = r.word()
         if st == 0:
             self.sid, self.seqid = r.fixed(16), 0
-            self.send([word(RECLAIM_COMPLETE) + word(0)])  # nothing to reclaim; now it may open
+            if complete:
+                rc, _ = self.send([word(RECLAIM_COMPLETE) + word(0)])  # nothing to reclaim; now it may open
+                assert rc == 0, f'RECLAIM_COMPLETE -> {rc}'
         return st
     def send(self, ops):
         self.seqid += 1
@@ -99,28 +109,63 @@ class Client:
         body = owner + word(claim) + (opaque(name) if claim == 0 else word(0))
         return self.send([word(PUTROOTFH), body, word(GETFH)])
     def read(self, fh, stateid, offset=0, count=4096):
-        return self.send([word(22) + opaque(fh), word(READ) + stateid + hyper(offset) + word(count)])  # PUTFH, READ
+        return self.send([word(PUTFH) + opaque(fh), word(READ) + stateid + hyper(offset) + word(count)])
+    def close(self, fh, stateid):
+        return self.send([word(PUTFH) + opaque(fh), word(CLOSE) + word(0) + stateid])[0]
+    def destroy(self):
+        try:
+            if self.sid is not None:
+                rpc(self.sock, compound([word(DESTROY_SESSION) + self.sid]))
+            if self.clientid is not None:
+                rpc(self.sock, compound([word(DESTROY_CLIENTID) + hyper(self.clientid)]))
+        except OSError:
+            pass
+        finally:
+            self.sock.close()
 
-host, port, name = sys.argv[1], int(sys.argv[2]), sys.argv[3].encode(); wait = int(sys.argv[4]) if len(sys.argv) > 4 else 5
-a, b = Client(b'client A'), Client(b'client B')
-for c in (a, b): assert c.exchange() == 0 and c.create() == 0
-st, ra = a.open(name); print(f'A OPEN {name.decode()} -> {st}, stateid {ra["stateid"][4:8].hex()}...'); fh = ra['fh']
-st, rb = b.open(name); print(f'B OPEN {name.decode()} -> {st}, stateid {rb["stateid"][4:8].hex()}...')
-print("B READ with A's stateid                  ->", b.read(fh, ra['stateid'])[0])
-print("B READ with its own stateid              ->", b.read(fh, rb['stateid'])[0])
-print("A READ with its own stateid              ->", a.read(fh, ra['stateid'])[0])
-idle = [Client(b'idle client %d' % i) for i in range(6)]
-for c in idle: assert c.exchange() == 0
-ninth = Client(b'client I')
-print('ninth EXCHANGE_ID with 8 records in use   ->', ninth.exchange())
-t0 = time.time()
-while time.time() - t0 < wait:
-    time.sleep(1); b.send([word(PUTROOTFH)])  # B renews; A and the six idle ones say nothing
-print(f'{wait} s later, B having renewed every second:')
-print('ninth EXCHANGE_ID again                   ->', ninth.exchange())
-print('A SEQUENCE on its session                 ->', a.send([word(PUTROOTFH)])[0])
-print('A CREATE_SESSION on its clientid          ->', a.create())
-print("B READ with its own stateid              ->", b.read(fh, rb['stateid'])[0])
-old = a.clientid; a.exchange(); print(f'A EXCHANGE_ID again, same verifier -> clientid {a.clientid:x} ({"same" if a.clientid == old else "new"})'); a.create()
-print('A OPEN with CLAIM_PREVIOUS                ->', a.open(name, claim=1)[0])
-st, ra2 = a.open(name); print(f'A OPEN with CLAIM_NULL                    -> {st}, then READ ->', a.read(fh, ra2['stateid'])[0])
+def main():
+    if len(sys.argv) < 4:
+        sys.exit('usage: lease.py HOST PORT FILE')
+    host, port, name = sys.argv[1], int(sys.argv[2]), sys.argv[3].encode()
+    a, b = Client(host, port, b'client A'), Client(host, port, b'client B')
+    fh = state_a = state_b = None
+    try:
+        assert a.exchange() == 0 and a.create() == 0
+        assert b.exchange() == 0 and b.create() == 0
+        st_oa, ra = a.open(name); print(f'A OPEN {name.decode()} -> {st_oa}, stateid {ra["stateid"][4:8].hex()}...')
+        assert st_oa == 0
+        fh, state_a = ra['fh'], ra['stateid']
+        st_ob, rb = b.open(name); print(f'B OPEN {name.decode()} -> {st_ob}, stateid {rb["stateid"][4:8].hex()}...')
+        assert st_ob == 0
+        state_b = rb['stateid']
+
+        st_b_with_a = b.read(fh, state_a)[0]; print("B READ with A's stateid                  ->", st_b_with_a)
+        st_b_own = b.read(fh, state_b)[0]; print("B READ with its own stateid              ->", st_b_own)
+        st_a_own = a.read(fh, state_a)[0]; print("A READ with its own stateid              ->", st_a_own)
+
+        old = a.clientid; st_ex2 = a.exchange(); reused = a.clientid == old
+        print(f'A EXCHANGE_ID again, same verifier -> {st_ex2}, clientid {a.clientid:x} ({"same" if reused else "new"})')
+        st_cr2 = a.create(complete=False)
+        st_prev = a.open(name, claim=1)[0]; print('A OPEN with CLAIM_PREVIOUS                ->', st_prev)
+        st_null, ra2 = a.open(name)
+        if st_null == 0:
+            state_a = ra2['stateid']
+        st_a2 = a.read(fh, ra2['stateid'])[0] if st_null == 0 else None
+        print(f'A OPEN with CLAIM_NULL                    -> {st_null}, then READ ->', st_a2)
+
+        ok = (st_b_with_a == 10025 and st_b_own == 0 and st_a_own == 0
+              and st_ex2 == 0 and reused and st_cr2 == 0
+              and st_prev == 10033 and st_null == 0 and st_a2 == 0)
+        if not ok:
+            print('FAIL: expected B-with-A=10025, own reads=0, same clientid + CREATE_SESSION=0, CLAIM_PREVIOUS=10033, CLAIM_NULL+READ=0')
+        sys.exit(0 if ok else 1)
+    finally:
+        if fh is not None:
+            for c, stid in ((a, state_a), (b, state_b)):
+                if stid is not None and c.sid is not None:
+                    try: c.close(fh, stid)
+                    except OSError: pass
+        a.destroy(); b.destroy()
+
+if __name__ == '__main__':
+    main()
