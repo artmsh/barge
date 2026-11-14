@@ -16,7 +16,19 @@ flock -x 9
 previous=$(cat "$base/sequence" 2>/dev/null || cat "$base/current/sequence" 2>/dev/null || cat "$bin/barge.sequence" 2>/dev/null || echo 0)
 current=$(cat "$base/current/sequence" 2>/dev/null || echo 0)
 [ "$current" -le "$previous" ] || previous=$current
-[ "$sequence" -gt "$previous" ] || { echo 'Superseded deployment; not installed'; exit 0; }
+if [ "$sequence" -le "$previous" ]; then
+    if [ "$sequence" -eq "$current" ] && [ "$(cat "$base/current/sha" 2>/dev/null || true)" = "$source_sha" ]; then
+        if [ "$(cat "$base/sequence" 2>/dev/null || echo 0)" -lt "$sequence" ]; then
+            printf '%s\n' "$sequence" > "$base/.sequence.next"
+            mv -fT "$base/.sequence.next" "$base/sequence"
+            sync
+        fi
+        echo 'Already installed'
+    else
+        echo 'Superseded deployment; not installed'
+    fi
+    exit 0
+fi
 printf '%s  %s\n' "$checksum" "$stage/barge" | sha256sum -c -
 [ "$(od -An -tu1 -j4 -N1 "$stage/barge" | tr -d ' ')" = 1 ]
 [ "$(od -An -tu1 -j18 -N1 "$stage/barge" | tr -d ' ')" = 40 ]
