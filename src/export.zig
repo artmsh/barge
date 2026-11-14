@@ -273,11 +273,17 @@ pub const How = enum { look, read, write, list };
 /// O_LARGEFILE from libc, and a 32-bit kernel (the NAS) then refuses to
 /// open a file over 2 GiB (EOVERFLOW) and stops writes at 2^31-1 (EFBIG);
 /// 64-bit kernels force the flag (#31).
+fn withLargefile(flags: std.os.linux.O) std.os.linux.O {
+    var f = flags;
+    if (@hasField(std.os.linux.O, "LARGEFILE")) f.LARGEFILE = true;
+    return f;
+}
+
 pub fn handleFlags(how: How) std.os.linux.O {
     return switch (how) {
         .look => .{ .PATH = true, .CLOEXEC = true },
-        .read => .{ .LARGEFILE = true, .CLOEXEC = true },
-        .write => .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .LARGEFILE = true, .CLOEXEC = true },
+        .read => withLargefile(.{ .CLOEXEC = true }),
+        .write => withLargefile(.{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }),
         .list => .{ .DIRECTORY = true, .CLOEXEC = true },
     };
 }
@@ -592,13 +598,15 @@ pub fn openWrite(e: *const Export, io: Io, fh: Fh) !Io.File {
 
 pub const Created = struct { fh: Fh, existed: bool };
 
-/// OPEN with create (§18.16.3): `name` in directory `dir`, created with
-/// `mode` if it is not there. `exclusive` (GUARDED, EXCLUSIVE4_1) makes a
-/// name already there NFS4ERR_EXIST; UNCHECKED opens it instead, cut to
-/// zero bytes when the create attributes set size 0 (what O_CREAT|O_TRUNC
-/// sends). The create runs as the squashed client, so permission is the
-/// directory's and the file is the client's.
-pub fn createChild(e: *const Export, dir: Fh, name: []const u8, exclusive: bool, mode: u32, truncate: bool) !Created {
+/// OPEN with create (§18.16.3-4): `name` in directory `dir`, created
+/// with `mode` if it is not there. `exclusive` makes a name already there
+/// NFS4ERR_EXIST unless `verifier` (EXCLUSIVE4, EXCLUSIVE4_1) matches a
+/// size-0 regular file whose `atime`/`mtime` carry it; UNCHECKED opens
+/// it instead, cut to zero bytes when the create attributes set size 0
+/// (what O_CREAT|O_TRUNC sends). The create and verifier timestamps run
+/// as the squashed client, so permission is the directory's and the file
+/// and verifier belong to the client.
+pub fn createChild(e: *const Export, dir: Fh, name: []const u8, exclusive: bool, verifier: ?[8]u8, mode: u32, truncate: bool) !Created {
     var z: [256]u8 = undefined;
     const path = try nameZ(name, &z);
     const dirfd = try e.resolve(&dir, .look);
@@ -608,10 +616,18 @@ pub fn createChild(e: *const Export, dir: Fh, name: []const u8, exclusive: bool,
         const as = e.enter();
         defer e.leave(as);
         const created = openAt(dirfd, path, .create, mode);
-        if (created) |fd| close(fd) else |err| {
-            if (err != error.Exist or exclusive) return err;
-            existed = true;
-            if (truncate) close(try openAt(dirfd, path, .truncate, 0));
+        if (created) |fd| {
+            errdefer close(fd);
+            if (verifier) |v| try setVerifier(fd, v);
+            close(fd);
+        } else |err| {
+            if (err != error.Exist or (exclusive and verifier == null)) return err;
+            if (verifier) |v| {
+                if (!matchesVerifier(dirfd, path, v)) return error.Exist;
+            } else {
+                existed = true;
+                if (truncate) close(try openAt(dirfd, path, .truncate, 0));
+            }
         }
     }
     var fh = try e.handleAt(dirfd, path);
@@ -619,15 +635,48 @@ pub fn createChild(e: *const Export, dir: Fh, name: []const u8, exclusive: bool,
     return .{ .fh = fh, .existed = existed };
 }
 
+fn verifierTimes(verf: [8]u8) struct { atime: i64, mtime: i64 } {
+    // Same layout as Linux nfsd: 31-bit big-endian seconds in mtime/atime, nsec 0.
+    return .{
+        .mtime = @intCast(std.mem.readInt(u32, verf[0..4], .big) & 0x7fff_ffff),
+        .atime = @intCast(std.mem.readInt(u32, verf[4..8], .big) & 0x7fff_ffff),
+    };
+}
+
+fn setVerifier(fd: i32, verf: [8]u8) !void {
+    const t = verifierTimes(verf);
+    if (builtin.os.tag == .linux) {
+        const times = [2]std.os.linux.timespec{
+            .{ .sec = @intCast(t.atime), .nsec = 0 },
+            .{ .sec = @intCast(t.mtime), .nsec = 0 },
+        };
+        try rcCheck(std.os.linux.futimens(fd, &times));
+    } else {
+        const times = [2]std.c.timespec{
+            .{ .sec = @intCast(t.atime), .nsec = 0 },
+            .{ .sec = @intCast(t.mtime), .nsec = 0 },
+        };
+        try rcCheck(std.c.futimens(fd, &times));
+    }
+}
+
+fn matchesVerifier(dirfd: i32, path: [*:0]const u8, verf: [8]u8) bool {
+    const st = statAt(dirfd, path) catch return false;
+    const t = verifierTimes(verf);
+    return st.kind == .file and st.size == 0 and
+        st.atime.sec == t.atime and st.atime.nsec == 0 and
+        st.mtime.sec == t.mtime and st.mtime.nsec == 0;
+}
+
 const OpenHow = enum { create, truncate };
 
 fn openAt(dirfd: i32, path: [*:0]const u8, how: OpenHow, mode: u32) !i32 {
     if (builtin.os.tag == .linux) {
-        const flags: std.os.linux.O = switch (how) {
-            .create => .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .LARGEFILE = true, .CLOEXEC = true },
+        const flags: std.os.linux.O = withLargefile(switch (how) {
+            .create => .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
             // O_NONBLOCK: a delegated file is EWOULDBLOCK, not a wait on the lease break
-            .truncate => .{ .ACCMODE = .WRONLY, .TRUNC = true, .NONBLOCK = true, .NOFOLLOW = true, .LARGEFILE = true, .CLOEXEC = true },
-        };
+            .truncate => .{ .ACCMODE = .WRONLY, .TRUNC = true, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true },
+        });
         const rc = std.os.linux.openat(dirfd, path, flags, mode);
         try rcCheck(rc);
         return @intCast(rc);
@@ -806,7 +855,7 @@ pub const Setter = struct {
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
             // O_NONBLOCK: a delegated file is EWOULDBLOCK (NFS4ERR_DELAY), not a wait
-            const rc = linux.openat(linux.AT.FDCWD, st.z(), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .LARGEFILE = true, .CLOEXEC = true }, 0);
+            const rc = linux.openat(linux.AT.FDCWD, st.z(), withLargefile(.{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }), 0);
             try rcCheck(rc);
             defer close(@intCast(rc));
             try rcCheck(linux.ftruncate(@intCast(rc), @intCast(size)));
