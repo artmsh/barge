@@ -125,7 +125,7 @@ This file describes `main` at `aa915ce`. From `fc32cfe` on, main goes beyond the
 - … create, write, rename, link and delete files, in order to use the NAS as the primary server and not a read cache. Writes need a server started with WRITABLE (on at the NAS), which governs every change. Details:
   - **WRITE and COMMIT.** WRITE asked to be stable fsyncs; COMMIT fsyncs the whole file.
   - **A full disk or a quota.** WRITE, COPY and COMMIT answer NOSPC, DQUOT, FBIG or IO for ENOSPC, EDQUOT, EFBIG and EIO, so the client says "No space left on device" where it said "Input/output error" (Mac `dd`) or "Remote I/O error" (Linux `dd`, `cp`), measured on a 48 MiB loop-mounted ext4 from laptop-mbp and the Mac. A failed fsync is an error, never OK. Any failed write, copy or sync also moves the write verifier on (its boot half stays), as nfsd's `nfsd_reset_write_verifier` does, so a client resends UNSTABLE data that may not have reached the disk instead of trusting its COMMIT. (#15)
-  - **OPEN create modes.** OPEN creates files under UNCHECKED, GUARDED and EXCLUSIVE4_1. EXCLUSIVE4_1 is what `O_EXCL` sends at 4.1 and 4.2; without it, `cp` failed with error 524.
+  - **OPEN create modes.** OPEN creates files under UNCHECKED, GUARDED, EXCLUSIVE4 and EXCLUSIVE4_1, keeping the 8-byte exclusive create verifier in `atime`/`mtime` so retries past the slot cache succeed, and checking grace before creating (#19). EXCLUSIVE4_1 is what `O_EXCL` sends at 4.1 and 4.2; without it, `cp` failed with error 524.
   - **umask 0.** barge clears its own umask because the client already applied its own to the mode it sends.
   - **CREATE** makes directories and symlinks.
 
@@ -248,7 +248,6 @@ This file describes `main` at `aa915ce`. From `fc32cfe` on, main goes beyond the
 | A Mac that removes a file it still has open | barge frees the inode, and PUTFH answers STALE to the CLOSE that follows, which the Mac retries forever. Seen with `xattr -w` on a mount without `namedattr`, where the Mac's AppleDouble `._` file is removed while open (#23) |
 | Reflink on the NAS | The export is ext4, so CLONE is NOTSUPP and every `cp` spends one refused CLONE before COPY |
 | READ_PLUS | Checked on the wire only; no kernel client has used it yet |
-| Retried exclusive create | The EXCLUSIVE4 and EXCLUSIVE4_1 verifiers are not kept: a retry the slot cache misses, after a restart or a released client, gets EXIST for the file its own first attempt made. OPEN with create also makes the file before it checks grace (#19) |
 | Older and secured clients | No NFSv4.0 (MINOR_VERS_MISMATCH), no Kerberos; without SQUASH, owners must be numeric (`user@domain` gets BADOWNER) |
 | A Mac-hosted barge | Delegations, kernel handles, squash, allocation and CLONE need Linux; a macOS build serves without them |
 | `dot_clean -m` on `private` | Four files still fail with EPERM. The failing run sent barge no named-attribute operation, and nothing has been re-run on a fresh `namedattr` mount; the evidence to collect is in #22 |

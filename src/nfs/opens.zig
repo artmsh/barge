@@ -150,6 +150,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     const start = current.* orelse return result(w, .open, .nofilehandle);
     const creating = opentype != 0; // OPEN4_CREATE
     var exclusive = false;
+    var verifier: ?[8]u8 = null;
     var attrs: Attrs.Settable = .{};
     if (creating) {
         const mode = try r.word(); // createmode4
@@ -159,14 +160,16 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 error.BadOwner => return result(w, .open, .badowner),
                 else => return err,
             },
-            2 => _ = try r.fixed(8), // EXCLUSIVE4: an 8-byte create verifier, ignored
+            2 => verifier = (try r.fixed(8))[0..8].*, // EXCLUSIVE4: 8-byte create verifier stored in atime/mtime
             3 => { // EXCLUSIVE4_1: a verifier then a fattr4 -- what O_EXCL sends on 4.1 and 4.2
-                _ = try r.fixed(8); // createverf4, ignored: barge keeps no verifier
+                verifier = (try r.fixed(8))[0..8].*;
                 attrs = Attrs.readSettable(r, s.export_dir.squash) catch |err| switch (err) {
                     error.AttrNotSupp => return result(w, .open, .attrnotsupp),
                     error.BadOwner => return result(w, .open, .badowner),
                     else => return err,
                 };
+                // §18.16.4: EXCLUSIVE4_1 keeps the verifier in atime/mtime, so createattrs cannot set them
+                if (attrs.atime != null or attrs.mtime != null) return result(w, .open, .inval);
             },
             else => {
                 log("  OPEN createmode {d} -> notsupp", .{mode});
@@ -186,6 +189,18 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     if (share_deny > 3) return result(w, .open, .inval); // §18.16.3
     const client = s.findClient(seq.clientid) orelse return result(w, .open, .stale_clientid);
     const claim = try r.word();
+    if (claim != 1) {
+        // Check grace before creating so a refused OPEN leaves no file behind (§8.4.2.1).
+        if (!client.reclaimed) {
+            log("  OPEN \"{s}\" claim {d} before this client's RECLAIM_COMPLETE -> grace", .{ start.label(), claim });
+            return result(w, .open, .grace);
+        }
+        // and during the grace period, anything a reclaim could conflict with
+        if (s.inGrace() and (share_deny & deny_read != 0 or s.deny_grace)) {
+            log("  OPEN \"{s}\" deny {d} in the grace period{s} -> grace", .{ start.label(), share_deny, if (s.deny_grace) ", after an instance that denied reads" else "" });
+            return result(w, .open, .grace);
+        }
+    }
     var reclaim_deleg: u32 = 0;
     var dir_before: u64 = 0;
     var created = false;
@@ -211,7 +226,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             if (pst.kind != .directory) return result(w, .open, .notdir); // nfsd: fh_verify(..., S_IFDIR, ...)
             dir_before = pst.change();
             if (creating) {
-                const made = s.export_dir.createChild(start, name, exclusive, attrs.mode orelse 0o644, attrs.size != null) catch |err| {
+                const made = s.export_dir.createChild(start, name, exclusive, verifier, attrs.mode orelse 0o644, attrs.size != null) catch |err| {
                     log("  OPEN create \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
                     return result(w, .open, if (err == error.WouldBlock) .delay else fsStatus(err));
                 };
@@ -252,20 +267,6 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             return result(w, .open, .notsupp);
         },
     };
-    if (claim != 1) {
-        // §8.4.2.1: "NFS4ERR_GRACE must always be returned to clients
-        // attempting a non-reclaim lock request before doing their own
-        // global RECLAIM_COMPLETE"
-        if (!client.reclaimed) {
-            log("  OPEN \"{s}\" claim {d} before this client's RECLAIM_COMPLETE -> grace", .{ fh.label(), claim });
-            return result(w, .open, .grace);
-        }
-        // and during the grace period, anything a reclaim could conflict with
-        if (s.inGrace() and (share_deny & deny_read != 0 or s.deny_grace)) {
-            log("  OPEN \"{s}\" deny {d} in the grace period{s} -> grace", .{ fh.label(), share_deny, if (s.deny_grace) ", after an instance that denied reads" else "" });
-            return result(w, .open, .grace);
-        }
-    }
     const want = share_access & 0xff00; // §18.16.3: OPEN4_SHARE_ACCESS_WANT_*
     if (share_access & 0x2 != 0 and !s.writable) { // OPEN4_SHARE_ACCESS_WRITE
         log("  OPEN \"{s}\" for write on a read-only export -> rofs", .{fh.label()});
@@ -332,6 +333,10 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     var attrset: Attrs.Bitmap = .{};
     if (created and attrs.mode != null) attrset.set(Attrs.A.mode);
     if (attrs.size != null) attrset.set(Attrs.A.size);
+    if (created and verifier != null and fh.named() == .plain) {
+        attrset.set(Attrs.A.time_access);
+        attrset.set(Attrs.A.time_modify);
+    }
     try attrset.write(w);
     const i = deleg orelse {
         try w.word(0); // OPEN_DELEGATE_NONE

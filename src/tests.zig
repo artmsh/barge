@@ -2544,7 +2544,239 @@ test "a CB_RECALL answered NFS4ERR_DELAY goes again later with the same CB_SEQUE
 }
 
 test "every handle open that reads or writes data asks for O_LARGEFILE, which a 32-bit kernel needs past 2 GiB (#31)" {
-    try std.testing.expect(Export.handleFlags(.read).LARGEFILE);
-    try std.testing.expect(Export.handleFlags(.write).LARGEFILE);
-    try std.testing.expect(!Export.handleFlags(.look).LARGEFILE);
+    if (@hasField(std.os.linux.O, "LARGEFILE")) {
+        try std.testing.expect(Export.handleFlags(.read).LARGEFILE);
+        try std.testing.expect(Export.handleFlags(.write).LARGEFILE);
+        try std.testing.expect(!Export.handleFlags(.look).LARGEFILE);
+    }
+}
+
+const ExclCreateAttrs = union(enum) { none, empty, mode: u32, time_modify };
+
+fn openExcl(c: *Comp, srv: *Nfs4.Server, conn: *Connection, owner: []const u8, name: []const u8, access: u32, deny: u32, createmode: u32, verf: [8]u8, attrs: ExclCreateAttrs) !struct { status: u32, sid: Nfs4.Server.Stateid, attrset: [2]u32 } {
+    var a = try c.begin(srv, 2);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.open));
+    try a.word(0);
+    try a.word(access);
+    try a.word(deny);
+    try a.hyper(1);
+    try a.bytes(owner);
+    try a.word(1); // OPEN4_CREATE
+    try a.word(createmode);
+    try a.fixed(&verf);
+    switch (attrs) {
+        .none => {},
+        .empty => try emptyAttrs(a),
+        .mode => |m| {
+            try a.word(2);
+            try a.word(0);
+            try a.word(1 << (Nfs4.nfs4.Attr.mode - 32));
+            var v: [4]u8 = undefined;
+            std.mem.writeInt(u32, &v, m, .big);
+            try a.bytes(&v);
+        },
+        .time_modify => {
+            try a.word(2);
+            try a.word(0);
+            try a.word(1 << (Nfs4.nfs4.Attr.time_modify_set - 32));
+            var v: [4]u8 = undefined;
+            std.mem.writeInt(u32, &v, 0, .big); // SET_TO_SERVER_TIME4
+            try a.bytes(&v);
+        },
+    }
+    try a.word(0); // CLAIM_NULL
+    try a.bytes(name);
+    var res = try c.run(srv, conn);
+    if (res.status != 0) return .{ .status = res.status, .sid = undefined, .attrset = .{ 0, 0 } };
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .open, .ok);
+    const sid = try Nfs4.Server.readStateid(&res.r);
+    _ = try res.r.fixed(4 + 16);
+    _ = try res.r.word();
+    const words = try res.r.word();
+    var set: [2]u32 = .{ 0, 0 };
+    for (0..words) |i| {
+        const x = try res.r.word();
+        if (i < 2) set[i] = x;
+    }
+    return .{ .status = 0, .sid = sid, .attrset = set };
+}
+
+fn lookupFh(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, buf: []u8) ![]const u8 {
+    var a = try c.begin(srv, 3);
+    try lookupPath(a, &.{name});
+    try a.word(@backingInt(Nfs4.Op.getfh));
+    var res = try c.run(srv, conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .lookup, .ok);
+    try expectOp(&res.r, .getfh, .ok);
+    const wire = try res.r.bytes();
+    @memcpy(buf[0..wire.len], wire);
+    return buf[0..wire.len];
+}
+
+test "EXCLUSIVE4_1 and EXCLUSIVE4 store the verifier in atime/mtime so retries across a new session or restart succeed, keeping #14's mode exemption (#19)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+
+    const verf1: [8]u8 = .{ 0x89, 0xab, 0xcd, 0xef, 0xf1, 0x23, 0x45, 0x67 };
+    const verf2: [8]u8 = .{ 0x09, 0xab, 0xcd, 0xee, 0xf1, 0x23, 0x45, 0x67 };
+    const want_mtime: i64 = 0x09ab_cdef;
+    const want_atime: i64 = 0x7123_4567;
+    const excl4_mask: u32 = (@as(u32, 1) << (Nfs4.nfs4.Attr.time_access - 32)) | (@as(u32, 1) << (Nfs4.nfs4.Attr.time_modify - 32));
+    const excl41_mask: u32 = excl4_mask | (@as(u32, 1) << (Nfs4.nfs4.Attr.mode - 32));
+
+    // EXCLUSIVE4_1 creates the file with masked verifier times, mode 0444, and returns {mode, time_access, time_modify}.
+    const r1 = try openExcl(&c, server, &conn, "o1", "excl1", 2, 0, 3, verf1, .{ .mode = 0o444 });
+    try std.testing.expectEqual(0, r1.status);
+    try std.testing.expectEqual([2]u32{ 0, excl41_mask }, r1.attrset);
+    const st1 = try Export.statAt(tmp.dir.handle, "excl1");
+    try std.testing.expectEqual(0o444, st1.mode);
+    try std.testing.expectEqual(0, st1.size);
+    try std.testing.expectEqual(want_atime, st1.atime.sec);
+    try std.testing.expectEqual(0, st1.atime.nsec);
+    try std.testing.expectEqual(want_mtime, st1.mtime.sec);
+    try std.testing.expectEqual(0, st1.mtime.nsec);
+    var fh1_buf: [128]u8 = undefined;
+    const fh1 = try lookupFh(&c, server, &conn, "excl1", &fh1_buf);
+
+    // Retry on a new session (slot cache bypassed, write access against 0444 file) -> OK, same handle.
+    testSession(server, @splat(0xbc), 16);
+    const r_sess = try openExcl(&c, server, &conn, "o2", "excl1", 2, 0, 3, verf1, .{ .mode = 0o444 });
+    try std.testing.expectEqual(0, r_sess.status);
+    try std.testing.expectEqual([2]u32{ 0, excl41_mask }, r_sess.attrset);
+    var fh_retry_buf: [128]u8 = undefined;
+    try std.testing.expectEqualSlices(u8, fh1, try lookupFh(&c, server, &conn, "excl1", &fh_retry_buf));
+
+    // Retry on a restarted server against the same directory -> OK, same handle.
+    server.* = .{ .boot = 8, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, @splat(0xcd), 16);
+    const r_restart = try openExcl(&c, server, &conn, "o3", "excl1", 2, 0, 3, verf1, .{ .mode = 0o444 });
+    try std.testing.expectEqual(0, r_restart.status);
+    try std.testing.expectEqual([2]u32{ 0, excl41_mask }, r_restart.attrset);
+    try std.testing.expectEqualSlices(u8, fh1, try lookupFh(&c, server, &conn, "excl1", &fh_retry_buf));
+
+    // A different verifier gets EXIST.
+    const r_diff = try openExcl(&c, server, &conn, "o4", "excl1", 2, 0, 3, verf2, .{ .mode = 0o444 });
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.exist), r_diff.status);
+
+    // Non-zero size with matching verifier times gets EXIST.
+    try tmp.dir.writeFile(io, .{ .sub_path = "sized", .data = "abc" });
+    {
+        var s = try Export.Setter.init(&server.export_dir, try server.export_dir.child(server.export_dir.root, "sized"));
+        defer s.deinit();
+        try s.utimes(.{ .at = .{ .sec = want_atime, .nsec = 0 } }, .{ .at = .{ .sec = want_mtime, .nsec = 0 } });
+    }
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.exist), (try openExcl(&c, server, &conn, "o4", "sized", 2, 0, 3, verf1, .{ .mode = 0o644 })).status);
+
+    // Symlink gets EXIST even if its target is size-0 with matching times.
+    try tmp.dir.symLink(io, "excl1", "sym", .{});
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.exist), (try openExcl(&c, server, &conn, "o4", "sym", 2, 0, 3, verf1, .{ .mode = 0o644 })).status);
+
+    // Once times are updated (as Linux/Mac SETATTR after create does), the old verifier gets EXIST.
+    {
+        var s = try Export.Setter.init(&server.export_dir, try server.export_dir.child(server.export_dir.root, "excl1"));
+        defer s.deinit();
+        try s.utimes(.{ .at = .{ .sec = 12345, .nsec = 0 } }, .{ .at = .{ .sec = 12345, .nsec = 0 } });
+    }
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.exist), (try openExcl(&c, server, &conn, "o4", "excl1", 2, 0, 3, verf1, .{ .mode = 0o444 })).status);
+
+    // EXCLUSIVE4_1 cannot set time_access_set or time_modify_set in createattrs (§18.16.4).
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.inval), (try openExcl(&c, server, &conn, "o5", "badtime", 2, 0, 3, verf1, .time_modify)).status);
+    try std.testing.expectError(error.NoEnt, Export.statAt(tmp.dir.handle, "badtime"));
+
+    // EXCLUSIVE4 stores verifier times without modeAttrs, returns {time_access, time_modify}, and accepts matching retries.
+    const e4 = try openExcl(&c, server, &conn, "e1", "excl4", 2, 0, 2, verf1, .none);
+    try std.testing.expectEqual(0, e4.status);
+    try std.testing.expectEqual([2]u32{ 0, excl4_mask }, e4.attrset);
+    const st4 = try Export.statAt(tmp.dir.handle, "excl4");
+    try std.testing.expectEqual(want_atime, st4.atime.sec);
+    try std.testing.expectEqual(0, st4.atime.nsec);
+    try std.testing.expectEqual(want_mtime, st4.mtime.sec);
+    try std.testing.expectEqual(0, st4.mtime.nsec);
+    var fh4_buf: [128]u8 = undefined;
+    const fh4 = try lookupFh(&c, server, &conn, "excl4", &fh4_buf);
+    testSession(server, @splat(0xde), 16);
+    const e4_retry = try openExcl(&c, server, &conn, "e2", "excl4", 2, 0, 2, verf1, .none);
+    try std.testing.expectEqual(0, e4_retry.status);
+    try std.testing.expectEqual([2]u32{ 0, excl4_mask }, e4_retry.attrset);
+    try std.testing.expectEqualSlices(u8, fh4, try lookupFh(&c, server, &conn, "excl4", &fh_retry_buf));
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.exist), (try openExcl(&c, server, &conn, "e3", "excl4", 2, 0, 2, verf2, .none)).status);
+}
+
+test "OPEN with create checks grace before creating so refused opens leave no file behind (#19)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const verf1: [8]u8 = .{ 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde, 0xf0 };
+
+    // Before RECLAIM_COMPLETE: GRACE, and no file created on disk.
+    server.clients[0].?.reclaimed = false;
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.grace), (try openExcl(&c, server, &conn, "o", "before_rc", 2, 0, 3, verf1, .{ .mode = 0o644 })).status);
+    try std.testing.expectError(error.NoEnt, Export.statAt(tmp.dir.handle, "before_rc"));
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.grace), (try openAs(&c, server, &conn, "o", "before_rc_u", 2, emptyAttrs)).status);
+    try std.testing.expectError(error.NoEnt, Export.statAt(tmp.dir.handle, "before_rc_u"));
+
+    // After RECLAIM_COMPLETE (outside deny_grace), create succeeds.
+    server.clients[0].?.reclaimed = true;
+    try std.testing.expectEqual(0, (try openExcl(&c, server, &conn, "o", "before_rc", 2, 0, 3, verf1, .{ .mode = 0o644 })).status);
+
+    // During grace with deny_grace or deny_read: GRACE, and no file created on disk.
+    server.grace_end = server.now() + 60;
+    server.deny_grace = true;
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.grace), (try openExcl(&c, server, &conn, "o", "in_deny_grace", 2, 0, 3, verf1, .{ .mode = 0o644 })).status);
+    try std.testing.expectError(error.NoEnt, Export.statAt(tmp.dir.handle, "in_deny_grace"));
+
+    server.deny_grace = false;
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.grace), (try openExcl(&c, server, &conn, "o", "with_deny", 2, 1, 3, verf1, .{ .mode = 0o644 })).status);
+    try std.testing.expectError(error.NoEnt, Export.statAt(tmp.dir.handle, "with_deny"));
+}
+
+test "EXCLUSIVE4_1 under all_squash creates the file and verifier times as the squashed user (#19)" {
+    if (@import("builtin").os.tag != .linux) return;
+    if (std.os.linux.geteuid() != 0) return;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    {
+        var s = try Export.Setter.init(&server.export_dir, server.export_dir.root);
+        defer s.deinit();
+        try s.chmod(0o777);
+    }
+    server.export_dir.squash = .{ .uid = 1234, .gid = 5678 };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+
+    const verf: [8]u8 = .{ 0x81, 0x00, 0x00, 0x02, 0x80, 0x00, 0x00, 0x03 };
+    try std.testing.expectEqual(0, (try openExcl(&c, server, &conn, "sq", "squashed", 2, 0, 3, verf, .{ .mode = 0o444 })).status);
+    const st = try Export.statAt(tmp.dir.handle, "squashed");
+    try std.testing.expectEqual(1234, st.uid);
+    try std.testing.expectEqual(5678, st.gid);
+    try std.testing.expectEqual(0o444, st.mode);
+    try std.testing.expectEqual(0x0100_0002, st.mtime.sec);
+    try std.testing.expectEqual(0, st.mtime.nsec);
+    try std.testing.expectEqual(0x0000_0003, st.atime.sec);
+    try std.testing.expectEqual(0, st.atime.nsec);
+
+    testSession(server, @splat(0xbc), 16);
+    try std.testing.expectEqual(0, (try openExcl(&c, server, &conn, "sq2", "squashed", 2, 0, 3, verf, .{ .mode = 0o444 })).status);
 }
