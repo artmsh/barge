@@ -2542,3 +2542,9 @@ test "a CB_RECALL answered NFS4ERR_DELAY goes again later with the same CB_SEQUE
     try std.testing.expectEqual(.breaking, server.delegs[2].?.state);
     server.freeDeleg(2);
 }
+
+test "every handle open that reads or writes data asks for O_LARGEFILE, which a 32-bit kernel needs past 2 GiB (#31)" {
+    try std.testing.expect(Export.handleFlags(.read).LARGEFILE);
+    try std.testing.expect(Export.handleFlags(.write).LARGEFILE);
+    try std.testing.expect(!Export.handleFlags(.look).LARGEFILE);
+}
