@@ -223,9 +223,9 @@ This file describes `main` at `aa915ce`. From `fc32cfe` on, main goes beyond the
   2. `zig fmt --check` and `zig build test`.
   3. A cross-build for `arm-linux-musleabi`.
   4. A provenance record: commit, SHA-256, Zig 0.17.1, target and CPU.
-  5. The install itself. Each release goes into its own immutable directory under atomic `current` and `previous` symlinks, behind a lock and a sequence number that rejects stale runs. Existing configuration and state are left untouched.
+  5. The install itself. It waits for the NAS (`ssh -o ConnectTimeout=10`) and retries transient SSH connection drops with backoff over two minutes (starting from a fresh stage and exiting cleanly with `Already installed` if this sequence and SHA are already live), while failing at once on validation errors. Each release goes into its own immutable directory under atomic `current` and `previous` symlinks, behind a lock and a sequence number that rejects stale runs. Existing configuration and state are left untouched.
 
-  The install never restarts the service, by an agent's decision taken while #7 is open: activation is a supervised `rc-service barge restart` with the Macs unmounted first. (#8, `c3bdaf4`, `62a9e13`)
+  The install never restarts the service, by an agent's decision taken while #7 is open: activation is a supervised `rc-service barge restart` with the Macs unmounted first. (#8, #20, `c3bdaf4`, `62a9e13`)
 - … test protocol behaviour without a network or a NAS, in order to catch regressions on every commit. `zig build test` drives `compound()` against a temporary directory. CI runs it on macOS, so delegations, kernel handles, squash, xattrs, allocation, CLONE and `copy_file_range` are covered only by the probes, on Linux or the NAS. `zig build test-build -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a` builds the same tests to run on the NAS, the back-channel ones included. (`src/tests.zig`)
 - … reproduce each measurement and edge case on demand, in order to check a claim before relying on it:
   - **Probes and benchmarks.** Grouped by topic in [tools](../tools/README.md). The `tools/protocol/*acceptance.py` probes need a disposable export.
@@ -251,7 +251,6 @@ This file describes `main` at `aa915ce`. From `fc32cfe` on, main goes beyond the
 | Retried exclusive create | The EXCLUSIVE4 and EXCLUSIVE4_1 verifiers are not kept: a retry the slot cache misses, after a restart or a released client, gets EXIST for the file its own first attempt made. OPEN with create also makes the file before it checks grace (#19) |
 | Older and secured clients | No NFSv4.0 (MINOR_VERS_MISMATCH), no Kerberos; without SQUASH, owners must be numeric (`user@domain` gets BADOWNER) |
 | A Mac-hosted barge | Delegations, kernel handles, squash, allocation and CLONE need Linux; a macOS build serves without them |
-| CI install | Needs ssh from the Mac runner to the NAS. Run 12 (`faea9a6`) passed its tests and build, but its first ssh got `No route to host`, and nothing retries it; `nas/openrc/install.sh` is the manual path, and installed that commit two minutes later (#20) |
 | `dot_clean -m` on `private` | Four files still fail with EPERM. The failing run sent barge no named-attribute operation, and nothing has been re-run on a fresh `namedattr` mount; the evidence to collect is in #22 |
 | Probes written for older parts | Out of date with main: <br>• `tools/leases/lease.py` expects RESOURCE at a ninth client; the table holds 64, and it asserts nothing, so it exits 0. `courtesy.py` gives the right results under a stale phase name, `ninth`. <br>• `readdir_verifier.py` expects NOT_SAME; the cookie verifier is ignored, as RFC 8881 §18.23 allows. <br>• `readlink.py` forges path handles, which are now BADHANDLE (#21) |
 

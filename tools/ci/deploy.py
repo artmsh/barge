@@ -12,6 +12,39 @@ import pathlib
 import re
 import shlex
 import subprocess
+import sys
+import time
+
+BACKOFFS = (5, 10, 20, 40, 80)  # 155 s total backoff (> 2 min) across 5 retries.
+REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
+STAGE_FILES = (
+    ('nas/openrc/barge.initd', 'barge.initd'),
+    ('nas/openrc/barge.confd', 'barge.confd'),
+)
+
+
+class _ConnectionFailure(Exception):
+    """Transient SSH/network connection loss during an install attempt."""
+
+    def __init__(self, step, result, cause=None):
+        super().__init__(step)
+        self.step = step
+        self.result = result
+        self.cause = cause
+
+    def format_error(self):
+        parts = []
+        for proc in (self.cause, self.result):
+            if proc is None:
+                continue
+            msg = (proc.stderr or proc.stdout or '').strip()
+            if msg and msg not in parts:
+                parts.append(msg)
+        return '; '.join(parts) or f'exit {self.result.returncode}'
+
+    def as_called_process_error(self):
+        proc = self.cause or self.result
+        return subprocess.CalledProcessError(proc.returncode, proc.args, output=proc.stdout, stderr=proc.stderr)
 
 
 def verify(binary, metadata, sha):
@@ -22,6 +55,97 @@ def verify(binary, metadata, sha):
         raise ValueError('artifact checksum mismatch')
 
 
+def _support_path(relative):
+    local = pathlib.Path(relative)
+    return local if local.exists() else REPO_ROOT / relative
+
+
+def _build_ssh_commands(identity=None):
+    opts = ['-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes', '-o', 'ConnectTimeout=10']
+    ssh = ['ssh', *opts]
+    scp = ['scp', '-q', *opts]
+    if identity:
+        ssh += ['-i', identity]
+        scp += ['-i', identity]
+    return ssh, scp
+
+
+def _emit_output(proc):
+    if proc.stdout:
+        sys.stdout.write(proc.stdout)
+        sys.stdout.flush()
+    if proc.stderr:
+        sys.stderr.write(proc.stderr)
+        sys.stderr.flush()
+
+
+def _run_ssh_step(cmd, step, input_text=None):
+    res = subprocess.run(cmd, input=input_text, capture_output=True, text=True)
+    if res.returncode == 255:
+        raise _ConnectionFailure(step, res)
+    if res.returncode != 0:
+        _emit_output(res)
+        raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
+    return res
+
+
+def _run_attempt(host, binary, sha, sequence, meta, ssh, scp, promote_script):
+    _run_ssh_step(ssh + [host, 'true'], 'ssh probe')
+    # mktemp and the remote flock cover separate workflow processes and interrupted uploads.
+    staging = _run_ssh_step(ssh + [host, 'mktemp -d /usr/local/bin/.barge-stage.XXXXXX'], 'mktemp').stdout.strip()
+    if not re.fullmatch(r'/usr/local/bin/\.barge-stage\.[A-Za-z0-9]+', staging):
+        raise RuntimeError('invalid remote staging directory')
+    try:
+        files = [(binary, 'barge'), (binary.with_suffix('.json'), 'barge.json')] + [
+            (_support_path(src), name) for src, name in STAGE_FILES
+        ]
+        for source, name in files:
+            res = subprocess.run(scp + [str(source), f'{host}:{staging}/{name}'], capture_output=True, text=True)
+            if res.returncode != 0:
+                probe = subprocess.run(ssh + [host, 'true'], capture_output=True, text=True)
+                if probe.returncode == 255:
+                    raise _ConnectionFailure(f'scp {name}', probe, cause=res)
+                _emit_output(res)
+                raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
+        promote = _run_ssh_step(
+            ssh + [host, 'sh', '-s', '--', staging, str(sequence), sha, meta['sha256']],
+            'promote.sh',
+            input_text=promote_script,
+        )
+        _emit_output(promote)
+    finally:
+        subprocess.run(ssh + [host, 'rm -rf -- ' + shlex.quote(staging)], capture_output=True, text=True, check=False)
+
+
+def deploy(host, binary, sha, sequence, identity=None, backoffs=BACKOFFS, sleep=None):
+    """Verify artifact provenance and install onto the NAS, retrying transient SSH drops."""
+    if sequence < 1:
+        raise ValueError('positive monotonic sequence required')
+    meta = json.loads(binary.with_suffix('.json').read_text())
+    verify(binary, meta, sha)
+    ssh, scp = _build_ssh_commands(identity)
+    promote_script = _support_path('nas/openrc/promote.sh').read_text()
+    sleep_fn = time.sleep if sleep is None else sleep
+    max_attempts = len(backoffs) + 1
+    for attempt in range(1, max_attempts + 1):
+        print(f'deploy attempt {attempt}/{max_attempts}: connecting to {host}', file=sys.stderr, flush=True)
+        try:
+            _run_attempt(host, binary, sha, sequence, meta, ssh, scp, promote_script)
+            if attempt > 1:
+                print(f'deploy attempt {attempt}/{max_attempts}: succeeded', file=sys.stderr, flush=True)
+            return
+        except _ConnectionFailure as err:
+            detail = err.format_error()
+            if attempt == max_attempts:
+                print(f'deploy attempt {attempt}/{max_attempts} failed ({err.step}): {detail}; giving up',
+                      file=sys.stderr, flush=True)
+                raise err.as_called_process_error()
+            delay = backoffs[attempt - 1]
+            print(f'deploy attempt {attempt}/{max_attempts} failed ({err.step}): {detail}; retrying in {delay}s',
+                  file=sys.stderr, flush=True)
+            sleep_fn(delay)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--host', default='nas-root')
@@ -30,25 +154,8 @@ def main():
     ap.add_argument('--sequence', type=int, required=True)
     args = ap.parse_args()
     if args.sequence < 1: ap.error('positive monotonic sequence required')
-    meta = json.loads(args.binary.with_suffix('.json').read_text())
-    verify(args.binary, meta, args.sha)
-    ssh = ['ssh', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes']
-    scp = ['scp', '-q', '-o', 'BatchMode=yes', '-o', 'StrictHostKeyChecking=yes']
-    identity = os.environ.get('BARGE_SSH_IDENTITY')
-    if identity: ssh += ['-i', identity]; scp += ['-i', identity]
-    # mktemp and the remote flock cover separate workflow processes and interrupted uploads.
-    staging = subprocess.check_output(ssh+[args.host, 'mktemp -d /usr/local/bin/.barge-stage.XXXXXX'], text=True).strip()
-    if not re.fullmatch(r'/usr/local/bin/\.barge-stage\.[A-Za-z0-9]+', staging):
-        raise RuntimeError('invalid remote staging directory')
-    try:
-        for source, name in [(args.binary, 'barge'), (args.binary.with_suffix('.json'), 'barge.json'),
-                             (pathlib.Path('nas/openrc/barge.initd'), 'barge.initd'),
-                             (pathlib.Path('nas/openrc/barge.confd'), 'barge.confd')]:
-            subprocess.run(scp+[str(source), f'{args.host}:{staging}/{name}'], check=True)
-        subprocess.run(ssh+[args.host, 'sh', '-s', '--', staging, str(args.sequence), args.sha, meta['sha256']],
-                       input=pathlib.Path('nas/openrc/promote.sh').read_text(), text=True, check=True)
-    finally:
-        subprocess.run(ssh+[args.host, 'rm -rf -- '+shlex.quote(staging)], check=False)
+    deploy(args.host, args.binary, args.sha, args.sequence,
+           identity=os.environ.get('BARGE_SSH_IDENTITY'))
 
 
 if __name__ == '__main__': main()
