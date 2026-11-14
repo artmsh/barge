@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Continue a READDIR after the directory changed, and show what barge answers.
+"""Continue a READDIR after the directory changed, and verify barge's offset-cookie contract.
 
-RFC 8881 §18.23.3: cookieverf is zero on cookie 0; on any other cookie it
-must match what the READDIR that handed out the cookie returned, otherwise
-NFS4ERR_NOT_SAME. Lists <export> with a small maxcount, creates a file there,
-then continues with the old cookie and verifier (expect NOT_SAME) and again
-after a fresh listing from cookie 0 (expect OK). Exit status 0 on exactly
-that. Needs write access to <export>, and barge running on it.
+Per RFC 8881 §18.23.3 / §18.23.4, a server whose cookies are stable offsets
+may return an all-zero cookieverf and ignore incoming verifiers rather than
+answering NFS4ERR_NOT_SAME (`src/nfs/files.zig` line 100). Lists <export> with a
+small maxcount, creates a file there, continues with the old cookie (expect OK
+and all-zero verifier, even with a non-zero verifier), then lists again from
+cookie 0 and continues. Exits 0 when it matches, 1 otherwise.
 
     python3 tools/protocol/readdir_verifier.py <export> [host] [port]
 """
@@ -59,37 +59,48 @@ class Listing:
 
 
 def main():
+    if len(sys.argv) < 2:
+        sys.exit("usage: readdir_verifier.py <export> [host] [port]")
     export = sys.argv[1]
     host = sys.argv[2] if len(sys.argv) > 2 else "127.0.0.1"
     port = int(sys.argv[3]) if len(sys.argv) > 3 else 20490
     maxcount = 2048
     zero = b"\0" * 8
+    bogus = b"\x01" * 8
     c = Client(host, port)
-    l = Listing(c, session(c))
-
-    st, verf, entries, eof = l.readdir(0, zero, maxcount)
-    print(f"READDIR cookie 0 -> {name(STATUS, st)}: {len(entries)} entries, last cookie {entries[-1][0]}, eof={eof}, verf {verf.hex()}")
-    assert st == 0 and not eof, "listing fit in one reply; use more files or a smaller maxcount"
-    old_cookie, old_verf = entries[-1][0], verf
-
-    time.sleep(0.05)
     path = os.path.join(export, f"created-between-{os.getpid()}")
-    open(path, "w").close()
-    print(f"created {os.path.basename(path)}")
+    try:
+        l = Listing(c, session(c))
 
-    st, _, _, _ = l.readdir(old_cookie, old_verf, maxcount)
-    print(f"READDIR cookie {old_cookie} verf {old_verf.hex()} -> {name(STATUS, st)}")
-    stale_ok = st == 10027
+        st, verf, entries, eof = l.readdir(0, zero, maxcount)
+        print(f"READDIR cookie 0 -> {name(STATUS, st)}: {len(entries)} entries, last cookie {entries[-1][0]}, eof={eof}, verf {verf.hex()}")
+        assert st == 0 and not eof and entries, "listing fit in one reply; use more files or a smaller maxcount"
+        old_cookie, old_verf = entries[-1][0], verf
 
-    st, verf, entries, eof = l.readdir(0, zero, maxcount)
-    print(f"READDIR cookie 0 -> {name(STATUS, st)}: {len(entries)} entries, verf {verf.hex()}")
-    st, _, more, eof = l.readdir(entries[-1][0], verf, maxcount)
-    print(f"READDIR cookie {entries[-1][0]} verf {verf.hex()} -> {name(STATUS, st)}: {len(more)} entries, eof={eof}")
-    os.unlink(path)
+        time.sleep(0.05)
+        open(path, "w").close()
+        print(f"created {os.path.basename(path)}")
 
-    ok = stale_ok and st == 0
-    print("as RFC 8881 §18.23.3 requires" if ok else "WRONG: expected NOT_SAME on the stale verifier, OK on the fresh one")
-    sys.exit(0 if ok else 1)
+        st1, verf1, more1, eof1 = l.readdir(old_cookie, old_verf, maxcount)
+        print(f"READDIR cookie {old_cookie} verf {old_verf.hex()} -> {name(STATUS, st1)}: {len(more1)} entries, eof={eof1}, verf {verf1.hex() if verf1 else None}")
+
+        st2, verf2, more2, eof2 = l.readdir(old_cookie, bogus, maxcount)
+        print(f"READDIR cookie {old_cookie} verf {bogus.hex()} -> {name(STATUS, st2)}: {len(more2)} entries, eof={eof2}, verf {verf2.hex() if verf2 else None}")
+
+        st3, verf3, entries3, eof3 = l.readdir(0, zero, maxcount)
+        print(f"READDIR cookie 0 -> {name(STATUS, st3)}: {len(entries3)} entries, verf {verf3.hex() if verf3 else None}")
+        st4, verf4, more4, eof4 = l.readdir(entries3[-1][0], verf3, maxcount)
+        print(f"READDIR cookie {entries3[-1][0]} verf {verf3.hex()} -> {name(STATUS, st4)}: {len(more4)} entries, eof={eof4}")
+
+        ok = (verf == zero and st1 == 0 and verf1 == zero
+              and st2 == 0 and verf2 == zero
+              and st3 == 0 and verf3 == zero and st4 == 0 and verf4 == zero)
+        print("as RFC 8881 §18.23.3/§18.23.4 offset-cookie contract allows" if ok else "WRONG: expected OK and all-zero cookieverf on every READDIR")
+        sys.exit(0 if ok else 1)
+    finally:
+        if os.path.exists(path):
+            os.unlink(path)
+        c.sock.close()
 
 
 if __name__ == "__main__":

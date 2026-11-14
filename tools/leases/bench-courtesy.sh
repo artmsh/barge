@@ -1,6 +1,6 @@
 #!/bin/zsh
 # bench-courtesy.sh BIN CLIENT LEASE — BIN on the NAS (port 20490, LEASE-second lease), exercised from the Linux host CLIENT:
-#   courtesy.py ninth, renew, ten (protocol clients), then a hard mount whose reader goes silent for 8 s (pause-reader.py).
+#   courtesy.py full, renew, ten (protocol clients), then a hard mount whose reader goes silent for 8 s (pause-reader.py).
 # Take /opt/tmp/.barge-bench-lock first. Build with  zig build -Doptimize=ReleaseSafe -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a --prefix DIR
 # and copy DIR/bin/barge to nas-root:/opt/tmp/BIN.
 script_dir=${0:A:h}
@@ -10,7 +10,7 @@ scp -q "$script_dir/pause-reader.py" $client:/tmp/pause-reader-courtesy.py
 scp -q "$script_dir/courtesy.py" $client:/tmp/courtesy.py
 pid=$(ssh nas-root "cd /opt/tmp && nohup ./$bin 20490 /mnt/HD/HD_a2/Public/barge-bench 1 64 $lease > $bin-courtesy.log 2>&1 & echo \$!")
 sleep 1.5
-for phase in ninth renew ten; do
+for phase in full renew ten; do
   sleep $((lease + 3)) # the previous phase's clients go courtesy
   echo "== courtesy.py $phase"
   ssh $client "python3 /tmp/courtesy.py 192.168.88.22 20490 big.bin $lease $phase"
