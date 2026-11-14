@@ -276,7 +276,8 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
             error.Access => .access,
             error.Stale => .stale,
             error.Symlink => .symlink,
-            else => .noent,
+            // not NOENT: the handle names a file that exists (#31)
+            else => fsStatus(err),
         };
         return result(w, .read, st);
     };
@@ -489,7 +490,7 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     var in = s.export_dir.openFile(s.io, src) catch |err| return result(w, .copy, switch (err) {
         error.Access => .access,
         error.Stale => .stale,
-        else => .noent,
+        else => fsStatus(err),
     });
     defer in.close(s.io);
     const src_st = Export.statAt(in.handle, "") catch |err| return result(w, .copy, fsStatus(err));

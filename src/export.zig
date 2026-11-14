@@ -269,6 +269,19 @@ extern "c" fn fsgetpath(buf: [*]u8, size: usize, fsid: *const [2]i32, obj_id: u6
 
 pub const How = enum { look, read, write, list };
 
+/// open_by_handle_at's flags for `how`. LARGEFILE: a raw syscall gets no
+/// O_LARGEFILE from libc, and a 32-bit kernel (the NAS) then refuses to
+/// open a file over 2 GiB (EOVERFLOW) and stops writes at 2^31-1 (EFBIG);
+/// 64-bit kernels force the flag (#31).
+pub fn handleFlags(how: How) std.os.linux.O {
+    return switch (how) {
+        .look => .{ .PATH = true, .CLOEXEC = true },
+        .read => .{ .LARGEFILE = true, .CLOEXEC = true },
+        .write => .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .LARGEFILE = true, .CLOEXEC = true },
+        .list => .{ .DIRECTORY = true, .CLOEXEC = true },
+    };
+}
+
 /// A descriptor on the file `fh` names, found by its handle and not by
 /// a path. On Linux that is open_by_handle_at against the export's
 /// filesystem, with O_PATH to look, which needs no permission on the file
@@ -282,13 +295,7 @@ pub fn resolve(e: *const Export, fh_in: *const Fh, how: How) !i32 {
         const linux = std.os.linux;
         var h: KernelHandle = .{ .bytes = fh.len - 1 - Fh.tag_len, .kind = fh.buf[0], .fid = undefined };
         @memcpy(h.fid[0..h.bytes], fh.buf[1..][0..h.bytes]);
-        const flags: linux.O = switch (how) {
-            .look => .{ .PATH = true, .CLOEXEC = true },
-            .read => .{ .CLOEXEC = true },
-            .write => .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true },
-            .list => .{ .DIRECTORY = true, .CLOEXEC = true },
-        };
-        const rc = linux.syscall3(.open_by_handle_at, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&h), @as(u32, @bitCast(flags)));
+        const rc = linux.syscall3(.open_by_handle_at, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&h), @as(u32, @bitCast(handleFlags(how))));
         try check(linux.errno(rc));
         return @intCast(rc);
     }
@@ -617,9 +624,9 @@ const OpenHow = enum { create, truncate };
 fn openAt(dirfd: i32, path: [*:0]const u8, how: OpenHow, mode: u32) !i32 {
     if (builtin.os.tag == .linux) {
         const flags: std.os.linux.O = switch (how) {
-            .create => .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .CLOEXEC = true },
+            .create => .{ .ACCMODE = .RDONLY, .CREAT = true, .EXCL = true, .NOFOLLOW = true, .LARGEFILE = true, .CLOEXEC = true },
             // O_NONBLOCK: a delegated file is EWOULDBLOCK, not a wait on the lease break
-            .truncate => .{ .ACCMODE = .WRONLY, .TRUNC = true, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true },
+            .truncate => .{ .ACCMODE = .WRONLY, .TRUNC = true, .NONBLOCK = true, .NOFOLLOW = true, .LARGEFILE = true, .CLOEXEC = true },
         };
         const rc = std.os.linux.openat(dirfd, path, flags, mode);
         try rcCheck(rc);
@@ -799,7 +806,7 @@ pub const Setter = struct {
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
             // O_NONBLOCK: a delegated file is EWOULDBLOCK (NFS4ERR_DELAY), not a wait
-            const rc = linux.openat(linux.AT.FDCWD, st.z(), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }, 0);
+            const rc = linux.openat(linux.AT.FDCWD, st.z(), .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .LARGEFILE = true, .CLOEXEC = true }, 0);
             try rcCheck(rc);
             defer close(@intCast(rc));
             try rcCheck(linux.ftruncate(@intCast(rc), @intCast(size)));
