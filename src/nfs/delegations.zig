@@ -32,7 +32,8 @@ pub fn grantRecalled(s: *Server, fh: Export.Fh, seq: *Sequenced) ?usize {
     const i = for (&s.delegs, 0..) |*entry, i| {
         if (entry.* == null) break i;
     } else return null;
-    const file = s.export_dir.openFile(s.io, fh) catch return null;
+    const exp = s.exports.byHandle(fh) orelse return null;
+    const file = exp.openFile(s.io, fh) catch return null;
     s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .state = .recalled, .since = s.millis(), .why = "it was reclaimed" };
     s.next_gen += 1;
     log("  OPEN \"{s}\": delegation {d} reclaimed, granted recalled", .{ fh.label(), i });
@@ -144,7 +145,8 @@ pub fn grant(s: *Server, fh: Export.Fh, want: u32, seq: *Sequenced) ?usize {
     const i = free orelse return null;
     // a delegation lets its client open without asking, so not past a deny
     if (s.shareConflict(fh, 0x1, 0, seq.clientid)) return null;
-    const file = s.export_dir.openFile(s.io, fh) catch return null;
+    const exp = s.exports.byHandle(fh) orelse return null;
+    const file = exp.openFile(s.io, fh) catch return null;
     if (!lease(file)) {
         log("  OPEN \"{s}\": the kernel refused a read lease, someone has it open for writing -> no delegation", .{fh.label()});
         file.close(s.io);

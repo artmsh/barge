@@ -162,6 +162,9 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     if (owner.len > max_owner) return result(w, .open, .resource);
     const opentype = try r.word();
     const start = current.* orelse return result(w, .open, .nofilehandle);
+    const peer = seq.conn.peer;
+    const start_view = s.exports.viewFor(start, peer) catch null;
+    const start_squash = if (start_view) |v| v.squash else null;
     const creating = opentype != 0; // OPEN4_CREATE
     var exclusive = false;
     var verifier: ?[8]u8 = null;
@@ -169,7 +172,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     if (creating) {
         const mode = try r.word(); // createmode4
         switch (mode) {
-            0, 1 => attrs = Attrs.readSettable(r, s.export_dir.squash) catch |err| switch (err) { // UNCHECKED4 / GUARDED4: createattrs
+            0, 1 => attrs = Attrs.readSettable(r, start_squash) catch |err| switch (err) { // UNCHECKED4 / GUARDED4: createattrs
                 error.AttrNotSupp => return result(w, .open, .attrnotsupp),
                 error.BadOwner => return result(w, .open, .badowner),
                 else => return err,
@@ -177,7 +180,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             2 => verifier = (try r.fixed(8))[0..8].*, // EXCLUSIVE4: 8-byte create verifier stored in atime/mtime
             3 => { // EXCLUSIVE4_1: a verifier then a fattr4 -- what O_EXCL sends on 4.1 and 4.2
                 verifier = (try r.fixed(8))[0..8].*;
-                attrs = Attrs.readSettable(r, s.export_dir.squash) catch |err| switch (err) {
+                attrs = Attrs.readSettable(r, start_squash) catch |err| switch (err) {
                     error.AttrNotSupp => return result(w, .open, .attrnotsupp),
                     error.BadOwner => return result(w, .open, .badowner),
                     else => return err,
@@ -190,7 +193,8 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 return result(w, .open, .notsupp);
             },
         }
-        if (!s.writable) {
+        const v_check = s.exports.viewFor(start, peer) catch |err| return result(w, .open, fsStatus(err));
+        if (v_check.isPseudo() or !v_check.writable) {
             log("  OPEN with create on a read-only export -> rofs", .{});
             return result(w, .open, .rofs);
         }
@@ -203,6 +207,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     if (share_deny > 3) return result(w, .open, .inval); // §18.16.3
     const client = s.findClient(seq.clientid) orelse return result(w, .open, .stale_clientid);
     const claim = try r.word();
+    const sv = s.exports.viewFor(start, peer) catch |err| return result(w, .open, fsStatus(err));
     if (claim != 1) {
         // Check grace before creating so a refused OPEN leaves no file behind (§8.4.2.1).
         if (!client.reclaimed) {
@@ -222,10 +227,19 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         0 => blk: { // CLAIM_NULL: a name in the current directory
             const name = try r.bytes();
             if (name.len == 0) return result(w, .open, .inval);
+            if (sv.pseudo_node) |nid| {
+                if (creating) return result(w, .open, .rofs);
+                return switch (s.exports.pseudoLookup(nid, name, peer)) {
+                    .fh => result(w, .open, .isdir),
+                    .access => result(w, .open, .access),
+                    .noent => result(w, .open, .noent),
+                };
+            }
+            const exp = sv.exp.?;
             if (start.named() == .dir) { // a named attribute (OPENATTR)
-                dir_before = (named.statFh(s, start) catch return result(w, .open, .noent)).change();
-                if (creating and !s.writable) return result(w, .open, .rofs);
-                const got = named.openChild(s, start, name, creating, exclusive, attrs.size != null) catch |err| {
+                dir_before = (named.statFh(s, start, peer) catch return result(w, .open, .noent)).change();
+                if (creating and !sv.writable) return result(w, .open, .rofs);
+                const got = named.openChild(sv, start, name, creating, exclusive, attrs.size != null) catch |err| {
                     log("  OPEN named \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
                     return result(w, .open, switch (err) {
                         error.NoAttr => .noent,
@@ -236,18 +250,33 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 created = got.created;
                 break :blk got.fh;
             }
-            const pst = s.export_dir.stat(s.io, start) catch return result(w, .open, .noent);
+            const pst = exp.stat(s.io, start) catch return result(w, .open, .noent);
             if (pst.kind != .directory) return result(w, .open, .notdir); // nfsd: fh_verify(..., S_IFDIR, ...)
             dir_before = pst.change();
             if (creating) {
-                const made = s.export_dir.createChild(start, name, exclusive, verifier, attrs.mode orelse 0o644, attrs.size != null) catch |err| {
+                const made = sv.createChild(start, name, exclusive, verifier, attrs.mode orelse 0o644, attrs.size != null) catch |err| {
                     log("  OPEN create \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
                     return result(w, .open, if (err == error.WouldBlock) .delay else fsStatus(err));
                 };
                 created = !made.existed;
                 break :blk made.fh;
             }
-            break :blk s.export_dir.child(start, name) catch |err|
+            if (s.exports.has_nested) {
+                var z: [256]u8 = undefined;
+                if (name.len < z.len and std.mem.indexOfScalar(u8, name, '/') == null and std.mem.indexOfScalar(u8, name, 0) == null) {
+                    @memcpy(z[0..name.len], name);
+                    z[name.len] = 0;
+                    const dfd = exp.resolve(&start, .look) catch |err| return result(w, .open, fsStatus(err));
+                    defer Export.close(dfd);
+                    if (Export.statAt(dfd, @ptrCast(&z))) |cst| {
+                        if (s.exports.nestedAt(exp.index, cst)) |sub| {
+                            _ = sub.ruleFor(s.exports.rules[0..s.exports.rules_len], peer) orelse return result(w, .open, .access);
+                            return result(w, .open, .isdir);
+                        }
+                    } else |_| {}
+                }
+            }
+            break :blk exp.child(start, name) catch |err|
                 return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
         },
         1 => blk: { // CLAIM_PREVIOUS: the current filehandle is the file the client had open
@@ -269,7 +298,10 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         4 => start, // CLAIM_FH: the current filehandle is the file itself
         2, 5 => blk: { // CLAIM_DELEGATE_CUR, CLAIM_DELEG_CUR_FH: an open made under a delegation being returned
             const sid = try readStateid(r);
-            const fh = if (claim == 2) s.export_dir.child(start, try r.bytes()) catch return result(w, .open, .noent) else start;
+            const fh = if (claim == 2) blk2: {
+                const exp = sv.exp orelse return result(w, .open, .isdir);
+                break :blk2 exp.child(start, try r.bytes()) catch return result(w, .open, .noent);
+            } else start;
             switch (s.findDeleg(sid, fh, seq.clientid)) {
                 .active => {},
                 .revoked => {
@@ -288,12 +320,14 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             return result(w, .open, .notsupp);
         },
     };
+    const v = s.exports.viewFor(fh, peer) catch |err| return result(w, .open, fsStatus(err));
+    if (v.isPseudo()) return result(w, .open, .isdir);
     const want = share_access & 0xff00; // §18.16.3: OPEN4_SHARE_ACCESS_WANT_*
-    if (share_access & 0x2 != 0 and !s.writable) { // OPEN4_SHARE_ACCESS_WRITE
+    if (share_access & 0x2 != 0 and !v.writable) { // OPEN4_SHARE_ACCESS_WRITE
         log("  OPEN \"{s}\" for write on a read-only export -> rofs", .{fh.label()});
         return result(w, .open, .rofs);
     }
-    const st = named.statFh(s, fh) catch return result(w, .open, .noent);
+    const st = named.statFh(s, fh, peer) catch return result(w, .open, .noent);
     switch (st.kind) {
         .file, .named => {},
         .directory, .attrdir => return result(w, .open, .isdir),
@@ -302,7 +336,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     }
     // the squashed client's rights by the mode; a file this OPEN made is
     // the creator's to open however it asked (POSIX open(2) with O_CREAT)
-    const may = s.export_dir.rights(st);
+    const may = v.rights(st);
     if (!created and ((share_access & 0x1 != 0 and may & 4 == 0) or (share_access & 0x2 != 0 and may & 2 == 0))) {
         log("  OPEN \"{s}\" access 0x{x}: mode {o} owner {d}:{d} refuses it -> access", .{ fh.label(), share_access & 0x3, st.mode, st.uid, st.gid });
         return result(w, .open, .access);
@@ -310,7 +344,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     // the directory the file was opened in, for change_info: CLAIM_NULL
     // names it; a claim by handle has none, and nfsd answers zeros
     const dir_change: u64 = if (claim == 0 or claim == 2)
-        (named.statFh(s, start) catch return result(w, .open, .noent)).change()
+        (named.statFh(s, start, peer) catch return result(w, .open, .noent)).change()
     else
         0;
     if (claim != 0) dir_before = dir_change;
@@ -417,7 +451,8 @@ pub fn allocOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u6
 /// Linux) for `fh`, keeping unlinked open files alive until the last
 /// CLOSE, lease release or grace purge (#23).
 pub fn retainInode(s: *Server, fh: Export.Fh) !usize {
-    var base = s.export_dir.baseOf(fh);
+    const exp = s.exports.byHandle(fh) orelse return error.Stale;
+    var base = exp.baseOf(fh);
     var free: ?usize = null;
     for (&s.inodes, 0..) |*entry, i| {
         if (entry.*) |*in| {
@@ -428,7 +463,7 @@ pub fn retainInode(s: *Server, fh: Export.Fh) !usize {
         } else if (free == null) free = i;
     }
     const i = free orelse return error.Resource;
-    const fd = try s.export_dir.resolve(&base, .look);
+    const fd = try exp.resolve(&base, .look);
     s.inodes[i] = .{ .fh = base, .fd = fd };
     return i;
 }
@@ -445,12 +480,16 @@ pub fn dropInode(s: *Server, idx: ?usize) void {
 
 /// True while an open inode descriptor or delegation keeps `fh` live.
 pub fn holdsHandle(s: *const Server, fh: Export.Fh) bool {
-    const base = s.export_dir.baseOf(fh);
+    const exp = s.exports.byHandle(fh) orelse return false;
+    const base = exp.baseOf(fh);
     for (s.inodes) |entry| {
         if (entry) |in| if (in.fh.eql(&base)) return true;
     }
     for (s.delegs) |entry| {
-        if (entry) |d| if (d.state != .revoked and s.export_dir.baseOf(d.fh).eql(&base)) return true;
+        if (entry) |d| {
+            const dexp = s.exports.byHandle(d.fh) orelse continue;
+            if (d.state != .revoked and dexp.baseOf(d.fh).eql(&base)) return true;
+        }
     }
     return false;
 }

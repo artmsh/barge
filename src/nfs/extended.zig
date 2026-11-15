@@ -48,13 +48,16 @@ fn validate(s: *Server, sid: Stateid, fh: Export.Fh, seq: *Sequenced, write: boo
     return .bad_stateid;
 }
 
-fn regular(s: *Server, op: Op, fh: Export.Fh, write: bool) !void {
+fn regular(s: *Server, op: Op, fh: Export.Fh, write: bool, peer: ?std.Io.net.IpAddress) !@import("../exports.zig").View {
     if (fh.named() != .plain) return error.WrongType;
-    const st = try s.export_dir.stat(s.io, fh);
+    const v = try s.exports.viewFor(fh, peer);
+    const exp = v.exp orelse return error.IsDir;
+    const st = try exp.stat(s.io, fh);
     if (st.kind == .directory) return error.IsDir;
     if (st.kind == .symlink) return error.Symlink;
     if (st.kind != .file) return error.WrongType;
-    if (@import("files.zig").refusesData(s, op, fh, st, if (write) 2 else 4)) return error.Access;
+    if (@import("files.zig").refusesDataView(v, op, fh, st, if (write) 2 else 4)) return error.Access;
+    return v;
 }
 
 fn status(err: anyerror) Status {
@@ -102,8 +105,8 @@ pub fn seek(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     if (what > 1) return result(w, .seek, .inval);
     const valid = validate(s, sid, fh, seq, false);
     if (valid != .ok) return result(w, .seek, valid);
-    regular(s, .seek, fh, false) catch |err| return result(w, .seek, status(err));
-    var file = s.export_dir.openFile(s.io, fh) catch |err| return result(w, .seek, status(err));
+    const v = regular(s, .seek, fh, false, seq.conn.peer) catch |err| return result(w, .seek, status(err));
+    var file = v.exp.?.openFile(s.io, fh) catch |err| return result(w, .seek, status(err));
     defer file.close(s.io);
     const st = try Export.statAt(file.handle, "");
     if (offset > st.size) return result(w, .seek, .nxio);
@@ -120,13 +123,15 @@ pub fn allocate(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Ex
     const offset = try r.hyper();
     const length = try r.hyper();
     const fh = current orelse return result(w, op, .nofilehandle);
-    if (!s.writable) return result(w, op, .rofs);
+    const chk = s.exports.viewFor(fh, seq.conn.peer) catch |err| return result(w, op, status(err));
+    if (chk.isPseudo()) return result(w, op, .isdir);
+    if (!chk.writable) return result(w, op, .rofs);
     if (length == 0 or offset > std.math.maxInt(i64) or length > std.math.maxInt(i64) - offset) return result(w, op, .inval);
     const valid = validate(s, sid, fh, seq, true);
     if (valid != .ok) return result(w, op, valid);
-    regular(s, op, fh, true) catch |err| return result(w, op, status(err));
+    const v = regular(s, op, fh, true, seq.conn.peer) catch |err| return result(w, op, status(err));
     if (builtin.os.tag != .linux) return result(w, op, .notsupp);
-    var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, op, status(err));
+    var file = v.exp.?.openWrite(s.io, fh) catch |err| return result(w, op, status(err));
     defer file.close(s.io);
     const linux = std.os.linux;
     const rc = linux.fallocate(file.handle, if (op == .deallocate) 3 else 0, @intCast(offset), @intCast(length));
@@ -144,8 +149,8 @@ pub fn readPlus(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh,
     if (offset > std.math.maxInt(i64)) return result(w, .read_plus, .inval);
     const valid = validate(s, sid, fh, seq, false);
     if (valid != .ok) return result(w, .read_plus, valid);
-    regular(s, .read_plus, fh, false) catch |err| return result(w, .read_plus, status(err));
-    var file = s.export_dir.openFile(s.io, fh) catch |err| return result(w, .read_plus, status(err));
+    const v = regular(s, .read_plus, fh, false, seq.conn.peer) catch |err| return result(w, .read_plus, status(err));
+    var file = v.exp.?.openFile(s.io, fh) catch |err| return result(w, .read_plus, status(err));
     defer file.close(s.io);
     const st = try Export.statAt(file.handle, "");
     s.hold();
@@ -192,21 +197,26 @@ pub fn clone(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sa
     const asked = try r.hyper();
     const target = current orelse return result(w, .clone, .nofilehandle);
     const source = saved orelse return result(w, .clone, .nofilehandle);
-    if (!s.writable) return result(w, .clone, .rofs);
+    const dst_chk = s.exports.viewFor(target, seq.conn.peer) catch |err| return result(w, .clone, status(err));
+    if (dst_chk.isPseudo()) return result(w, .clone, .isdir);
+    if (!dst_chk.writable) return result(w, .clone, .rofs);
     for ([_]struct { Stateid, Export.Fh, bool }{ .{ source_sid, source, false }, .{ target_sid, target, true } }) |item| {
         const valid = validate(s, item[0], item[1], seq, item[2]);
         if (valid != .ok) return result(w, .clone, valid);
-        regular(s, .clone, item[1], item[2]) catch |err| return result(w, .clone, status(err));
+        _ = regular(s, .clone, item[1], item[2], seq.conn.peer) catch |err| return result(w, .clone, status(err));
     }
-    const st = try s.export_dir.stat(s.io, source);
+    const src_v = s.exports.viewFor(source, seq.conn.peer) catch |err| return result(w, .clone, status(err));
+    const src_exp = src_v.exp orelse return result(w, .clone, .isdir);
+    const dst_exp = dst_chk.exp.?;
+    const st = src_exp.stat(s.io, source) catch |err| return result(w, .clone, status(err));
     if (source_offset > st.size) return result(w, .clone, .inval);
     const length = if (asked == 0) st.size - source_offset else asked;
     if (length > st.size - source_offset or target_offset > std.math.maxInt(i64) or length > std.math.maxInt(i64) - target_offset) return result(w, .clone, .inval);
     if (source.eql(&target) and source_offset < target_offset + length and target_offset < source_offset + length) return result(w, .clone, .inval);
     if (builtin.os.tag != .linux) return result(w, .clone, .notsupp);
-    var input = s.export_dir.openFile(s.io, source) catch |err| return result(w, .clone, status(err));
+    var input = src_exp.openFile(s.io, source) catch |err| return result(w, .clone, status(err));
     defer input.close(s.io);
-    var output = s.export_dir.openWrite(s.io, target) catch |err| return result(w, .clone, status(err));
+    var output = dst_exp.openWrite(s.io, target) catch |err| return result(w, .clone, status(err));
     defer output.close(s.io);
     const Range = extern struct { src_fd: i64, src_offset: u64, src_length: u64, dest_offset: u64 };
     var range: Range = .{ .src_fd = input.handle, .src_offset = source_offset, .src_length = length, .dest_offset = target_offset };

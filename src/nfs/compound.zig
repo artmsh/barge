@@ -146,9 +146,9 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         return result(w, op, .xdev);
     };
     switch (op) {
-        .openattr => return @import("named.zig").openattr(s, r, w, current),
+        .openattr => return @import("named.zig").openattr(s, r, w, current, seq.conn.peer),
         .write => return s.writeOp(r, w, current.*, seq),
-        .commit => return s.commitOp(r, w, current.*),
+        .commit => return s.commitOp(r, w, current.*, seq.conn.peer),
         .seek => return @import("extended.zig").seek(s, r, w, current.*, seq),
         .allocate, .deallocate => return @import("extended.zig").allocate(s, op, r, w, current.*, seq),
         .read_plus => return @import("extended.zig").readPlus(s, r, w, current.*, seq),
@@ -178,16 +178,22 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         .locku => return s.locku(r, w, current.*, seq),
         .test_stateid => return s.testStateid(r, w, seq),
         .free_stateid => return s.freeStateid(r, w, seq),
-        .create => return s.create(r, w, current),
-        .remove => return s.remove(r, w, current.*),
-        .rename => return s.rename(r, w, current.*, saved.*),
-        .link => return s.link(r, w, current.*, saved.*),
+        .create => return s.create(r, w, current, seq.conn.peer),
+        .remove => return s.remove(r, w, current.*, seq.conn.peer),
+        .rename => return s.rename(r, w, current.*, saved.*, seq.conn.peer),
+        .link => return s.link(r, w, current.*, saved.*, seq.conn.peer),
         .setattr => return s.setattr(r, w, current.*, seq),
         .secinfo => {
             // §18.29: the flavors for a name in the current directory;
             // barge has one for everything, and the filehandle is consumed
             const name = try r.bytes();
-            if (current.* == null) return result(w, op, .nofilehandle);
+            const fh = current.* orelse return result(w, op, .nofilehandle);
+            const v = s.exports.viewFor(fh, seq.conn.peer) catch |err| return result(w, op, fsStatus(err));
+            if (v.pseudo_node) |nid| switch (s.exports.pseudoLookup(nid, name, seq.conn.peer)) {
+                .fh => {},
+                .noent => return result(w, op, .noent),
+                .access => return result(w, op, .access),
+            };
             log("  SECINFO \"{s}\" -> AUTH_SYS only", .{name});
             _ = try result(w, op, .ok);
             try w.word(1);
@@ -200,14 +206,16 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         .read => return s.read(r, w, current.*, seq),
         .readlink => {
             const fh = current.* orelse return result(w, op, .nofilehandle);
-            const st = s.export_dir.stat(s.io, fh) catch return result(w, op, .noent);
+            const v = s.exports.viewFor(fh, seq.conn.peer) catch |err| return result(w, op, fsStatus(err));
+            const exp = v.exp orelse return result(w, op, .isdir);
+            const st = exp.stat(s.io, fh) catch return result(w, op, .noent);
             switch (st.kind) {
                 .symlink => {},
                 .directory => return result(w, op, .isdir),
                 else => return result(w, op, .wrong_type),
             }
             var buf: [Export.link_max]u8 = undefined;
-            const target = s.export_dir.readlink(fh, &buf) catch |err| {
+            const target = exp.readlink(fh, &buf) catch |err| {
                 log("  READLINK \"{s}\" -> {t}", .{ fh.label(), err });
                 return result(w, op, switch (err) {
                     error.NameTooLong => .nametoolong,
@@ -225,23 +233,46 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             return .ok;
         },
         .putrootfh => {
-            current.* = s.export_dir.root;
+            current.* = s.exports.rootFh();
             seq.current_sid = null;
             log("  PUTROOTFH", .{});
             return result(w, op, .ok);
         },
         .putfh => {
             const raw = try r.bytes();
-            var fh = s.export_dir.decode(raw) catch |err| switch (err) {
+            var fh = Export.decodeWire(&s.exports.key, raw) catch |err| switch (err) {
                 error.BadHandle => {
                     log("  PUTFH {d} bytes -> badhandle", .{raw.len});
                     return result(w, op, .badhandle);
                 },
-                // what nfsd's sign_fh answers for a tag that does not match
+                // what nfsd's sign_fh answers for a tag that does not match (or tampered export byte)
                 error.Forged => {
                     log("  PUTFH {d} bytes, a tag barge did not write -> stale", .{raw.len});
                     return result(w, op, .stale);
                 },
+            };
+            if (fh.isPseudo()) {
+                const nid = s.exports.pseudoNode(fh) orelse {
+                    log("  PUTFH pseudo node gone -> stale", .{});
+                    return result(w, op, .stale);
+                };
+                if (!s.exports.isNodeVisible(nid, seq.conn.peer)) {
+                    log("  PUTFH pseudo \"{s}\" -> access", .{s.exports.nodePath(nid)});
+                    return result(w, op, .access);
+                }
+                fh.setLabel(s.exports.nodePath(nid), "");
+                log("  PUTFH \"{s}\"", .{fh.label()});
+                current.* = fh;
+                seq.current_sid = null;
+                return result(w, op, .ok);
+            }
+            const exp = s.exports.byHandle(fh) orelse {
+                log("  PUTFH export index {d} gone -> stale", .{fh.exportIndex()});
+                return result(w, op, .stale);
+            };
+            _ = s.exports.viewFor(fh, seq.conn.peer) catch |err| {
+                log("  PUTFH export {d} \"{s}\" -> {t}", .{ exp.index, exp.name, err });
+                return result(w, op, fsStatus(err));
             };
             // an inode that is gone, or has no name left unless barge
             // holds an open or delegation on it (#23), is dead:
@@ -251,7 +282,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
                 defer s.release();
                 break :blk s.holdsHandle(fh);
             };
-            _ = s.export_dir.find(&fh, held) catch |err| {
+            _ = exp.find(&fh, held) catch |err| {
                 log("  PUTFH {x} -> stale ({t})", .{ fh.wire()[0 .. fh.len - Export.Fh.tag_len], err });
                 return result(w, op, .stale);
             };
@@ -270,14 +301,53 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             const name = try r.bytes();
             const dir = current.* orelse return result(w, op, .nofilehandle);
             if (name.len == 0) return result(w, op, .inval);
-            const dst = s.export_dir.stat(s.io, dir) catch return result(w, op, .noent);
+            const v = s.exports.viewFor(dir, seq.conn.peer) catch |err| return result(w, op, fsStatus(err));
+            if (v.pseudo_node) |nid| {
+                switch (s.exports.pseudoLookup(nid, name, seq.conn.peer)) {
+                    .fh => |child| {
+                        log("  LOOKUP \"{s}\" in \"{s}\" -> \"{s}\"", .{ name, dir.label(), child.label() });
+                        current.* = child;
+                        seq.current_sid = null;
+                        return result(w, op, .ok);
+                    },
+                    .noent => return result(w, op, .noent),
+                    .access => {
+                        log("  LOOKUP \"{s}\" in \"{s}\" -> access", .{ name, dir.label() });
+                        return result(w, op, .access);
+                    },
+                }
+            }
+            const exp = v.exp.?;
+            const dst = exp.stat(s.io, dir) catch return result(w, op, .noent);
             switch (dst.kind) {
                 .directory => {},
                 .symlink => return result(w, op, .symlink),
                 else => return result(w, op, .notdir),
             }
-            if (files.refuses(s, op, dir, dst, 1)) return result(w, op, .access); // #14: search on the directory
-            const child = s.export_dir.child(dir, name) catch |err| {
+            if (@import("files.zig").refusesView(v, op, dir, dst, 1)) return result(w, op, .access); // #14: search on the directory
+            // Check nested child exports before handle lookup so mount crossings get the sub-export's rules and index.
+            if (s.exports.has_nested) {
+                var z: [256]u8 = undefined;
+                if (name.len < z.len and std.mem.indexOfScalar(u8, name, '/') == null and std.mem.indexOfScalar(u8, name, 0) == null and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
+                    @memcpy(z[0..name.len], name);
+                    z[name.len] = 0;
+                    const dfd = exp.resolve(&dir, .look) catch |err| return result(w, op, fsStatus(err));
+                    defer Export.close(dfd);
+                    if (Export.statAt(dfd, @ptrCast(&z))) |cst| {
+                        if (s.exports.nestedAt(exp.index, cst)) |sub| {
+                            _ = sub.ruleFor(s.exports.rules[0..s.exports.rules_len], seq.conn.peer) orelse {
+                                log("  LOOKUP nested \"{s}\" -> access", .{name});
+                                return result(w, op, .access);
+                            };
+                            log("  LOOKUP nested \"{s}\" -> export {d}", .{ name, sub.exp.index });
+                            current.* = sub.exp.root;
+                            seq.current_sid = null;
+                            return result(w, op, .ok);
+                        }
+                    } else |_| {}
+                }
+            }
+            const child = exp.child(dir, name) catch |err| {
                 const st: Status = switch (err) {
                     error.NameTooLong => .nametoolong,
                     error.NotDir => .notdir,
@@ -295,10 +365,33 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         },
         .lookupp => {
             const fh = current.* orelse return result(w, op, .nofilehandle);
+            const v = s.exports.viewFor(fh, seq.conn.peer) catch |err| return result(w, op, fsStatus(err));
+            if (v.pseudo_node) |nid| {
+                const pid = s.exports.nodes[nid].parent orelse {
+                    log("  LOOKUPP at the pseudo-root -> noent", .{});
+                    return result(w, op, .noent);
+                };
+                const parent = s.exports.pseudoFh(pid);
+                log("  LOOKUPP -> \"{s}\"", .{parent.label()});
+                current.* = parent;
+                seq.current_sid = null;
+                return result(w, op, .ok);
+            }
+            const exp = v.exp.?;
             // #14: ".." is looked up in this directory, so it must be searchable (nfsd_lookup)
-            const here = s.export_dir.stat(s.io, fh) catch |err| return result(w, op, fsStatus(err));
-            if (here.kind == .directory and files.refuses(s, op, fh, here, 1)) return result(w, op, .access);
-            const parent = s.export_dir.parent(fh) catch |err| {
+            const here = exp.stat(s.io, fh) catch |err| return result(w, op, fsStatus(err));
+            if (here.kind == .directory and @import("files.zig").refusesView(v, op, fh, here, 1)) return result(w, op, .access);
+            if (fh.eql(&exp.root)) {
+                const parent = (s.exports.parentOfExportRoot(exp.index, seq.conn.peer) catch |err| return result(w, op, fsStatus(err))) orelse {
+                    log("  LOOKUPP at the root -> noent", .{});
+                    return result(w, op, .noent);
+                };
+                log("  LOOKUPP -> \"{s}\"", .{parent.label()});
+                current.* = parent;
+                seq.current_sid = null;
+                return result(w, op, .ok);
+            }
+            const parent = exp.parent(fh) catch |err| {
                 log("  LOOKUPP from \"{s}\" -> {t}", .{ fh.label(), err });
                 return result(w, op, if (err == error.NotDir) .notdir else if (err == error.Stale) .stale else .noent);
             } orelse {
@@ -310,10 +403,10 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             seq.current_sid = null;
             return result(w, op, .ok);
         },
-        .getattr => return s.getattr(r, w, current.*),
-        .verify, .nverify => return s.verify(op, r, w, current.*),
-        .access => return s.accessOp(r, w, current.*),
-        .readdir => return s.readdir(r, w, current.*),
+        .getattr => return s.getattr(r, w, current.*, seq.conn.peer),
+        .verify, .nverify => return s.verify(op, r, w, current.*, seq.conn.peer),
+        .access => return s.accessOp(r, w, current.*, seq.conn.peer),
+        .readdir => return s.readdir(r, w, current.*, seq.conn.peer),
         .secinfo_no_name => {
             const style = try r.word();
             if (current.* == null) return result(w, op, .nofilehandle);

@@ -3,7 +3,9 @@ const Io = std.Io;
 const Xdr = @import("xdr.zig");
 const Rpc = @import("rpc.zig");
 const Nfs4 = @import("nfs/protocol.zig");
+const AttrMod = @import("nfs/attributes.zig");
 const Export = @import("export.zig");
+const Exports = @import("exports.zig");
 const Connection = @import("transport.zig").Connection;
 const worker_stack = @import("transport.zig").worker_stack;
 
@@ -45,7 +47,7 @@ test "a SEQUENCE that is not first gets NFS4ERR_SEQUENCE_POS and stops the compo
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, sid, 8);
     var conn = testConn(server);
 
@@ -84,7 +86,7 @@ test "a first op that does not start a compound gets NFS4ERR_OP_NOT_IN_SESSION a
     defer tmp.cleanup();
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, @splat(0xab), 8);
     var conn = testConn(server);
 
@@ -116,7 +118,7 @@ test "an RFC 8276 xattr operation is NFS4ERR_NOTSUPP under its own number, an un
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, sid, 8);
     var conn = testConn(server);
 
@@ -160,7 +162,7 @@ test "more operations than the granted ca_maxoperations gets NFS4ERR_TOO_MANY_OP
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, sid, 3);
     var conn = testConn(server);
 
@@ -205,7 +207,7 @@ test "a retry of a slot's sequence id with other arguments gets NFS4ERR_SEQ_FALS
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, sid, 8);
     var conn = testConn(server);
 
@@ -270,7 +272,7 @@ test "READLINK returns the target, LOOKUP refuses to walk through a link" {
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, sid, 8);
     var conn = testConn(server);
 
@@ -344,7 +346,7 @@ test "a second OPEN by the same owner shares the slot and bumps seqid, CLOSE rel
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, sid, 8);
     var conn = testConn(server);
 
@@ -476,11 +478,11 @@ test "a stateid from another boot, another generation or an empty slot is NFS4ER
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, sid, 8);
     var conn = testConn(server);
 
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
     const slot = server.allocOpen(fh, 1, 0, 1, "owner").?;
     const gen = server.opens[slot].?.gen;
     for ([_]Nfs4.Op{ .read, .close }) |op| {
@@ -505,7 +507,7 @@ test "a CREATE_SESSION retried after its session was destroyed gets the first re
     defer tmp.cleanup();
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     var conn = testConn(server);
     server.clients[0] = .{ .verifier = @splat(0), .owner = undefined, .owner_len = 0, .clientid = 5, .create_seq = 1, .renewed = server.now() };
 
@@ -587,7 +589,7 @@ test "a client whose lease ran out is courtesy: its open and session stay, and a
     defer tmp.cleanup();
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 8);
     var conn = testConn(server);
     const slot = server.allocOpen(.{}, 1, 0, 1, "owner").?;
@@ -614,7 +616,7 @@ test "a courtesy client holding nothing is released after ten leases; one holdin
     defer tmp.cleanup();
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 8);
     var conn = testConn(server);
 
@@ -662,7 +664,7 @@ test "a courtesy client gives way: another client's conflicting LOCK or OPEN rel
     defer tmp.cleanup();
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     const fh: Export.Fh = .{};
     const all = std.math.maxInt(u64);
     const Hold = struct {
@@ -707,7 +709,7 @@ test "a full open, lock or range table releases the courtesy client idle longest
     try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "data" });
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true, .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 16); // client 1, record 0
     var conn = testConn(server);
     var c: Comp = .{};
@@ -762,7 +764,7 @@ test "a new EXCHANGE_ID with a full table takes the record of the courtesy clien
     defer tmp.cleanup();
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     // All live clients: no record to give.
     for (0..Nfs4.Server.max_clients) |i| testClient(server, i, i + 1, 0);
     try std.testing.expect(server.freeRecord() == null);
@@ -862,7 +864,7 @@ test "CREATE makes directories and symlinks, LINK and RENAME move names, REMOVE 
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -942,7 +944,7 @@ test "CREATE makes directories and symlinks, LINK and RENAME move names, REMOVE 
     try std.testing.expectError(error.NoEnt, Export.statAt(tmp.dir.handle, "d"));
 
     // on a read-only export each is NFS4ERR_ROFS
-    server.writable = false;
+    server.setWritable(false);
     a = try c.begin(server, 2);
     try a.word(@backingInt(Nfs4.Op.putrootfh));
     try a.word(@backingInt(Nfs4.Op.create));
@@ -996,7 +998,7 @@ test "OPEN with create applies the mode and a size of 0, says so in attrset, and
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -1075,7 +1077,7 @@ test "a write lock refuses another owner's overlapping lock, LOCKT tests without
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -1152,12 +1154,12 @@ test "ACCESS grants modify, extend and delete on a writable export only" {
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
     for ([_]bool{ false, true }) |writable| {
-        server.writable = writable;
+        server.setWritable(writable);
         var a = try c.begin(server, 3);
         try lookupPath(a, &.{"f"});
         try a.word(@backingInt(Nfs4.Op.access));
@@ -1212,7 +1214,7 @@ test "WRITE and READ with a lock stateid go to the open it was made under (the L
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -1248,7 +1250,7 @@ test "SETATTR truncates under a write open, changes mode and times, and reports 
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -1305,7 +1307,7 @@ test "SETATTR owner and group on a squashed export are the squashed ids, numeric
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -1339,7 +1341,7 @@ test "SETATTR owner and group on a squashed export are the squashed ids, numeric
         }
     };
 
-    server.export_dir.squash = .{ .uid = before.uid, .gid = before.gid };
+    server.setSquash(.{ .uid = before.uid, .gid = before.gid });
     for ([_][2][]const u8{ .{ "4242", "4242" }, .{ "art@localdomain", "staff@localdomain" } }) |ids| {
         const squashed = try Run.chown(&c, server, &conn, ids[0], ids[1]);
         try std.testing.expectEqual(0, squashed.status);
@@ -1349,7 +1351,7 @@ test "SETATTR owner and group on a squashed export are the squashed ids, numeric
         try std.testing.expectEqual(before.gid, after.gid);
     }
 
-    server.export_dir.squash = null;
+    server.setSquash(null);
     const named = try Run.chown(&c, server, &conn, "art@localdomain", "staff@localdomain");
     try std.testing.expectEqual(@backingInt(Nfs4.Status.badowner), named.status);
     try std.testing.expectEqual([2]u32{ 0, 0 }, named.set);
@@ -1369,7 +1371,7 @@ test "named attributes: OPENATTR, OPEN with create, WRITE, READ, READDIR and REM
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -1418,8 +1420,8 @@ test "named attributes: OPENATTR, OPEN with create, WRITE, READ, READDIR and REM
 
     // the value is the file's own xattr
     var buf: [Export.xattr_max]u8 = undefined;
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
-    const n = try server.export_dir.xattrGet(fh, "com.test", &buf);
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
+    const n = try server.rootExport().xattrGet(fh, "com.test", &buf);
     try std.testing.expectEqualStrings("hello", buf[0..n]);
 
     // READDIR of the attribute directory names it; REMOVE takes it away
@@ -1489,7 +1491,7 @@ test "named attributes: OPENATTR, OPEN with create, WRITE, READ, READDIR and REM
     try a.bytes("com.test");
     res = try c.run(server, &conn);
     try std.testing.expectEqual(0, res.status);
-    try std.testing.expectError(error.NoAttr, server.export_dir.xattrGet(fh, "com.test", &buf));
+    try std.testing.expectError(error.NoAttr, server.rootExport().xattrGet(fh, "com.test", &buf));
 }
 
 test "named attributes: WRITE takes the open's stateid, the anonymous and bypass ones only READ, and the one CLOSE leaves is bad" {
@@ -1500,7 +1502,7 @@ test "named attributes: WRITE takes the open's stateid, the anonymous and bypass
     const sid: [16]u8 = @splat(0xab);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -1609,7 +1611,7 @@ test "VERIFY and NVERIFY compare a fattr4 with the object's: size 10 matches, si
     const sid: [16]u8 = @splat(0xac);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -1641,7 +1643,7 @@ test "64 live owners keep distinct clientids, a full table reuses a known owner,
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     const Run = struct {
         fn exchange(s: *Nfs4.Server, owner: []const u8, verifier: u8) !Nfs4.Status {
             var args: [256]u8 = undefined;
@@ -1675,7 +1677,7 @@ test "EXCHANGE_ID takes a client owner up to NFS4_OPAQUE_LIMIT (macOS 27 sends 1
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     const Run = struct {
         fn exchange(s: *Nfs4.Server, owner: []const u8) !Nfs4.Status {
             var args: [1100]u8 = undefined;
@@ -1703,7 +1705,7 @@ test "CREATE_SESSION minorversion survives into the encoded CB_COMPOUND behind i
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     var conn = testConn(server);
     for ([_]u32{ 1, 2 }) |minor| {
         testClient(server, 0, 5, 0);
@@ -1726,7 +1728,7 @@ test "CREATE_SESSION minorversion survives into the encoded CB_COMPOUND behind i
         _ = try server.compound(testCall(a.written()), &w, &conn);
         const session = &server.clients[0].?.session.?;
         try std.testing.expectEqual(minor, session.minor);
-        server.delegs[0] = .{ .fh = server.export_dir.root, .gen = 10, .clientid = 5, .file = undefined };
+        server.delegs[0] = .{ .fh = server.rootExport().root, .gen = 10, .clientid = 5, .file = undefined };
         w.pos = 0;
         try @import("nfs/delegations.zig").encodeRecall(server, session, &server.delegs[0].?, 0, &w);
         var r: Xdr.Reader = .{ .buf = w.written() };
@@ -1749,7 +1751,7 @@ test "recovery records are lazy, failed grants stay unrecorded, and persistence 
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testClient(server, 0, 1, 0);
     const client = &server.clients[0].?;
     @memcpy(client.owner[0..5], "owner");
@@ -1776,7 +1778,7 @@ test "SEQUENCE announces restart reclaim until global completion and never reope
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, @splat(0xab), 16);
     server.clients[0].?.recorded = true;
     server.clients[0].?.reclaimed = false;
@@ -1814,9 +1816,9 @@ test "READ_PLUS encodes offsets and EOF within session/cache bounds; SEEK checks
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "abcdefghij" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, @splat(0xab), 16);
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
     var conn = testConn(server);
     var seq: Nfs4.Server.Sequenced = .{ .body_at = 0, .count_at = 0, .conn = &conn, .clientid = 1, .minor = 2 };
     var args: [128]u8 = undefined;
@@ -1845,8 +1847,8 @@ test "READ_PLUS encodes offsets and EOF within session/cache bounds; SEEK checks
     try std.testing.expectEqual(Nfs4.Status.nxio, try extended.seek(server, &r, &w, fh, &seq));
     r = .{ .buf = a.written() };
     w.pos = 0;
-    try std.testing.expectEqual(Nfs4.Status.isdir, try extended.seek(server, &r, &w, server.export_dir.root, &seq));
-    server.writable = false;
+    try std.testing.expectEqual(Nfs4.Status.isdir, try extended.seek(server, &r, &w, server.rootExport().root, &seq));
+    server.setWritable(false);
     a.pos = 16;
     try a.hyper(0);
     try a.hyper(10);
@@ -1875,7 +1877,7 @@ test "record write, file sync and directory sync failures refuse OPEN without pu
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "data" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, @splat(0xab), 16);
     @memcpy(server.clients[0].?.owner[0..5], "owner");
     server.clients[0].?.owner_len = 5;
@@ -1969,7 +1971,7 @@ test "a full disk, a quota and a failed sync reach the client as NOSPC, DQUOT, F
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "data" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "src", .data = "source bytes" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, @splat(0xab), 16);
     var vtable = std.testing.io.vtable.*;
     vtable.fileWritePositional = Hooks.write;
@@ -2060,7 +2062,7 @@ test "grace purge revokes incomplete reclaimed state and session while preservin
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .purged = false, .reclaimers = 2 };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .purged = false, .reclaimers = 2 };
     testSession(server, @splat(0xab), 16);
     server.clients[0].?.owner_len = 1;
     server.clients[0].?.owner[0] = 'a';
@@ -2072,7 +2074,7 @@ test "grace purge revokes incomplete reclaimed state and session while preservin
     server.clients[1].?.owner[0] = 'b';
     server.clients[1].?.reclaimed = true;
     try server.ensureRecord(&server.clients[1].?);
-    _ = server.allocOpen(server.export_dir.root, 1, 0, 1, "o").?;
+    _ = server.allocOpen(server.rootExport().root, 1, 0, 1, "o").?;
     server.purgeRecords();
     try std.testing.expect(server.clients[0] == null);
     try std.testing.expectEqual(0, server.countOpens(1));
@@ -2153,8 +2155,8 @@ test "with SQUASH, LOOKUP, LOOKUPP, READDIR, READ, the COPY source and named att
     const st = try Export.statAt(tmp.dir.handle, "shared");
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
-    server.export_dir.squash = .{ .uid = st.uid +% 4242, .gid = st.gid };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
+    server.setSquash(.{ .uid = st.uid +% 4242, .gid = st.gid });
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -2206,7 +2208,7 @@ test "with SQUASH, LOOKUP, LOOKUPP, READDIR, READ, the COPY source and named att
     }
 
     // with no squash, barge's own ids read what any mode bit lets someone read
-    server.export_dir.squash = null;
+    server.setSquash(null);
     try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"private"}, .read, anonymous));
     try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{ "closed", "inside" }, .read, anonymous));
 
@@ -2244,10 +2246,10 @@ test "with SQUASH, LOOKUP, LOOKUPP, READDIR, READ, the COPY source and named att
     try tmp.dir.setFilePermissions(io, "private", .fromMode(0o000), .{});
     try tmp.dir.setFilePermissions(io, "shared", .fromMode(0o610), .{});
     try tmp.dir.setFilePermissions(io, "closed", .fromMode(0o300), .{});
-    server.export_dir.squash = .{ .uid = st.uid, .gid = st.gid +% 4242 };
+    server.setSquash(.{ .uid = st.uid, .gid = st.gid +% 4242 });
     try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"private"}, .read, anonymous));
     try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"closed"}, .readdir, anonymous));
-    server.export_dir.squash = .{ .uid = st.uid +% 4242, .gid = st.gid };
+    server.setSquash(.{ .uid = st.uid +% 4242, .gid = st.gid });
     try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"shared"}, .read, anonymous));
     try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"private"}, .read, anonymous));
 }
@@ -2286,7 +2288,7 @@ test "a session id is the clientid and eight random bytes: one guessed from the 
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     var conn = testConn(server);
     var ids: [2][16]u8 = undefined;
     for (&ids, 0..) |*id, record| {
@@ -2331,7 +2333,7 @@ test "a compound fits the worker's stack: SEQUENCE, READ with the anonymous stat
     try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "data" });
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 8);
     // every record taken, record 5 a courtesy client EXCHANGE_ID may take
     for (1..Nfs4.Server.max_clients) |i| testClient(server, i, i + 1, if (i == 5) 6 else 0);
@@ -2389,7 +2391,7 @@ test "a lost backchannel is CB_PATH_DOWN on SEQUENCE (not to apple.com), and BIN
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     const sid: [16]u8 = @splat(0xcd);
     testSession(server, sid, 16);
     var conn = testConn(server);
@@ -2449,7 +2451,7 @@ test "a recall that lost its connection waits for the rebind with the same CB_SE
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, @splat(0xcd), 16);
     var conn = testConn(server);
     try tmp.dir.writeFile(server.io, .{ .sub_path = "f", .data = "x" });
@@ -2457,7 +2459,7 @@ test "a recall that lost its connection waits for the rebind with the same CB_SE
     session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
     // CB_RECALL with sequence id 5 is out on `conn`, delegation 3 of generation 11
     session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 3, .pending_gen = 11 };
-    server.delegs[3] = .{ .fh = server.export_dir.root, .gen = 11, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
+    server.delegs[3] = .{ .fh = server.rootExport().root, .gen = 11, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
     server.forget(&conn);
     try std.testing.expectEqual(.breaking, server.delegs[3].?.state);
     try std.testing.expectEqual(4, session.back.seq); // callRecall adds one: 5 again
@@ -2476,7 +2478,7 @@ test "a recall that lost its connection waits for the rebind with the same CB_SE
     server.freeDeleg(3);
     // a pending slot reused by another delegation is not touched
     session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 3, .pending_gen = 11 };
-    server.delegs[3] = .{ .fh = server.export_dir.root, .gen = 12, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
+    server.delegs[3] = .{ .fh = server.rootExport().root, .gen = 12, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
     server.forget(&conn);
     try std.testing.expectEqual(.recalled, server.delegs[3].?.state);
     try std.testing.expectEqual(5, session.back.seq);
@@ -2506,7 +2508,7 @@ test "a CB_RECALL answered NFS4ERR_DELAY goes again later with the same CB_SEQUE
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, @splat(0xcd), 16);
     var conn = testConn(server);
     try tmp.dir.writeFile(server.io, .{ .sub_path = "f", .data = "x" });
@@ -2515,7 +2517,7 @@ test "a CB_RECALL answered NFS4ERR_DELAY goes again later with the same CB_SEQUE
     var buf: [128]u8 = undefined;
     // CB_RECALL with sequence id 5 out: Linux mid BIND_CONN_TO_SESSION says DELAY at CB_SEQUENCE
     session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 2, .pending_gen = 11 };
-    server.delegs[2] = .{ .fh = server.export_dir.root, .gen = 11, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
+    server.delegs[2] = .{ .fh = server.rootExport().root, .gen = 11, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
     server.callbackReply(&conn, try callbackReplyRecord(&buf, .delay, .delay));
     try std.testing.expectEqual(.breaking, server.delegs[2].?.state);
     try std.testing.expectEqual(4, session.back.seq);
@@ -2626,7 +2628,7 @@ test "EXCLUSIVE4_1 and EXCLUSIVE4 store the verifier in atime/mtime so retries a
     defer tmp.cleanup();
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -2661,7 +2663,7 @@ test "EXCLUSIVE4_1 and EXCLUSIVE4 store the verifier in atime/mtime so retries a
     try std.testing.expectEqualSlices(u8, fh1, try lookupFh(&c, server, &conn, "excl1", &fh_retry_buf));
 
     // Retry on a restarted server against the same directory -> OK, same handle.
-    server.* = .{ .boot = 8, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 8, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, @splat(0xcd), 16);
     const r_restart = try openExcl(&c, server, &conn, "o3", "excl1", 2, 0, 3, verf1, .{ .mode = 0o444 });
     try std.testing.expectEqual(0, r_restart.status);
@@ -2675,7 +2677,7 @@ test "EXCLUSIVE4_1 and EXCLUSIVE4 store the verifier in atime/mtime so retries a
     // Non-zero size with matching verifier times gets EXIST.
     try tmp.dir.writeFile(io, .{ .sub_path = "sized", .data = "abc" });
     {
-        var s = try Export.Setter.init(&server.export_dir, try server.export_dir.child(server.export_dir.root, "sized"));
+        var s = try Export.Setter.init(server.rootExport(), try server.rootExport().child(server.rootExport().root, "sized"));
         defer s.deinit();
         try s.utimes(.{ .at = .{ .sec = want_atime, .nsec = 0 } }, .{ .at = .{ .sec = want_mtime, .nsec = 0 } });
     }
@@ -2687,7 +2689,7 @@ test "EXCLUSIVE4_1 and EXCLUSIVE4 store the verifier in atime/mtime so retries a
 
     // Once times are updated (as Linux/Mac SETATTR after create does), the old verifier gets EXIST.
     {
-        var s = try Export.Setter.init(&server.export_dir, try server.export_dir.child(server.export_dir.root, "excl1"));
+        var s = try Export.Setter.init(server.rootExport(), try server.rootExport().child(server.rootExport().root, "excl1"));
         defer s.deinit();
         try s.utimes(.{ .at = .{ .sec = 12345, .nsec = 0 } }, .{ .at = .{ .sec = 12345, .nsec = 0 } });
     }
@@ -2722,7 +2724,7 @@ test "OPEN with create checks grace before creating so refused opens leave no fi
     defer tmp.cleanup();
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -2758,13 +2760,13 @@ test "EXCLUSIVE4_1 under all_squash creates the file and verifier times as the s
     defer tmp.cleanup();
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     {
-        var s = try Export.Setter.init(&server.export_dir, server.export_dir.root);
+        var s = try Export.Setter.init(server.rootExport(), server.rootExport().root);
         defer s.deinit();
         try s.chmod(0o777);
     }
-    server.export_dir.squash = .{ .uid = 1234, .gid = 5678 };
+    server.setSquash(.{ .uid = 1234, .gid = 5678 });
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -2882,7 +2884,7 @@ test "unlinked open file holds O_PATH descriptor: PUTFH, READ, GETATTR numlinks=
     const sid: [16]u8 = @splat(0x23);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -2940,7 +2942,7 @@ test "unlinked open file releases descriptor and returns PUTFH STALE when expire
     const sid: [16]u8 = @splat(0x24);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -2988,7 +2990,7 @@ test "two opens of one inode share one descriptor and close it at the second CLO
     const sid: [16]u8 = @splat(0x25);
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, sid, 16);
     var conn = testConn(server);
     var c: Comp = .{};
@@ -3078,7 +3080,7 @@ test "UNSTABLE WRITE starts writeback without blocking on fsync and keeps COMMIT
     try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "" });
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
-    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, @splat(0xab), 16);
     var vtable = io.vtable.*;
     vtable.fileSync = Hooks.sync;
@@ -3180,11 +3182,11 @@ test "revoking a non-Apple delegation closes its fd, parks .revoked, announces 0
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false) };
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
     var c: Comp = .{};
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
 
     // Active delegation cannot be freed with FREE_STATEID -> LOCKS_HELD
     server.delegs[0] = .{
@@ -3240,13 +3242,13 @@ test "a revoked delegation stateid answers DELEG_REVOKED on TEST_STATEID, READ, 
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello world\n" });
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dst", .data = "" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
     var c: Comp = .{};
     const dst = try openAs(&c, server, &conn, "w", "dst", 2, null);
     try std.testing.expectEqual(0, dst.status);
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
     server.delegs[0] = .{ .fh = fh, .gen = 11, .clientid = 1, .state = .revoked, .revoked_at = server.millis() };
     const sid = delegStateid(server, 0, 11);
     const revoked_code = @backingInt(Nfs4.Status.deleg_revoked);
@@ -3321,14 +3323,14 @@ test "apple.com keeps a revoked delegation past courtesy_leases with SEQUENCE fl
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 16);
     server.clients[0].?.seq_flags = false;
     var conn = testConn(server);
     var c: Comp = .{};
     const opened = try openAs(&c, server, &conn, "o", "f", 1, null);
     try std.testing.expectEqual(0, opened.status);
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
 
     server.delegs[0] = .{
         .fh = fh,
@@ -3365,9 +3367,9 @@ test "a parked revoked delegation does not block shareConflict or a new grant on
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .delegations_enabled = true };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .delegations_enabled = true };
     testSession(server, @splat(0xab), 16);
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
 
     server.delegs[0] = .{ .fh = fh, .gen = 11, .clientid = 1, .state = .revoked, .revoked_at = server.millis() };
     try std.testing.expect(!server.shareConflict(fh, 0x1, Nfs4.Server.deny_read, 2));
@@ -3405,11 +3407,11 @@ test "CB_RECALL rejected with BADHANDLE or BAD_STATEID frees on revocation only 
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
     const session = &server.clients[0].?.session.?;
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
     var buf: [128]u8 = undefined;
 
     // Case 1: granting slot already moved on before BADHANDLE -> freed instead of parked
@@ -3452,10 +3454,10 @@ test "a non-Apple parked revoked delegation is dropped after courtesy_leases lea
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
 
     server.delegs[0] = .{
         .fh = fh,
@@ -3480,12 +3482,12 @@ test "revoking a courtesy client's delegation preserves courtesy state and expos
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
     var c: Comp = .{};
     try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "o", "f", 1, null)).status);
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
 
     for ([_]bool{ true, false }) |seq_flags| {
         server.clients[0].?.seq_flags = seq_flags;
@@ -3515,14 +3517,14 @@ test "CB_RECALL write failure calls loseBackchannel and leaves delegation breaki
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
     try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
-    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
     conn.writer.interface = .failing;
     const session = &server.clients[0].?.session.?;
     session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
     session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5 };
-    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    const fh = try server.rootExport().child(server.rootExport().root, "f");
 
     server.delegs[0] = .{
         .fh = fh,
@@ -3544,4 +3546,784 @@ test "CB_RECALL write failure calls loseBackchannel and leaves delegation breaki
     try std.testing.expectEqual(.revoked, server.delegs[0].?.state);
     try std.testing.expectEqual(Nfs4.nfs4.seq4_status_cb_path_down | Nfs4.seq4_status_recallable_state_revoked, try sequenceFlags(server, &conn));
     server.freeDeleg(0);
+}
+
+fn ip4Addr(a: u8, b: u8, c: u8, d: u8) Io.net.IpAddress {
+    return .{ .ip4 = .{ .bytes = .{ a, b, c, d }, .port = 2049 } };
+}
+
+fn connFrom(server: *Nfs4.Server, peer: Io.net.IpAddress) Connection {
+    var conn = testConn(server);
+    conn.peer = peer;
+    return conn;
+}
+
+fn lookupWire(c: *Comp, srv: *Nfs4.Server, conn: *Connection, path: []const []const u8, out: []u8) !struct { status: u32, fh: []const u8 } {
+    const a = try c.begin(srv, @intCast(path.len + 2));
+    try lookupPath(a, path);
+    try a.word(@backingInt(Nfs4.Op.getfh));
+    var res = try c.run(srv, conn);
+    if (res.status != 0) return .{ .status = res.status, .fh = "" };
+    try expectOp(&res.r, .putrootfh, .ok);
+    for (path) |_| try expectOp(&res.r, .lookup, .ok);
+    try expectOp(&res.r, .getfh, .ok);
+    const wire = try res.r.bytes();
+    @memcpy(out[0..wire.len], wire);
+    return .{ .status = 0, .fh = out[0..wire.len] };
+}
+
+fn openAtFh(c: *Comp, srv: *Nfs4.Server, conn: *Connection, dir_fh: []const u8, owner: []const u8, name: []const u8, access: u32, create_mode: ?u32, buf: []u8) !struct { status: u32, sid: Nfs4.Server.Stateid, fh: []const u8 } {
+    const nops: u32 = if (create_mode != null) 3 else 3;
+    const a = try c.begin(srv, nops);
+    try a.word(@backingInt(Nfs4.Op.putfh));
+    try a.bytes(dir_fh);
+    try a.word(@backingInt(Nfs4.Op.open));
+    try a.word(0);
+    try a.word(access);
+    try a.word(0);
+    try a.hyper(1);
+    try a.bytes(owner);
+    if (create_mode) |mode| {
+        try a.word(1); // OPEN4_CREATE
+        try a.word(0); // UNCHECKED4
+        try modeAttrs(a, mode);
+    } else {
+        try a.word(0); // OPEN4_NOCREATE
+    }
+    try a.word(0); // CLAIM_NULL
+    try a.bytes(name);
+    try a.word(@backingInt(Nfs4.Op.getfh));
+    var res = try c.run(srv, conn);
+    if (res.status != 0) return .{ .status = res.status, .sid = .{ .seqid = 0, .other = @splat(0) }, .fh = "" };
+    try expectOp(&res.r, .putfh, .ok);
+    try expectOp(&res.r, .open, .ok);
+    const sid = try Nfs4.Server.readStateid(&res.r);
+    _ = try res.r.fixed(8); // cinfo: atomic(1)+before(2)? no: atomic(4)+before(8)+after(8) = 20 bytes
+    _ = try res.r.fixed(12);
+    _ = try res.r.word(); // rflags
+    const nw = try res.r.word();
+    for (0..nw) |_| _ = try res.r.word();
+    const dtype = try res.r.word();
+    try std.testing.expectEqual(@as(u32, 0), dtype);
+    try expectOp(&res.r, .getfh, .ok);
+    const wire = try res.r.bytes();
+    @memcpy(buf[0..wire.len], wire);
+    return .{ .status = 0, .sid = sid, .fh = buf[0..wire.len] };
+}
+
+test "exports parser handles rules, specificity, continuations, quotes, duplicate paths, and errors (#27)" {
+    const content =
+        \\# Comment line
+        \\
+        \\/mnt/pub 192.168.88.10(rw,all_squash,anonuid=501,anongid=1000) \
+        \\    192.168.88.0/24(ro,no_all_squash,sync,no_subtree_check) *(ro,all_squash)
+        \\"/mnt/with spaces" 10.0.0.5(rw,all_squash,anonuid=1001,anongid=1002)
+        \\/mnt/pub 172.16.0.0/16(rw,no_root_squash)
+        \\
+    ;
+    const spec = try Exports.parseText(content);
+    try std.testing.expectEqual(@as(u8, 2), spec.count);
+    try std.testing.expectEqualStrings("/mnt/pub", spec.pathOf(0));
+    try std.testing.expectEqualStrings("/mnt/with spaces", spec.pathOf(1));
+
+    const pub_rules = spec.rulesOf(0);
+    try std.testing.expectEqual(@as(usize, 4), pub_rules.len);
+
+    // Specificity ordering: /32 > /24 > /16 > *
+    var entry: Exports.Entry = .{ .exp = undefined, .rule_start = 0, .rule_len = 4 };
+    const r_host = entry.ruleFor(&spec.rules, ip4Addr(192, 168, 88, 10)).?;
+    try std.testing.expect(r_host.writable);
+    try std.testing.expectEqual(@as(?Export.Ids, .{ .uid = 501, .gid = 1000 }), r_host.squash);
+
+    const r_net = entry.ruleFor(&spec.rules, ip4Addr(192, 168, 88, 99)).?;
+    try std.testing.expect(!r_net.writable);
+    try std.testing.expectEqual(@as(?Export.Ids, null), r_net.squash);
+
+    const r_dup = entry.ruleFor(&spec.rules, ip4Addr(172, 16, 5, 6)).?;
+    try std.testing.expect(r_dup.writable);
+    try std.testing.expectEqual(@as(?Export.Ids, null), r_dup.squash);
+
+    const r_wild = entry.ruleFor(&spec.rules, ip4Addr(8, 8, 8, 8)).?;
+    try std.testing.expect(!r_wild.writable);
+    try std.testing.expectEqual(@as(?Export.Ids, Exports.default_anon), r_wild.squash);
+
+    // Bare host without options defaults to ro; unclosed paren errors
+    const bare_spec = try Exports.parseText("/mnt/pub 10.0.0.1\n");
+    try std.testing.expect(!bare_spec.rules[0].writable);
+    try std.testing.expectEqual(@as(?Export.Ids, null), bare_spec.rules[0].squash);
+
+    // Error cases: empty, unclosed paren, unknown option, bad CIDR
+    try std.testing.expectError(error.NoExports, Exports.parseText("# only comments\n\n"));
+    try std.testing.expectError(error.BadRule, Exports.parseText("/mnt/pub 10.0.0.1(rw\n"));
+    try std.testing.expectError(error.UnknownOption, Exports.parseText("/mnt/pub *(bogus_opt)\n"));
+    try std.testing.expectError(error.BadHost, Exports.parseText("/mnt/pub 10.0.0.0/99(ro)\n"));
+    try std.testing.expectError(error.UnterminatedQuote, Exports.parseText("\"/mnt/pub *(ro)\n"));
+}
+
+test "pseudo-root READDIR, GETATTR, ACCESS, LOOKUP, LOOKUPP, SECINFO, nested exports, and read-only enforcement (#27)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "ro_share", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ro_share/hello", .data = "world" });
+    try tmp.dir.createDir(io, "rw_share", .default_dir);
+    try tmp.dir.createDir(io, "Media", .default_dir);
+    try tmp.dir.createDir(io, "Media/icloud", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "Media/m.txt", .data = "media" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "Media/icloud/ic.txt", .data = "icloud" });
+    try tmp.dir.createDir(io, "deep", .default_dir);
+    try tmp.dir.createDir(io, "deep/secret", .default_dir);
+
+    var base_buf: [1024]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base_buf);
+    const base = base_buf[0..base_len];
+
+    var cfg_buf: [2048]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf,
+        \\"{s}/ro_share" *(ro,all_squash,anonuid=1000,anongid=1000)
+        \\"{s}/rw_share" 10.0.0.10(rw,all_squash,anonuid=501,anongid=20) 10.0.0.0/24(ro)
+        \\"{s}/Media" *(rw,no_all_squash)
+        \\"{s}/Media/icloud" 10.0.0.10(rw,all_squash,anonuid=502,anongid=20)
+        \\"{s}/deep/secret" 10.0.0.10(rw)
+        \\
+    , .{ base, base, base, base, base });
+
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{
+        .boot = 7,
+        .io = io,
+        .state_dir = tmp.dir,
+        .exports = try Exports.fromText(io, cfg, base, @splat(0x33), &.{}),
+    };
+    defer server.exports.deinit(io);
+    testSession(server, @splat(0xab), 16);
+
+    // TCP allowlist union: 10.0.0.10 and any wildcard host match (wildcard * covers all)
+    try std.testing.expect(server.exports.permitsTcp(ip4Addr(10, 0, 0, 10)));
+    try std.testing.expect(server.exports.permitsTcp(ip4Addr(192, 168, 1, 5)));
+
+    var conn10 = connFrom(server, ip4Addr(10, 0, 0, 10));
+    var conn50 = connFrom(server, ip4Addr(10, 0, 0, 50));
+    var c: Comp = .{};
+
+    // PUTROOTFH + GETATTR + ACCESS on pseudo-root /
+    {
+        const a = try c.begin(server, 3);
+        try a.word(@backingInt(Nfs4.Op.putrootfh));
+        try a.word(@backingInt(Nfs4.Op.getattr));
+        var bm: AttrMod.Bitmap = .{};
+        bm.set(AttrMod.A.type);
+        bm.set(AttrMod.A.fsid);
+        bm.set(AttrMod.A.fileid);
+        bm.set(AttrMod.A.lease_time);
+        try bm.write(a);
+        try a.word(@backingInt(Nfs4.Op.access));
+        try a.word(AttrMod.access_all);
+        var res = try c.run(server, &conn10);
+        try std.testing.expectEqual(@as(u32, 0), res.status);
+        try expectOp(&res.r, .putrootfh, .ok);
+        try expectOp(&res.r, .getattr, .ok);
+        const got_bm = try AttrMod.readBitmap(&res.r);
+        try std.testing.expect(got_bm.has(AttrMod.A.type));
+        try std.testing.expect(got_bm.has(AttrMod.A.fsid));
+        var val_r: Xdr.Reader = .{ .buf = try res.r.bytes() };
+        try std.testing.expectEqual(@backingInt(Nfs4.nfs4.Ftype.dir), try val_r.word()); // type
+        try std.testing.expectEqual(@as(u64, 0x6261_7267), try val_r.hyper()); // fsid.major
+        try std.testing.expectEqual(@as(u64, 0), try val_r.hyper()); // fsid.minor = 0 for pseudo-fs
+        try std.testing.expectEqual(server.limits.lease, try val_r.word()); // lease_time
+        try std.testing.expectEqual(Exports.pseudoFileId(0), try val_r.hyper()); // fileid
+        try expectOp(&res.r, .access, .ok);
+        _ = try res.r.word(); // supported
+        const granted = try res.r.word();
+        try std.testing.expectEqual(AttrMod.access_read | AttrMod.access_lookup, granted);
+    }
+
+    // READDIR / from 10.0.0.10 sees ro_share, rw_share, Media, deep
+    // READDIR / from 10.0.0.50 omits `deep` because its only leaf (`deep/secret`) denies 10.0.0.50
+    for ([_]struct { conn: *Connection, want: []const []const u8, forbid: ?[]const u8 }{
+        .{ .conn = &conn10, .want = &.{ "ro_share", "rw_share", "Media", "deep" }, .forbid = null },
+        .{ .conn = &conn50, .want = &.{ "ro_share", "rw_share", "Media" }, .forbid = "deep" },
+    }) |tc| {
+        const a = try c.begin(server, 2);
+        try a.word(@backingInt(Nfs4.Op.putrootfh));
+        try a.word(@backingInt(Nfs4.Op.readdir));
+        try a.hyper(0); // cookie
+        try a.fixed(&@as([8]u8, @splat(0)));
+        try a.word(4096);
+        try a.word(8192);
+        var bm: AttrMod.Bitmap = .{};
+        bm.set(AttrMod.A.type);
+        bm.set(AttrMod.A.fsid);
+        bm.set(AttrMod.A.fileid);
+        bm.set(AttrMod.A.mounted_on_fileid);
+        try bm.write(a);
+        var res = try c.run(server, tc.conn);
+        try std.testing.expectEqual(@as(u32, 0), res.status);
+        try expectOp(&res.r, .putrootfh, .ok);
+        try expectOp(&res.r, .readdir, .ok);
+        _ = try res.r.fixed(8);
+        var seen: [8][32]u8 = undefined;
+        var seen_lens: [8]usize = undefined;
+        var n_seen: usize = 0;
+        while ((try res.r.word()) != 0) {
+            const cookie = try res.r.hyper();
+            try std.testing.expect(cookie >= 3);
+            const name = try res.r.bytes();
+            if (tc.forbid) |bad| try std.testing.expect(!std.mem.eql(u8, name, bad));
+            @memcpy(seen[n_seen][0..name.len], name);
+            seen_lens[n_seen] = name.len;
+            n_seen += 1;
+            _ = try AttrMod.readBitmap(&res.r);
+            var vr: Xdr.Reader = .{ .buf = try res.r.bytes() };
+            try std.testing.expectEqual(@backingInt(Nfs4.nfs4.Ftype.dir), try vr.word());
+            try std.testing.expectEqual(@as(u64, 0x6261_7267), try vr.hyper());
+            const fsid_minor = try vr.hyper();
+            const fileid = try vr.hyper();
+            const mounted = try vr.hyper();
+            if (std.mem.eql(u8, name, "deep")) {
+                try std.testing.expectEqual(@as(u64, 0), fsid_minor);
+                try std.testing.expectEqual(fileid, mounted);
+            } else {
+                try std.testing.expect(fsid_minor > 0);
+                try std.testing.expect(fileid != mounted);
+            }
+        }
+        try std.testing.expectEqual(@as(u32, 1), try res.r.word()); // eof = true
+        try std.testing.expectEqual(tc.want.len, n_seen);
+        for (tc.want) |wname| {
+            var found = false;
+            for (0..n_seen) |idx| {
+                if (std.mem.eql(u8, seen[idx][0..seen_lens[idx]], wname)) found = true;
+            }
+            try std.testing.expect(found);
+        }
+    }
+
+    // LOOKUP intermediate pseudo-dir denied for 10.0.0.50 -> NFS4ERR_ACCESS
+    {
+        const a = try c.begin(server, 2);
+        try lookupPath(a, &.{"deep"});
+        const res = try c.run(server, &conn50);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.access), res.status);
+    }
+
+    // LOOKUP / -> deep -> secret -> LOOKUPP -> deep -> LOOKUPP -> / -> LOOKUPP -> NOENT
+    {
+        var root_fh: [Export.Fh.max_len]u8 = undefined;
+        var cur_fh: [Export.Fh.max_len]u8 = undefined;
+        const rroot = try lookupWire(&c, server, &conn10, &.{}, &root_fh);
+        const a = try c.begin(server, 6);
+        try lookupPath(a, &.{ "deep", "secret" });
+        try a.word(@backingInt(Nfs4.Op.lookupp));
+        try a.word(@backingInt(Nfs4.Op.lookupp));
+        try a.word(@backingInt(Nfs4.Op.getfh));
+        var res = try c.run(server, &conn10);
+        try std.testing.expectEqual(@as(u32, 0), res.status);
+        try expectOp(&res.r, .putrootfh, .ok);
+        try expectOp(&res.r, .lookup, .ok);
+        try expectOp(&res.r, .lookup, .ok);
+        try expectOp(&res.r, .lookupp, .ok);
+        try expectOp(&res.r, .lookupp, .ok);
+        try expectOp(&res.r, .getfh, .ok);
+        const w2 = try res.r.bytes();
+        @memcpy(cur_fh[0..w2.len], w2);
+        try std.testing.expectEqualSlices(u8, rroot.fh, cur_fh[0..w2.len]);
+
+        // LOOKUPP at pseudo-root -> NOENT
+        const b = try c.begin(server, 2);
+        try b.word(@backingInt(Nfs4.Op.putrootfh));
+        try b.word(@backingInt(Nfs4.Op.lookupp));
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.noent), (try c.run(server, &conn10)).status);
+    }
+
+    // Nested export Media -> icloud crossing: distinct fsid/export index, LOOKUPP returns to Media
+    {
+        var media_buf: [Export.Fh.max_len]u8 = undefined;
+        var icloud_buf: [Export.Fh.max_len]u8 = undefined;
+        const m = try lookupWire(&c, server, &conn10, &.{"Media"}, &media_buf);
+        const ic = try lookupWire(&c, server, &conn10, &.{ "Media", "icloud" }, &icloud_buf);
+        try std.testing.expect(m.fh[1] != ic.fh[1]);
+
+        const a = try c.begin(server, 4);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(ic.fh);
+        try a.word(@backingInt(Nfs4.Op.lookupp));
+        try a.word(@backingInt(Nfs4.Op.getfh));
+        try a.word(@backingInt(Nfs4.Op.lookupp));
+        var res = try c.run(server, &conn10);
+        try std.testing.expectEqual(@as(u32, 0), res.status);
+        try expectOp(&res.r, .putfh, .ok);
+        try expectOp(&res.r, .lookupp, .ok);
+        try expectOp(&res.r, .getfh, .ok);
+        try std.testing.expectEqualSlices(u8, m.fh, try res.r.bytes());
+        try expectOp(&res.r, .lookupp, .ok);
+    }
+
+    // SECINFO_NO_NAME and SECINFO on pseudo-root
+    {
+        const a = try c.begin(server, 2);
+        try a.word(@backingInt(Nfs4.Op.putrootfh));
+        try a.word(@backingInt(Nfs4.Op.secinfo_no_name));
+        try a.word(0);
+        var res = try c.run(server, &conn10);
+        try std.testing.expectEqual(@as(u32, 0), res.status);
+        try expectOp(&res.r, .putrootfh, .ok);
+        try expectOp(&res.r, .secinfo_no_name, .ok);
+        try std.testing.expectEqual(@as(u32, 1), try res.r.word());
+        try std.testing.expectEqual(@backingInt(Rpc.AuthFlavor.sys), try res.r.word());
+
+        const b = try c.begin(server, 2);
+        try b.word(@backingInt(Nfs4.Op.putrootfh));
+        try b.word(@backingInt(Nfs4.Op.secinfo));
+        try b.bytes("ro_share");
+        try std.testing.expectEqual(@as(u32, 0), (try c.run(server, &conn10)).status);
+
+        const d = try c.begin(server, 2);
+        try d.word(@backingInt(Nfs4.Op.putrootfh));
+        try d.word(@backingInt(Nfs4.Op.secinfo));
+        try d.bytes("deep");
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.access), (try c.run(server, &conn50)).status);
+    }
+
+    // Mutations on pseudo-root -> ROFS
+    {
+        const a = try c.begin(server, 2);
+        try a.word(@backingInt(Nfs4.Op.putrootfh));
+        try a.word(@backingInt(Nfs4.Op.create));
+        try a.word(@backingInt(Nfs4.nfs4.Ftype.dir));
+        try a.bytes("nope");
+        try emptyAttrs(a);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.rofs), (try c.run(server, &conn10)).status);
+
+        const b = try c.begin(server, 2);
+        try b.word(@backingInt(Nfs4.Op.putrootfh));
+        try b.word(@backingInt(Nfs4.Op.remove));
+        try b.bytes("ro_share");
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.rofs), (try c.run(server, &conn10)).status);
+    }
+}
+
+test "per-share rw/ro, hosts access checks, and tampered/gone export index -> STALE (#27)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "ro", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ro/f", .data = "readonly" });
+    try tmp.dir.createDir(io, "flex", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "flex/f", .data = "hello" });
+    // Let non-root squash UIDs (501) create inside `flex` when tests run as root on Linux.
+    if (@import("builtin").os.tag == .linux) {
+        try std.testing.expectEqual(std.os.linux.E.SUCCESS, std.os.linux.errno(std.os.linux.fchmodat(tmp.dir.handle, "flex", 0o777)));
+    }
+
+    var base_buf: [1024]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base_buf);
+    const base = base_buf[0..base_len];
+
+    var cfg_buf: [1024]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf,
+        \\"{s}/ro" *(ro,all_squash)
+        \\"{s}/flex" 10.0.0.10(rw,all_squash,anonuid=501,anongid=20) 10.0.0.0/24(ro)
+        \\
+    , .{ base, base });
+
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{
+        .boot = 7,
+        .io = io,
+        .state_dir = tmp.dir,
+        .exports = try Exports.fromText(io, cfg, base, @splat(0x77), &.{}),
+    };
+    defer server.exports.deinit(io);
+    testSession(server, @splat(0xab), 16);
+
+    var conn10 = connFrom(server, ip4Addr(10, 0, 0, 10));
+    var conn50 = connFrom(server, ip4Addr(10, 0, 0, 50));
+    var conn99 = connFrom(server, ip4Addr(192, 168, 9, 9));
+    var c: Comp = .{};
+
+    var ro_fh_buf: [Export.Fh.max_len]u8 = undefined;
+    var flex_fh_buf: [Export.Fh.max_len]u8 = undefined;
+    const ro_res = try lookupWire(&c, server, &conn10, &.{"ro"}, &ro_fh_buf);
+    const flex_res = try lookupWire(&c, server, &conn10, &.{"flex"}, &flex_fh_buf);
+
+    // ro export rejects CREATE from 10.0.0.10 -> ROFS
+    {
+        const a = try c.begin(server, 2);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(ro_res.fh);
+        try a.word(@backingInt(Nfs4.Op.create));
+        try a.word(@backingInt(Nfs4.nfs4.Ftype.dir));
+        try a.bytes("d");
+        try emptyAttrs(a);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.rofs), (try c.run(server, &conn10)).status);
+    }
+
+    // flex allows 10.0.0.10 (/32 rw) to CREATE, while 10.0.0.50 (/24 ro) gets ROFS
+    {
+        const a = try c.begin(server, 2);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(flex_res.fh);
+        try a.word(@backingInt(Nfs4.Op.create));
+        try a.word(@backingInt(Nfs4.nfs4.Ftype.dir));
+        try a.bytes("created_by_10");
+        try emptyAttrs(a);
+        try std.testing.expectEqual(@as(u32, 0), (try c.run(server, &conn10)).status);
+
+        const b = try c.begin(server, 2);
+        try b.word(@backingInt(Nfs4.Op.putfh));
+        try b.bytes(flex_res.fh);
+        try b.word(@backingInt(Nfs4.Op.create));
+        try b.word(@backingInt(Nfs4.nfs4.Ftype.dir));
+        try b.bytes("blocked_for_50");
+        try emptyAttrs(b);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.rofs), (try c.run(server, &conn50)).status);
+    }
+
+    // Denied client (192.168.9.9) gets ACCESS on both LOOKUP and PUTFH of `flex`
+    {
+        var dummy: [Export.Fh.max_len]u8 = undefined;
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.access), (try lookupWire(&c, server, &conn99, &.{"flex"}, &dummy)).status);
+
+        const a = try c.begin(server, 1);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(flex_res.fh);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.access), (try c.run(server, &conn99)).status);
+    }
+
+    // Tampered export byte -> SipHash verification fails -> NFS4ERR_STALE
+    {
+        var tampered: [Export.Fh.max_len]u8 = undefined;
+        @memcpy(tampered[0..flex_res.fh.len], flex_res.fh);
+        tampered[1] ^= 0x01;
+        const a = try c.begin(server, 1);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(tampered[0..flex_res.fh.len]);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.stale), (try c.run(server, &conn10)).status);
+    }
+
+    // Validly signed handle for an export index that is no longer in the config -> NFS4ERR_STALE
+    {
+        var gone_exp = server.exports.entries[1].exp;
+        gone_exp.index = 9;
+        const gone_fh = gone_exp.sign(gone_exp.root.buf[0], gone_exp.root.buf[2 .. gone_exp.root.len - Export.Fh.tag_len]);
+        const a = try c.begin(server, 1);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(gone_fh.wire());
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.stale), (try c.run(server, &conn10)).status);
+    }
+}
+
+test "per-share squash UID/GID on ACCESS and file creation (#27)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "s1", .default_dir);
+    try tmp.dir.createDir(io, "s2", .default_dir);
+    try tmp.dir.createDir(io, "barge.clients", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "s1/own", .data = "a" });
+    try tmp.dir.writeFile(io, .{ .sub_path = "s2/own", .data = "b" });
+    // World mode 0o600 owned by current uid/gid vs non-matching anonuid:
+    const st1_base = try Export.statAt(tmp.dir.handle, "s1/own");
+
+    var base_buf: [1024]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base_buf);
+    const base = base_buf[0..base_len];
+
+    // Give s1 the file owner's uid as anonuid, and s2 a different anonuid (st1_base.uid + 100)
+    const uid_match = st1_base.uid;
+    const gid_match = st1_base.gid;
+    const uid_other = st1_base.uid +% 100;
+    const gid_other = st1_base.gid +% 100;
+    var cfg_buf: [1024]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf,
+        \\"{s}/s1" *(rw,all_squash,anonuid={d},anongid={d})
+        \\"{s}/s2" *(rw,all_squash,anonuid={d},anongid={d})
+        \\
+    , .{ base, uid_match, gid_match, base, uid_other, gid_other });
+
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{
+        .boot = 7,
+        .io = io,
+        .state_dir = tmp.dir,
+        .exports = try Exports.fromText(io, cfg, base, @splat(0x44), &.{}),
+    };
+    defer server.exports.deinit(io);
+    testSession(server, @splat(0xab), 16);
+    var conn = connFrom(server, ip4Addr(10, 0, 0, 1));
+    var c: Comp = .{};
+
+    // Set both files to 0o600: s1 grants READ/MODIFY to its matched squashed uid; s2 grants none to its mismatched squashed uid
+    {
+        const s1_dir = try tmp.dir.openDir(io, "s1", .{});
+        defer s1_dir.close(io);
+        var f1 = try s1_dir.openFile(io, "own", .{});
+        defer f1.close(io);
+        try f1.setPermissions(io, .fromMode(0o600));
+        const s2_dir = try tmp.dir.openDir(io, "s2", .{});
+        defer s2_dir.close(io);
+        var f2 = try s2_dir.openFile(io, "own", .{});
+        defer f2.close(io);
+        try f2.setPermissions(io, .fromMode(0o600));
+    }
+
+    for ([_]struct { dir: []const u8, expect_granted: u32 }{
+        .{ .dir = "s1", .expect_granted = AttrMod.access_read | AttrMod.access_modify | AttrMod.access_extend | AttrMod.access_delete },
+        .{ .dir = "s2", .expect_granted = 0 },
+    }) |tc| {
+        const a = try c.begin(server, 4);
+        try lookupPath(a, &.{ tc.dir, "own" });
+        try a.word(@backingInt(Nfs4.Op.access));
+        try a.word(AttrMod.access_all);
+        var res = try c.run(server, &conn);
+        try std.testing.expectEqual(@as(u32, 0), res.status);
+        try expectOp(&res.r, .putrootfh, .ok);
+        try expectOp(&res.r, .lookup, .ok);
+        try expectOp(&res.r, .lookup, .ok);
+        try expectOp(&res.r, .access, .ok);
+        _ = try res.r.word();
+        try std.testing.expectEqual(tc.expect_granted, try res.r.word());
+    }
+
+    // On Linux as root, OPEN(create) in two differently-squashed shares writes with distinct uid:gid,
+    // and a 0o640 file owned by 1002:1000 is readable through 1002:1000 and refused through 501:2000.
+    if (@import("builtin").os.tag == .linux and std.os.linux.geteuid() == 0) {
+        const L = std.os.linux;
+        try std.testing.expectEqual(L.E.SUCCESS, L.errno(L.fchmodat(tmp.dir.handle, "s1", 0o777)));
+        try std.testing.expectEqual(L.E.SUCCESS, L.errno(L.fchmodat(tmp.dir.handle, "s2", 0o777)));
+        var d1_buf: [Export.Fh.max_len]u8 = undefined;
+        var d2_buf: [Export.Fh.max_len]u8 = undefined;
+        var f1_buf: [Export.Fh.max_len]u8 = undefined;
+        var f2_buf: [Export.Fh.max_len]u8 = undefined;
+        const d1 = try lookupWire(&c, server, &conn, &.{"s1"}, &d1_buf);
+        const d2 = try lookupWire(&c, server, &conn, &.{"s2"}, &d2_buf);
+        try std.testing.expectEqual(@as(u32, 0), (try openAtFh(&c, server, &conn, d1.fh, "o1", "new1", 2, 0o644, &f1_buf)).status);
+        try std.testing.expectEqual(@as(u32, 0), (try openAtFh(&c, server, &conn, d2.fh, "o2", "new2", 2, 0o644, &f2_buf)).status);
+        const n1 = try Export.statAt(tmp.dir.handle, "s1/new1");
+        const n2 = try Export.statAt(tmp.dir.handle, "s2/new2");
+        try std.testing.expectEqual(uid_match, n1.uid);
+        try std.testing.expectEqual(gid_match, n1.gid);
+        try std.testing.expectEqual(uid_other, n2.uid);
+        try std.testing.expectEqual(gid_other, n2.gid);
+
+        try tmp.dir.createDir(io, "exp_b", .default_dir);
+        try tmp.dir.createDir(io, "exp_c", .default_dir);
+        try tmp.dir.writeFile(io, .{ .sub_path = "exp_b/secret", .data = "secret-1002" });
+        try std.testing.expectEqual(L.E.SUCCESS, L.errno(L.linkat(tmp.dir.handle, "exp_b/secret", tmp.dir.handle, "exp_c/secret", 0)));
+        try std.testing.expectEqual(L.E.SUCCESS, L.errno(L.fchownat(tmp.dir.handle, "exp_b/secret", 1002, 1000, 0)));
+        try std.testing.expectEqual(L.E.SUCCESS, L.errno(L.fchmodat(tmp.dir.handle, "exp_b/secret", 0o640)));
+
+        var bc_cfg_buf: [1024]u8 = undefined;
+        const bc_cfg = try std.fmt.bufPrint(&bc_cfg_buf,
+            \\"{s}/exp_b" *(ro,all_squash,anonuid=1002,anongid=1000)
+            \\"{s}/exp_c" *(ro,all_squash,anonuid=501,anongid=2000)
+            \\
+        , .{ base, base });
+        const srv2 = try std.testing.allocator.create(Nfs4.Server);
+        defer std.testing.allocator.destroy(srv2);
+        srv2.* = .{
+            .boot = 8,
+            .io = io,
+            .state_dir = tmp.dir,
+            .exports = try Exports.fromText(io, bc_cfg, base, @splat(0x45), &.{}),
+        };
+        defer srv2.exports.deinit(io);
+        testSession(srv2, @splat(0xac), 16);
+        var conn2 = connFrom(srv2, ip4Addr(10, 0, 0, 1));
+        var c2: Comp = .{};
+
+        // Readable through exp_b (1002:1000)
+        {
+            const a = try c2.begin(srv2, 5);
+            try lookupPath(a, &.{ "exp_b", "secret" });
+            try a.word(@backingInt(Nfs4.Op.read));
+            try writeSid(a, .{ .seqid = 0, .other = @splat(0) });
+            try a.hyper(0);
+            try a.word(64);
+            try a.word(@backingInt(Nfs4.Op.getfh)); // disable sendfile trailer so bytes land inline
+            var res = try c2.run(srv2, &conn2);
+            try std.testing.expectEqual(@as(u32, 0), res.status);
+            try expectOp(&res.r, .putrootfh, .ok);
+            try expectOp(&res.r, .lookup, .ok);
+            try expectOp(&res.r, .lookup, .ok);
+            try expectOp(&res.r, .read, .ok);
+            _ = try res.r.word(); // eof
+            try std.testing.expectEqualStrings("secret-1002", try res.r.bytes());
+        }
+        // Refused through exp_c (501:2000)
+        {
+            const a = try c2.begin(srv2, 4);
+            try lookupPath(a, &.{ "exp_c", "secret" });
+            try a.word(@backingInt(Nfs4.Op.read));
+            try writeSid(a, .{ .seqid = 0, .other = @splat(0) });
+            try a.hyper(0);
+            try a.word(64);
+            try std.testing.expectEqual(@backingInt(Nfs4.Status.access), (try c2.run(srv2, &conn2)).status);
+        }
+    }
+}
+
+test "cross-export RENAME/LINK -> XDEV, cross-export COPY & CLONE enforce dual-export permissions (#27)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "a", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "a/src", .data = "cross-export payload" });
+    try tmp.dir.createDir(io, "b", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "b/dst", .data = "" });
+    try tmp.dir.createDir(io, "ro", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "ro/src", .data = "from-ro-export" });
+    try tmp.dir.createDir(io, "priv", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "priv/secret", .data = "top-secret" });
+    try tmp.dir.createDir(io, "barge.clients", .default_dir);
+
+    var base_buf: [1024]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base_buf);
+    const base = base_buf[0..base_len];
+
+    var cfg_buf: [1024]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf,
+        \\"{s}/a" *(rw)
+        \\"{s}/b" *(rw)
+        \\"{s}/ro" *(ro)
+        \\"{s}/priv" 10.0.0.10(ro)
+        \\
+    , .{ base, base, base, base });
+
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{
+        .boot = 7,
+        .io = io,
+        .state_dir = tmp.dir,
+        .exports = try Exports.fromText(io, cfg, base, @splat(0x55), &.{}),
+    };
+    defer server.exports.deinit(io);
+    testSession(server, @splat(0xab), 16);
+
+    var conn10 = connFrom(server, ip4Addr(10, 0, 0, 10));
+    var conn50 = connFrom(server, ip4Addr(10, 0, 0, 50));
+    var c: Comp = .{};
+
+    var a_dir_buf: [Export.Fh.max_len]u8 = undefined;
+    var b_dir_buf: [Export.Fh.max_len]u8 = undefined;
+    var ro_dir_buf: [Export.Fh.max_len]u8 = undefined;
+    var priv_file_buf: [Export.Fh.max_len]u8 = undefined;
+    var a_file_buf: [Export.Fh.max_len]u8 = undefined;
+    var ro_file_buf: [Export.Fh.max_len]u8 = undefined;
+    var b_dst_buf: [Export.Fh.max_len]u8 = undefined;
+    var ro_src_open_buf: [Export.Fh.max_len]u8 = undefined;
+
+    const a_dir = try lookupWire(&c, server, &conn10, &.{"a"}, &a_dir_buf);
+    const b_dir = try lookupWire(&c, server, &conn10, &.{"b"}, &b_dir_buf);
+    const ro_dir = try lookupWire(&c, server, &conn10, &.{"ro"}, &ro_dir_buf);
+    const a_file = try lookupWire(&c, server, &conn10, &.{ "a", "src" }, &a_file_buf);
+    const ro_file = try lookupWire(&c, server, &conn10, &.{ "ro", "src" }, &ro_file_buf);
+    const priv_file = try lookupWire(&c, server, &conn10, &.{ "priv", "secret" }, &priv_file_buf);
+    const b_dst_open = try openAtFh(&c, server, &conn10, b_dir.fh, "w1", "dst", 2, null, &b_dst_buf);
+    try std.testing.expectEqual(@as(u32, 0), b_dst_open.status);
+    _ = try openAtFh(&c, server, &conn10, ro_dir.fh, "r1", "src", 1, null, &ro_src_open_buf);
+
+    // Cross-export RENAME (a -> b) returns NFS4ERR_XDEV (18)
+    {
+        const a = try c.begin(server, 5);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(a_dir.fh);
+        try a.word(@backingInt(Nfs4.Op.savefh));
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(b_dir.fh);
+        try a.word(@backingInt(Nfs4.Op.rename));
+        try a.bytes("src");
+        try a.bytes("moved");
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.xdev), (try c.run(server, &conn10)).status);
+        // Source file stays intact
+        _ = try Export.statAt(tmp.dir.handle, "a/src");
+    }
+
+    // Cross-export LINK (a/src -> b/hard) returns NFS4ERR_XDEV (18)
+    {
+        const a = try c.begin(server, 5);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(a_file.fh);
+        try a.word(@backingInt(Nfs4.Op.savefh));
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(b_dir.fh);
+        try a.word(@backingInt(Nfs4.Op.link));
+        try a.bytes("hard");
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.xdev), (try c.run(server, &conn10)).status);
+    }
+
+    // Cross-export COPY from `ro/src` -> `b/dst` (rw) succeeds
+    {
+        const a = try beginV42(&c, server, 4);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(ro_file.fh);
+        try a.word(@backingInt(Nfs4.Op.savefh));
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(b_dst_open.fh);
+        try a.word(@backingInt(Nfs4.Op.copy));
+        try writeSid(a, .{ .seqid = 0, .other = @splat(0) }); // anonymous source stateid
+        try writeSid(a, b_dst_open.sid);
+        for ([_]u64{ 0, 0, 0 }) |v| try a.hyper(v);
+        for ([_]u32{ 1, 1, 0 }) |v| try a.word(v);
+        var res = try c.run(server, &conn10);
+        try std.testing.expectEqual(@as(u32, 0), res.status);
+        try expectOp(&res.r, .putfh, .ok);
+        try expectOp(&res.r, .savefh, .ok);
+        try expectOp(&res.r, .putfh, .ok);
+        try expectOp(&res.r, .copy, .ok);
+        var buf: [32]u8 = undefined;
+        try std.testing.expectEqualStrings("from-ro-export", try tmp.dir.readFile(io, "b/dst", &buf));
+    }
+
+    // Cross-export COPY into `ro/src` fails with ROFS
+    {
+        const a = try beginV42(&c, server, 4);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(a_file.fh);
+        try a.word(@backingInt(Nfs4.Op.savefh));
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(ro_file.fh);
+        try a.word(@backingInt(Nfs4.Op.copy));
+        try writeSid(a, .{ .seqid = 0, .other = @splat(0) });
+        try writeSid(a, b_dst_open.sid);
+        for ([_]u64{ 0, 0, 0 }) |v| try a.hyper(v);
+        for ([_]u32{ 1, 1, 0 }) |v| try a.word(v);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.rofs), (try c.run(server, &conn10)).status);
+    }
+
+    // Cross-export COPY with source in denied export (`priv/secret` from 10.0.0.50) -> ACCESS
+    {
+        const a = try beginV42(&c, server, 4);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(priv_file.fh);
+        try a.word(@backingInt(Nfs4.Op.savefh));
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(b_dst_open.fh);
+        try a.word(@backingInt(Nfs4.Op.copy));
+        try writeSid(a, .{ .seqid = 0, .other = @splat(0) });
+        try writeSid(a, b_dst_open.sid);
+        for ([_]u64{ 0, 0, 0 }) |v| try a.hyper(v);
+        for ([_]u32{ 1, 1, 0 }) |v| try a.word(v);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.access), (try c.run(server, &conn50)).status);
+    }
+
+    // Cross-export CLONE into `ro/src` -> ROFS
+    {
+        const a = try beginV42(&c, server, 4);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(a_file.fh);
+        try a.word(@backingInt(Nfs4.Op.savefh));
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(ro_file.fh);
+        try a.word(@backingInt(Nfs4.Op.clone));
+        try writeSid(a, .{ .seqid = 0, .other = @splat(0) });
+        try writeSid(a, b_dst_open.sid);
+        for ([_]u64{ 0, 0, 0 }) |v| try a.hyper(v);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.rofs), (try c.run(server, &conn10)).status);
+    }
 }

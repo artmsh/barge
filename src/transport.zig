@@ -87,6 +87,7 @@ pub const Connection = struct {
     server: *Nfs4.Server,
     pool: *Pool,
     stream: Io.net.Stream,
+    peer: ?Io.net.IpAddress = null,
     reader: Io.net.Stream.Reader,
     writer: Io.net.Stream.Writer,
     read_mutex: Io.Mutex = .init,
@@ -256,7 +257,7 @@ pub const Connection = struct {
 };
 
 pub fn connection(io: Io, server: *Nfs4.Server, pool: *Pool, stream: Io.net.Stream, workers: u32) void {
-    var c: Connection = .{ .io = io, .server = server, .pool = pool, .stream = stream, .reader = undefined, .writer = undefined };
+    var c: Connection = .{ .io = io, .server = server, .pool = pool, .stream = stream, .peer = stream.socket.address, .reader = undefined, .writer = undefined };
     c.reader = stream.reader(io, &c.read_buf);
     c.writer = stream.writer(io, &c.write_buf);
     // Without this, a reply whose data goes out in a second write behind its
