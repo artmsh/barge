@@ -2,6 +2,7 @@
 const std = @import("std");
 const Io = std.Io;
 const Export = @import("../export.zig");
+const Exports = @import("../exports.zig");
 const Connection = @import("../transport.zig").Connection;
 const Server = @This();
 const protocol = @import("protocol.zig");
@@ -15,12 +16,7 @@ limits: Limits = .{},
 state_dir: Io.Dir = .cwd(),
 boot: u64,
 io: Io,
-export_dir: Export,
-/// Every change (OPEN for write or create, WRITE, COMMIT, COPY, CREATE,
-/// REMOVE, RENAME, LINK, SETATTR, ALLOCATE, CLONE, named-attribute writes)
-/// is refused unless this is on, set by WRITABLE, the sixth positional
-/// argument. Default off: barge is a read-only server until a run asks for writes.
-writable: bool = false,
+exports: Exports,
 /// Disable delegation grants for controlled recovery tests or clients with broken recovery.
 delegations_enabled: bool = true,
 next_clientid: u64 = 1,
@@ -401,6 +397,18 @@ pub const remove = files_ops.remove;
 pub const rename = files_ops.rename;
 pub const link = files_ops.link;
 pub const setattr = files_ops.setattr;
+
+pub fn rootExport(s: *Server) *Export {
+    return s.exports.rootExport();
+}
+
+pub fn setWritable(s: *Server, writable: bool) void {
+    s.exports.setSingleWritable(writable);
+}
+
+pub fn setSquash(s: *Server, squash: ?Export.Ids) void {
+    s.exports.setSingleSquash(squash);
+}
 
 pub fn hold(s: *Server) void {
     s.mutex.lockUncancelable(s.io);

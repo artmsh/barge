@@ -16,3 +16,10 @@
 # Name each host (its static lease), not 192.168.88.0/24: IoT devices
 # still share that network.
 #BARGE_CLIENTS=192.168.88.10,192.168.88.30
+
+# Per-export table in /etc/exports syntax (rw/ro, all_squash/no_all_squash,
+# anonuid/anongid, IPv4/CIDR/* hosts). Unset uses /etc/barge.exports if present,
+# else single-dir mode (BARGE_WRITABLE, BARGE_SQUASH, BARGE_CLIENTS); 0 forces
+# single-dir mode. When active, export paths map below BARGE_DIR and the union
+# of export hosts replaces BARGE_CLIENTS at TCP accept.
+#BARGE_EXPORTS=/etc/barge.exports

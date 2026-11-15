@@ -222,7 +222,7 @@ pub fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export
         A.named_attr => try v.word(@intFromBool(st.has_named)), // named_attr: this object has some
         A.fsid => { // fsid
             try v.hyper(0x6261_7267); // "barg"
-            try v.hyper(0);
+            try v.hyper(fs.id);
         },
         A.unique_handles => try v.word(1), // unique_handles: true, one handle per inode
         A.lease_time => try v.word(limits.lease),
@@ -259,7 +259,7 @@ pub fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export
         A.time_access => try nfstime(v, st.atime), // time_access
         A.time_metadata => try nfstime(v, st.ctime), // time_metadata
         A.time_modify => try nfstime(v, st.mtime), // time_modify
-        A.mounted_on_fileid => try v.hyper(st.ino), // mounted_on_fileid
+        A.mounted_on_fileid => try v.hyper(st.mounted_ino orelse st.ino), // mounted_on_fileid
         A.suppattr_exclcreat => { // suppattr_exclcreat: mode, which EXCLUSIVE4_1 then carries
             var b: Bitmap = .{};
             b.set(A.mode);

@@ -4,6 +4,7 @@ const Io = std.Io;
 const builtin = @import("builtin");
 const Xdr = @import("../xdr.zig");
 const Export = @import("../export.zig");
+const Exports = @import("../exports.zig");
 const Attrs = @import("attributes.zig");
 const log = @import("../log.zig").log;
 const protocol = @import("protocol.zig");
@@ -17,14 +18,15 @@ const resolve = @import("opens.zig").resolve;
 const readStateid = @import("opens.zig").readStateid;
 const extended = @import("extended.zig");
 
-pub fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+pub fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     const requested = try Attrs.readBitmap(r);
     const fh = current orelse return result(w, .getattr, .nofilehandle);
-    var st = named.statFh(s, fh) catch |err| {
+    const view = s.exports.viewFor(fh, peer) catch |err| return result(w, .getattr, fsStatus(err));
+    var st = named.statFh(s, fh, peer) catch |err| {
         log("  GETATTR \"{s}\" -> {t}", .{ fh.label(), err });
-        return result(w, .getattr, .noent);
+        return result(w, .getattr, if (err == error.Access) .access else if (err == error.Stale) .stale else .noent);
     };
-    const fs = fsFor(s, requested);
+    const fs = fsFor(view, requested);
     if (requested.has(Attrs.A.named_attr)) st.has_named = named.hasNamed(s, fh);
     _ = try result(w, .getattr, .ok);
     const written = try Attrs.write(w, requested, fh, st, fs, s.limits);
@@ -37,7 +39,7 @@ pub fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) 
 /// byte. The macOS client puts an NVERIFY of the named attribute's
 /// change in every xattr read, and gives up on the whole compound when
 /// it is NOTSUPP.
-pub fn verify(s: *Server, op: protocol.Op, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+pub fn verify(s: *Server, op: protocol.Op, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     const requested = try Attrs.readBitmap(r);
     const given = try r.bytes();
     const fh = current orelse return result(w, op, .nofilehandle);
@@ -48,15 +50,17 @@ pub fn verify(s: *Server, op: protocol.Op, r: *Xdr.Reader, w: *Xdr.Writer, curre
         if (bit == 11 or std.mem.indexOfScalar(u8, &Attrs.write_only, bit) != null) return result(w, op, .inval);
         if (std.mem.indexOfScalar(u8, &Attrs.supported, bit) == null) return result(w, op, .attrnotsupp);
     }
-    var st = named.statFh(s, fh) catch |err| {
+    const view = s.exports.viewFor(fh, peer) catch |err| return result(w, op, fsStatus(err));
+    var st = named.statFh(s, fh, peer) catch |err| {
         log("  {t} \"{s}\" -> {t}", .{ op, fh.label(), err });
-        return result(w, op, .noent);
+        return result(w, op, if (err == error.Access) .access else if (err == error.Stale) .stale else .noent);
     };
     if (requested.has(Attrs.A.named_attr)) st.has_named = named.hasNamed(s, fh);
+    const fs = fsFor(view, requested);
     var scratch: [1024]u8 = undefined;
     var v: Xdr.Writer = .{ .buf = &scratch };
     for (Attrs.supported) |bit| {
-        if (requested.has(bit)) try Attrs.value(&v, bit, fh, st, fsFor(s, requested), s.limits);
+        if (requested.has(bit)) try Attrs.value(&v, bit, fh, st, fs, s.limits);
     }
     const same = std.mem.eql(u8, v.written(), given);
     const status: Status = switch (op) {
@@ -67,26 +71,35 @@ pub fn verify(s: *Server, op: protocol.Op, r: *Xdr.Reader, w: *Xdr.Writer, curre
     return result(w, op, status);
 }
 
-/// The filesystem's numbers, when the bitmap asks for one of them.
-fn fsFor(s: *Server, requested: Attrs.Bitmap) Export.StatFs {
-    if (!Attrs.wantsFs(requested)) return .{};
-    return s.export_dir.statfs() catch |err| {
+/// The filesystem's numbers, when the bitmap asks for one of them (fsid always carries the export index).
+fn fsForExp(exp: *const Export, requested: Attrs.Bitmap) Export.StatFs {
+    const id = @as(u64, exp.index) + 1;
+    if (!Attrs.wantsFs(requested)) return .{ .id = id };
+    var fs = exp.statfs() catch |err| {
         log("  statfs -> {t}", .{err});
-        return .{};
+        return .{ .id = id };
     };
+    fs.id = id;
+    return fs;
 }
 
-pub fn accessOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+fn fsFor(view: Exports.View, requested: Attrs.Bitmap) Export.StatFs {
+    const exp = view.exp orelse return .{ .id = 0 };
+    return fsForExp(exp, requested);
+}
+
+pub fn accessOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     const asked = try r.word();
     const fh = current orelse return result(w, .access, .nofilehandle);
-    const st = named.statFh(s, fh) catch return result(w, .access, .noent);
+    const view = s.exports.viewFor(fh, peer) catch |err| return result(w, .access, fsStatus(err));
+    const st = named.statFh(s, fh, peer) catch |err| return result(w, .access, if (err == error.Access) .access else if (err == error.Stale) .stale else .noent);
     // The squashed client's class of the mode decides (barge's own ids
     // with no squash); the write rights only on a writable export.
-    const may = s.export_dir.rights(st);
+    const may = view.rights(st);
     var rights: u32 = 0;
     if (may & 4 != 0) rights |= Attrs.access_read;
     if (may & 1 != 0) rights |= if (st.kind == .directory or st.kind == .attrdir) Attrs.access_lookup else Attrs.access_execute;
-    if (s.writable and may & 2 != 0) rights |= Attrs.access_modify | Attrs.access_extend | Attrs.access_delete;
+    if (view.writable and may & 2 != 0) rights |= Attrs.access_modify | Attrs.access_extend | Attrs.access_delete;
     const granted = asked & rights;
     log("  ACCESS \"{s}\" asked 0x{x:0>2} -> 0x{x:0>2}", .{ fh.label(), asked, granted });
     _ = try result(w, .access, .ok);
@@ -95,25 +108,33 @@ pub fn accessOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh)
     return .ok;
 }
 
-pub fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+pub fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     const cookie = try r.hyper();
     _ = try r.fixed(8); // cookieverf, ignored: our cookies are the directory's own offsets
     const dircount = try r.word();
     const maxcount = try r.word();
     const requested = try Attrs.readBitmap(r);
     const fh = current orelse return result(w, .readdir, .nofilehandle);
+    const view = s.exports.viewFor(fh, peer) catch |err| return result(w, .readdir, fsStatus(err));
     if (cookie == 1 or cookie == 2) return result(w, .readdir, .bad_cookie);
     log("  READDIR \"{s}\" from cookie {d}, dircount {d} maxcount {d}", .{ fh.label(), cookie, dircount, maxcount });
+    if (view.pseudo_node) |nid| return readdirPseudo(s, w, nid, fh, cookie, maxcount, requested, peer);
 
-    var dir = s.export_dir.open(s.io, fh) catch |err| {
+    const exp = view.exp.?;
+    var dir = exp.open(s.io, fh) catch |err| {
         log("    -> {t}", .{err});
-        return result(w, .readdir, if (err == error.NotDir) .notdir else .noent);
+        return result(w, .readdir, switch (err) {
+            error.NotDir => .notdir,
+            error.Access => .access,
+            error.Stale => .stale,
+            else => .noent,
+        });
     };
     defer dir.close(s.io);
     const dir_st = Export.statAt(dir.handle, "") catch |err| return result(w, .readdir, fsStatus(err));
-    if (refuses(s, .readdir, fh, dir_st, 4)) return result(w, .readdir, .access);
+    if (refusesView(view, .readdir, fh, dir_st, 4)) return result(w, .readdir, .access);
 
-    var l: Lister = .{ .s = s, .w = w, .dir = dir.handle, .fh = fh, .requested = requested, .fs = fsFor(s, requested), .start = w.pos, .maxcount = maxcount };
+    var l: Lister = .{ .s = s, .w = w, .view = view, .peer = peer, .dir = dir.handle, .fh = fh, .requested = requested, .fs = fsFor(view, requested), .start = w.pos, .maxcount = maxcount };
     _ = try result(w, .readdir, .ok);
     try w.fixed(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 }); // cookieverf
     var eof = true;
@@ -172,10 +193,94 @@ pub fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) 
     return .ok;
 }
 
+fn readdirPseudo(
+    s: *Server,
+    w: *Xdr.Writer,
+    nid: u16,
+    fh: Export.Fh,
+    cookie: u64,
+    maxcount: u32,
+    requested: Attrs.Bitmap,
+    peer: ?Io.net.IpAddress,
+) !Status {
+    const start = w.pos;
+    _ = try result(w, .readdir, .ok);
+    try w.fixed(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
+    var listed: u32 = 0;
+    var eof = true;
+    var cid = s.exports.nodes[nid].first_child;
+    var pos: u64 = 0;
+    while (cid) |i| {
+        const ch = s.exports.children[i];
+        cid = ch.next;
+        const entry_cookie = 3 + pos;
+        pos += 1;
+        if (entry_cookie <= cookie) continue;
+        const name = s.exports.childName(i);
+        var child_fh: Export.Fh = undefined;
+        var described: Export.Stat = undefined;
+        var child_fs: Export.StatFs = .{ .id = 0 };
+        var err_status: ?Status = null;
+        switch (ch.target) {
+            .node => |sub| {
+                if (!s.exports.isNodeVisible(sub, peer)) continue;
+                child_fh = s.exports.pseudoFh(sub);
+                described = s.exports.pseudoStat(sub, peer, s.boot);
+            },
+            .exp => |ei| {
+                const entry = &s.exports.entries[ei];
+                if (entry.ruleFor(s.exports.rules[0..s.exports.rules_len], peer) == null) continue;
+                child_fh = entry.exp.root;
+                child_fh.setLabel(fh.label(), name);
+                if (entry.exp.stat(s.io, entry.exp.root)) |st| {
+                    described = st;
+                    described.mounted_ino = Exports.pseudoChildMountedId(nid, entry_cookie);
+                    if (requested.has(Attrs.A.named_attr)) described.has_named = named.hasNamed(s, child_fh);
+                    child_fs = fsForExp(&entry.exp, requested);
+                } else |err| {
+                    err_status = switch (err) {
+                        error.Access => .access,
+                        else => .serverfault,
+                    };
+                }
+            },
+        }
+        const mark = w.pos;
+        try w.word(1);
+        try w.hyper(entry_cookie);
+        try w.bytes(name);
+        if (err_status) |status| {
+            if (!requested.has(Attrs.A.rdattr_error)) {
+                w.pos = start;
+                return result(w, .readdir, status);
+            }
+            try Attrs.writeError(w, status);
+        } else {
+            _ = try Attrs.write(w, requested, child_fh, described, child_fs, s.limits);
+        }
+        if (w.pos - start > maxcount) {
+            w.pos = mark;
+            eof = false;
+            break;
+        }
+        listed += 1;
+    }
+    if (!eof and listed == 0) {
+        w.pos = start;
+        return result(w, .readdir, .toosmall);
+    }
+    try w.word(0);
+    try w.word(@intFromBool(eof));
+    log("    {d} pseudo entries, eof={}", .{ listed, eof });
+    return .ok;
+}
+
 /// One READDIR reply being filled, an entry at a time.
 const Lister = struct {
     s: *Server,
     w: *Xdr.Writer,
+    view: Exports.View,
+    peer: ?Io.net.IpAddress,
     dir: i32,
     fh: Export.Fh,
     requested: Attrs.Bitmap,
@@ -198,6 +303,7 @@ const Lister = struct {
         try w.word(1); // another entry follows
         try w.hyper(cookie);
         try w.bytes(name);
+        var child_fs = l.fs;
         const failed: ?Status = entry: {
             var z: [256]u8 = undefined;
             if (name.len >= z.len) break :entry .nametoolong;
@@ -211,18 +317,35 @@ const Lister = struct {
                 error.Access => break :entry .access,
                 else => break :entry .serverfault,
             };
-            var child = l.s.export_dir.handleAt(l.dir, @ptrCast(&z)) catch |err| switch (err) {
-                error.NoEnt, error.NotDir => {
-                    w.pos = mark;
-                    return .gone;
-                },
-                error.Access => break :entry .access,
-                else => break :entry .serverfault,
-            };
-            child.setLabel(l.fh.label(), name);
+            const exp = l.view.exp.?;
+            var child: Export.Fh = undefined;
             var described = st;
+            if (l.s.exports.nestedAt(exp.index, st)) |sub| {
+                _ = sub.ruleFor(l.s.exports.rules[0..l.s.exports.rules_len], l.peer) orelse break :entry .access;
+                described = sub.exp.stat(l.s.io, sub.exp.root) catch |err| switch (err) {
+                    error.NoEnt, error.NotDir => {
+                        w.pos = mark;
+                        return .gone;
+                    },
+                    error.Access => break :entry .access,
+                    else => break :entry .serverfault,
+                };
+                described.mounted_ino = st.ino;
+                child = sub.exp.root;
+                child_fs = fsForExp(&sub.exp, l.requested);
+            } else {
+                child = exp.handleAt(l.dir, @ptrCast(&z)) catch |err| switch (err) {
+                    error.NoEnt, error.NotDir => {
+                        w.pos = mark;
+                        return .gone;
+                    },
+                    error.Access => break :entry .access,
+                    else => break :entry .serverfault,
+                };
+            }
+            child.setLabel(l.fh.label(), name);
             if (l.requested.has(Attrs.A.named_attr)) described.has_named = named.hasNamed(l.s, child);
-            _ = try Attrs.write(w, l.requested, child, described, l.fs, l.s.limits);
+            _ = try Attrs.write(w, l.requested, child, described, child_fs, l.s.limits);
             break :entry null;
         };
         if (failed) |status| {
@@ -246,6 +369,7 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     const offset = try r.hyper();
     const asked = try r.word();
     const fh = current orelse return result(w, .read, .nofilehandle);
+    const view = s.exports.viewFor(fh, seq.conn.peer) catch |err| return result(w, .read, fsStatus(err));
     const sid = resolve(given, seq) orelse {
         log("  READ \"{s}\" with the current stateid, when nothing in this compound returned one -> bad_stateid", .{fh.label()});
         return result(w, .read, .bad_stateid);
@@ -276,7 +400,8 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
         log("  READ \"{s}\" with the anonymous stateid -> {t}", .{ fh.label(), special });
         return result(w, .read, special);
     };
-    var file = s.export_dir.openFile(s.io, fh) catch |err| {
+    const exp = view.exp orelse return result(w, .read, .isdir);
+    var file = exp.openFile(s.io, fh) catch |err| {
         log("  READ \"{s}\" -> {t}", .{ fh.label(), err });
         // a symlink opened by handle without O_PATH is ELOOP
         const st: Status = switch (err) {
@@ -298,7 +423,7 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     }
     // for an open stateid too, as nfsd's nfs4_check_file asks on every
     // READ: the owner passes even if the mode changed since the OPEN
-    if (refusesData(s, .read, fh, st, 4)) {
+    if (refusesDataView(view, .read, fh, st, 4)) {
         file.close(s.io);
         return result(w, .read, .access);
     }
@@ -338,8 +463,8 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
 /// here; the squashed client's class of the mode decides (Export.rights),
 /// and with no squash barge's own ids may read whatever a mode bit lets
 /// someone read. `want`: 4 read, 1 search.
-pub fn refuses(s: *Server, op: protocol.Op, fh: Export.Fh, st: Export.Stat, want: u32) bool {
-    if (s.export_dir.rights(st) & want == want) return false;
+pub fn refusesView(v: Exports.View, op: protocol.Op, fh: Export.Fh, st: Export.Stat, want: u32) bool {
+    if (v.rights(st) & want == want) return false;
     log("  {t} \"{s}\": mode {o} owner {d}:{d} gives no {s} -> access", .{ op, fh.label(), st.mode & 0o7777, st.uid, st.gid, if (want == 1) "search" else "read" });
     return true;
 }
@@ -348,8 +473,8 @@ pub fn refuses(s: *Server, op: protocol.Op, fh: Export.Fh, st: Export.Stat, want
 /// and the RFC 7862 ones in extended.zig: the owner passes whatever the
 /// mode, and a read passes on the execute bit too (Export.mayData).
 /// `want`: 4 read, 2 write.
-pub fn refusesData(s: *Server, op: protocol.Op, fh: Export.Fh, st: Export.Stat, want: u32) bool {
-    if (s.export_dir.mayData(st, want)) return false;
+pub fn refusesDataView(v: Exports.View, op: protocol.Op, fh: Export.Fh, st: Export.Stat, want: u32) bool {
+    if (v.mayData(st, want)) return false;
     log("  {t} \"{s}\": mode {o} owner {d}:{d} gives no {s} -> access", .{ op, fh.label(), st.mode & 0o7777, st.uid, st.gid, if (want == 2) "write" else "read or execute" });
     return true;
 }
@@ -420,10 +545,12 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     const stable = try r.word(); // stable_how4: UNSTABLE 0, DATA_SYNC 1, FILE_SYNC 2
     const data = try r.bytes();
     const fh = current orelse return result(w, .write, .nofilehandle);
-    if (!s.writable) {
+    const view = s.exports.viewFor(fh, seq.conn.peer) catch |err| return result(w, .write, fsStatus(err));
+    if (!view.writable or view.isPseudo()) {
         log("  WRITE \"{s}\" on a read-only export -> rofs", .{fh.label()});
         return result(w, .write, .rofs);
     }
+    const exp = view.exp.?;
     const sid = resolve(given, seq) orelse return result(w, .write, .bad_stateid);
     s.hold();
     const held = s.ioOpen(sid, fh, seq.clientid);
@@ -442,7 +569,7 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
         log("  WRITE \"{s}\" with a stateid not open for write -> openmode", .{fh.label()});
         return result(w, .write, .openmode);
     }
-    var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
+    var file = exp.openWrite(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
     defer file.close(s.io);
     file.writePositionalAll(s.io, data, offset) catch |err| return result(w, .write, dataFailed(s, .write, fh, err));
     if (stable != 0)
@@ -467,12 +594,13 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
 /// (nfs4_xdr_enc_copy). It compares the returned verifier with the one
 /// the writes gave to tell a server restart from a quiet success. An
 /// offset and count of 0 mean "the whole file".
-pub fn commitOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+pub fn commitOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     _ = try r.hyper(); // offset
     _ = try r.word(); // count: 0 means to the end of the file
     const fh = current orelse return result(w, .commit, .nofilehandle);
-    if (!s.writable) return result(w, .commit, .rofs);
-    var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, .commit, fsStatus(err));
+    const view = s.exports.viewFor(fh, peer) catch |err| return result(w, .commit, fsStatus(err));
+    if (!view.writable or view.isPseudo()) return result(w, .commit, .rofs);
+    var file = view.exp.?.openWrite(s.io, fh) catch |err| return result(w, .commit, fsStatus(err));
     defer file.close(s.io);
     // A writeback error the kernel met before this descriptor was opened
     // still reaches this fsync, once (errseq: an error no descriptor has
@@ -508,7 +636,11 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
         log("  COPY with {d} source server(s): inter-server copy -> notsupp", .{servers});
         return result(w, .copy, .notsupp);
     }
-    if (!s.writable) return result(w, .copy, .rofs);
+    const dst_v = s.exports.viewFor(dst, seq.conn.peer) catch |err| return result(w, .copy, fsStatus(err));
+    const src_v = s.exports.viewFor(src, seq.conn.peer) catch |err| return result(w, .copy, fsStatus(err));
+    if (!dst_v.writable or dst_v.isPseudo()) return result(w, .copy, .rofs);
+    const src_exp = src_v.exp orelse return result(w, .copy, .isdir);
+    const dst_exp = dst_v.exp.?;
     if (src.eql(&dst)) return result(w, .copy, .inval); // §15.2.3: same file
     // the destination stateid must be a write-capable open of CURRENT_FH
     const dsid = resolve(dst_sid, seq) orelse return result(w, .copy, .bad_stateid);
@@ -535,16 +667,16 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
             .none => return result(w, .copy, .bad_stateid),
         };
     }
-    var in = s.export_dir.openFile(s.io, src) catch |err| return result(w, .copy, switch (err) {
+    var in = src_exp.openFile(s.io, src) catch |err| return result(w, .copy, switch (err) {
         error.Access => .access,
         error.Stale => .stale,
         else => fsStatus(err),
     });
     defer in.close(s.io);
     const src_st = Export.statAt(in.handle, "") catch |err| return result(w, .copy, fsStatus(err));
-    if (refusesData(s, .copy, src, src_st, 4)) return result(w, .copy, .access);
+    if (refusesDataView(src_v, .copy, src, src_st, 4)) return result(w, .copy, .access);
     // WouldBlock (DELAY): a delegation is being recalled on the destination
-    var out = s.export_dir.openWrite(s.io, dst) catch |err| return result(w, .copy, fsStatus(err));
+    var out = dst_exp.openWrite(s.io, dst) catch |err| return result(w, .copy, fsStatus(err));
     defer out.close(s.io);
     const n = s.copyRange(in, out, src_off, dst_off, count) catch |err| return result(w, .copy, dataFailed(s, .copy, dst, err));
     _ = try result(w, .copy, .ok);
@@ -575,12 +707,17 @@ pub fn copyRange(s: *Server, in: Io.File, out: Io.File, src_off: u64, dst_off: u
     var doo: i64 = @intCast(dst_off);
     var total: u64 = 0;
     if (builtin.os.tag == .linux) {
+        var fallback = false;
         while (remaining > 0) {
             const want: usize = @intCast(@min(remaining, @as(u64, 1) << 30));
             const rc = std.os.linux.copy_file_range(in.handle, &so, out.handle, &doo, want, 0);
             switch (std.posix.errno(rc)) {
                 .SUCCESS => {},
                 .INTR => continue,
+                .XDEV, .OPNOTSUPP => {
+                    fallback = true;
+                    break;
+                },
                 else => |e| {
                     log("  copy_file_range: {t}", .{e});
                     try Export.check(e); // ENOSPC is NoSpace, EDQUOT Quota, EIO InputOutput
@@ -591,7 +728,7 @@ pub fn copyRange(s: *Server, in: Io.File, out: Io.File, src_off: u64, dst_off: u
             total += rc;
             remaining -= rc;
         }
-        return total;
+        if (!fallback) return total;
     }
     var buf: [1 << 16]u8 = undefined;
     while (remaining > 0) {
@@ -614,14 +751,15 @@ fn writeCinfo(w: *Xdr.Writer, before: u64, after: u64) !void {
     try w.hyper(after);
 }
 
-fn dirChange(s: *Server, dir: Export.Fh) u64 {
-    return (s.export_dir.stat(s.io, dir) catch return 0).change();
+fn dirChangeView(s: *Server, view: Exports.View, dir: Export.Fh) u64 {
+    const exp = view.exp orelse return 0;
+    return (exp.stat(s.io, dir) catch return 0).change();
 }
 
 /// CREATE (§18.4): a directory or a symlink in the current directory,
 /// which becomes the current filehandle. Regular files are OPEN's;
 /// devices, sockets and fifos barge does not make.
-pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) !Status {
+pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     const kind: protocol.nfs4.Ftype = @fromBackingInt(try r.word());
     var target: []const u8 = "";
     switch (kind) {
@@ -630,26 +768,33 @@ pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) 
         else => {},
     }
     const name = try r.bytes();
-    const attrs = Attrs.readSettable(r, s.export_dir.squash) catch |err| switch (err) {
+    const dir = current.* orelse {
+        _ = Attrs.readSettable(r, null) catch {};
+        return result(w, .create, .nofilehandle);
+    };
+    const view = s.exports.viewFor(dir, peer) catch |err| {
+        _ = Attrs.readSettable(r, null) catch {};
+        return result(w, .create, fsStatus(err));
+    };
+    const attrs = Attrs.readSettable(r, view.squash) catch |err| switch (err) {
         error.AttrNotSupp => return result(w, .create, .attrnotsupp),
         error.BadOwner => return result(w, .create, .badowner),
         else => return err,
     };
-    const dir = current.* orelse return result(w, .create, .nofilehandle);
-    if (!s.writable) return result(w, .create, .rofs);
+    if (!view.writable or view.isPseudo()) return result(w, .create, .rofs);
     if (kind != .dir and kind != .lnk) {
         log("  CREATE \"{s}\" type {d} -> badtype", .{ name, @backingInt(kind) });
         return result(w, .create, .badtype);
     }
-    const before = dirChange(s, dir);
+    const before = dirChangeView(s, view, dir);
     const fh = (if (kind == .dir)
-        s.export_dir.mkdirChild(dir, name, attrs.mode orelse 0o755)
+        view.mkdirChild(dir, name, attrs.mode orelse 0o755)
     else
-        s.export_dir.symlinkChild(dir, name, target)) catch |err| {
+        view.symlinkChild(dir, name, target)) catch |err| {
         log("  CREATE \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), err });
         return result(w, .create, fsStatus(err));
     };
-    const after = dirChange(s, dir);
+    const after = dirChangeView(s, view, dir);
     log("  CREATE {s} \"{s}\"", .{ if (kind == .dir) "directory" else "symlink", fh.label() });
     current.* = fh;
     _ = try result(w, .create, .ok);
@@ -662,16 +807,17 @@ pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh) 
 
 /// REMOVE (§18.25): a name in the current directory, file or empty
 /// directory alike.
-pub fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !Status {
+pub fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     const name = try r.bytes();
     const dir = current orelse return result(w, .remove, .nofilehandle);
-    if (!s.writable) return result(w, .remove, .rofs);
-    const before = dirChange(s, dir);
-    s.export_dir.removeChild(dir, name) catch |err| {
+    const view = s.exports.viewFor(dir, peer) catch |err| return result(w, .remove, fsStatus(err));
+    if (!view.writable or view.isPseudo()) return result(w, .remove, .rofs);
+    const before = dirChangeView(s, view, dir);
+    view.removeChild(dir, name) catch |err| {
         log("  REMOVE \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), err });
         return result(w, .remove, fsStatus(err));
     };
-    const after = dirChange(s, dir);
+    const after = dirChangeView(s, view, dir);
     log("  REMOVE \"{s}\" in \"{s}\"", .{ name, dir.label() });
     _ = try result(w, .remove, .ok);
     try writeCinfo(w, before, after);
@@ -679,42 +825,55 @@ pub fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh) !
 }
 
 /// RENAME (§18.26): SAVED_FH's `old` becomes CURRENT_FH's `new`.
-pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh) !Status {
+pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     const old = try r.bytes();
     const new = try r.bytes();
     const dst = current orelse return result(w, .rename, .nofilehandle);
     const src = saved orelse return result(w, .rename, .nofilehandle);
-    if (!s.writable) return result(w, .rename, .rofs);
-    const src_before = dirChange(s, src);
-    const dst_before = dirChange(s, dst);
-    s.export_dir.renameChild(src, old, dst, new) catch |err| {
+    const dst_v = s.exports.viewFor(dst, peer) catch |err| return result(w, .rename, fsStatus(err));
+    const src_v = s.exports.viewFor(src, peer) catch |err| return result(w, .rename, fsStatus(err));
+    if (src.exportIndex() != dst.exportIndex() or src_v.pseudo_node != dst_v.pseudo_node) {
+        log("  RENAME \"{s}\" in \"{s}\" to \"{s}\" in \"{s}\" -> xdev", .{ old, src.label(), new, dst.label() });
+        return result(w, .rename, .xdev);
+    }
+    if (!dst_v.writable or dst_v.isPseudo()) return result(w, .rename, .rofs);
+    const src_before = dirChangeView(s, src_v, src);
+    const dst_before = dirChangeView(s, dst_v, dst);
+    dst_v.renameChild(src, old, dst, new) catch |err| {
         log("  RENAME \"{s}\" in \"{s}\" to \"{s}\" in \"{s}\" -> {t}", .{ old, src.label(), new, dst.label(), err });
         return result(w, .rename, fsStatus(err));
     };
     log("  RENAME \"{s}\" in \"{s}\" to \"{s}\" in \"{s}\"", .{ old, src.label(), new, dst.label() });
     _ = try result(w, .rename, .ok);
-    try writeCinfo(w, src_before, dirChange(s, src));
-    try writeCinfo(w, dst_before, dirChange(s, dst));
+    try writeCinfo(w, src_before, dirChangeView(s, src_v, src));
+    try writeCinfo(w, dst_before, dirChangeView(s, dst_v, dst));
     return .ok;
 }
 
 /// LINK (§18.9): a new name `new` in CURRENT_FH for the file SAVED_FH
 /// names. The current filehandle stays the directory.
-pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh) !Status {
+pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     const name = try r.bytes();
     const dir = current orelse return result(w, .link, .nofilehandle);
     const file = saved orelse return result(w, .link, .nofilehandle);
-    if (!s.writable) return result(w, .link, .rofs);
-    const st = s.export_dir.stat(s.io, file) catch return result(w, .link, .stale);
+    const dir_v = s.exports.viewFor(dir, peer) catch |err| return result(w, .link, fsStatus(err));
+    const file_v = s.exports.viewFor(file, peer) catch |err| return result(w, .link, fsStatus(err));
+    if (dir.exportIndex() != file.exportIndex() or dir_v.pseudo_node != file_v.pseudo_node) {
+        log("  LINK \"{s}\" as \"{s}\" in \"{s}\" -> xdev", .{ file.label(), name, dir.label() });
+        return result(w, .link, .xdev);
+    }
+    if (!dir_v.writable or dir_v.isPseudo()) return result(w, .link, .rofs);
+    const exp = dir_v.exp.?;
+    const st = exp.stat(s.io, file) catch return result(w, .link, .stale);
     if (st.kind == .directory) return result(w, .link, .isdir);
-    const before = dirChange(s, dir);
-    _ = s.export_dir.linkChild(file, dir, name) catch |err| {
+    const before = dirChangeView(s, dir_v, dir);
+    _ = dir_v.linkChild(file, dir, name) catch |err| {
         log("  LINK \"{s}\" as \"{s}\" in \"{s}\" -> {t}", .{ file.label(), name, dir.label(), err });
         return result(w, .link, fsStatus(err));
     };
     log("  LINK \"{s}\" as \"{s}\" in \"{s}\"", .{ file.label(), name, dir.label() });
     _ = try result(w, .link, .ok);
-    try writeCinfo(w, before, dirChange(s, dir));
+    try writeCinfo(w, before, dirChangeView(s, dir_v, dir));
     return .ok;
 }
 
@@ -738,14 +897,22 @@ fn logSettable(fh: Export.Fh, a: Attrs.Settable) void {
 pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
     const given = try readStateid(r);
     var done: Attrs.Bitmap = .{};
-    const attrs = Attrs.readSettable(r, s.export_dir.squash) catch |err| switch (err) {
+    const fh = current orelse {
+        _ = Attrs.readSettable(r, null) catch {};
+        return setattrResult(w, .nofilehandle, done);
+    };
+    const view = s.exports.viewFor(fh, seq.conn.peer) catch |err| {
+        _ = Attrs.readSettable(r, null) catch {};
+        return setattrResult(w, fsStatus(err), done);
+    };
+    const attrs = Attrs.readSettable(r, view.squash) catch |err| switch (err) {
         error.AttrNotSupp => return setattrResult(w, .attrnotsupp, done),
         error.BadOwner => return setattrResult(w, .badowner, done),
         else => return err,
     };
-    const fh = current orelse return setattrResult(w, .nofilehandle, done);
     logSettable(fh, attrs);
-    if (!s.writable) return setattrResult(w, .rofs, done);
+    if (!view.writable or view.isPseudo()) return setattrResult(w, .rofs, done);
+    const exp = view.exp.?;
     if (attrs.size != null) {
         const sid = resolve(given, seq) orelse return setattrResult(w, .bad_stateid, done);
         const special = std.mem.allEqual(u8, &sid.other, 0) or std.mem.allEqual(u8, &sid.other, 0xff);
@@ -762,9 +929,9 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
             if (!may_write) return setattrResult(w, .openmode, done);
         }
     }
-    const st = s.export_dir.stat(s.io, fh) catch |err| return setattrResult(w, fsStatus(err), done);
+    const st = exp.stat(s.io, fh) catch |err| return setattrResult(w, fsStatus(err), done);
     if (attrs.size != null and st.kind != .file) return setattrResult(w, if (st.kind == .directory) .isdir else .inval, done);
-    var setter = Export.Setter.init(&s.export_dir, fh) catch |err| return setattrResult(w, fsStatus(err), done);
+    var setter = view.setter(fh) catch |err| return setattrResult(w, fsStatus(err), done);
     defer setter.deinit();
     const failed: ?anyerror = blk: {
         if (attrs.size) |size| {
@@ -777,7 +944,7 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
         // ids when the squashed ids may write the file (copyfile, cp -p,
         // dot_clean -m on files another uid made). chown is never relaxed:
         // a squashed chown still needs the kernel's leave.
-        const writer = s.export_dir.squash != null and s.export_dir.rights(st) & 2 != 0;
+        const writer = view.squash != null and view.rights(st) & 2 != 0;
         if (attrs.mode) |mode| {
             setter.chmod(mode) catch |err| {
                 if (err != error.Access or !writer) break :blk err;
@@ -792,7 +959,7 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
             // the ones it calls with: an owner or group on a squashed
             // export is the squashed one (mv across filesystems gives the
             // copy the Mac's own 501/20, which is the squashed user here)
-            const ids = s.export_dir.squash;
+            const ids = view.squash;
             const want_uid = if (attrs.uid) |u| (if (ids) |q| q.uid else u) else null;
             const want_gid = if (attrs.gid) |g| (if (ids) |q| q.gid else g) else null;
             // giving a file the ids it has is no change, and needs no right

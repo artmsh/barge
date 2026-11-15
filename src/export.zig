@@ -19,6 +19,11 @@ prefix: [1024]u8 = undefined,
 prefix_len: usize = 0,
 /// macOS: the filesystem the export is on, for fsgetpath.
 fsid: [2]i32 = .{ 0, 0 },
+/// One-byte export table index (0..63), carried in every handle after
+/// the type byte and authenticated by SipHash-2-4 (#27).
+index: u8 = 0,
+root_dev: u64 = 0,
+root_ino: u64 = 0,
 /// all_squash: every client is this uid and gid. Whatever changes the
 /// export (creates, removes, renames, links) runs with this thread's
 /// filesystem ids set to these (Linux), so the kernel checks permissions
@@ -42,9 +47,11 @@ pub const Fh = struct {
     pub const max_len = 128; // NFS4_FHSIZE
     pub const tag_len = 8;
     pub const max_label = 96;
+    pub const pseudo_export: u8 = 0xff;
+    pub const pseudo_kind: u8 = 0xff;
 
     /// The handle as sent on the wire: the kernel's handle type in one
-    /// byte, the kernel's handle, and the tag.
+    /// byte, the export index in one byte, the kernel's handle, and the tag.
     pub fn wire(fh: *const Fh) []const u8 {
         return fh.buf[0..fh.len];
     }
@@ -53,11 +60,24 @@ pub const Fh = struct {
         return fh.text[0..fh.text_len];
     }
 
+    /// Whether this handle names a pseudo-filesystem directory rather than a real export.
+    pub fn isPseudo(fh: *const Fh) bool {
+        return fh.named() == .plain and fh.len >= 2 + tag_len and fh.buf[1] == pseudo_export;
+    }
+
+    /// Export index carried in this handle (or `pseudo_export` for pseudo-nodes).
+    pub fn exportIndex(fh: *const Fh) u8 {
+        return switch (fh.named()) {
+            .plain => fh.buf[1],
+            .dir, .attr => fh.buf[3],
+        };
+    }
+
     /// A file's own handle, its named attribute directory (OPENATTR,
     /// §5.3), or one named attribute in it. The two named forms carry
-    /// the file's handle body (kernel type and handle) after a marker
-    /// byte and its length, and the attribute's name after that; the
-    /// tag signs it all, as it signs a plain handle.
+    /// the file's handle body (kernel type, export index and kernel handle)
+    /// after a marker byte and its length, and the attribute's name after
+    /// that; the tag signs it all, as it signs a plain handle.
     pub const Named = enum { plain, dir, attr };
 
     pub fn named(fh: *const Fh) Named {
@@ -131,7 +151,7 @@ pub fn baseOf(e: *const Export, fh: Fh) Fh {
     if (fh.named() == .plain) return fh;
     const blen: usize = fh.buf[1];
     const body = fh.buf[2..][0..blen];
-    var base = e.sign(body[0], body[1..]);
+    var base = e.sign(body[0], body[2..]);
     base.setLabel(fh.label(), "");
     return base;
 }
@@ -150,30 +170,41 @@ const Tag = std.crypto.auth.siphash.SipHash64(2, 4);
 const KernelHandle = extern struct {
     bytes: u32,
     kind: i32,
-    fid: [Fh.max_len - 1 - Fh.tag_len]u8,
+    fid: [Fh.max_len - 2 - Fh.tag_len]u8,
 };
 
-/// The filehandle for a kernel handle: its type, its bytes, and a
-/// SipHash-2-4 of the two under barge's key.
+/// The filehandle for a kernel handle: its type, the 1-byte export index,
+/// its bytes, and a SipHash-2-4 of all three under barge's key.
 pub fn sign(e: *const Export, kind: u8, fid: []const u8) Fh {
-    var fh: Fh = .{ .len = @intCast(1 + fid.len + Fh.tag_len) };
+    var fh: Fh = .{ .len = @intCast(2 + fid.len + Fh.tag_len) };
     fh.buf[0] = kind;
-    @memcpy(fh.buf[1..][0..fid.len], fid);
-    Tag.create(fh.buf[1 + fid.len ..][0..Fh.tag_len], fh.buf[0 .. 1 + fid.len], &e.key);
+    fh.buf[1] = e.index;
+    @memcpy(fh.buf[2..][0..fid.len], fid);
+    Tag.create(fh.buf[2 + fid.len ..][0..Fh.tag_len], fh.buf[0 .. 2 + fid.len], &e.key);
+    return fh;
+}
+
+/// Verify and copy a wire filehandle under `key` without tying it to one export yet.
+pub fn decodeWire(key: *const [16]u8, raw: []const u8) error{ BadHandle, Forged }!Fh {
+    if (raw.len < 2 + 4 + Fh.tag_len or raw.len > Fh.max_len) return error.BadHandle;
+    const body = raw[0 .. raw.len - Fh.tag_len];
+    var tag: [Fh.tag_len]u8 = undefined;
+    Tag.create(&tag, body, key);
+    if (!std.crypto.timing_safe.eql([Fh.tag_len]u8, tag, raw[body.len..][0..Fh.tag_len].*)) return error.Forged;
+    var fh: Fh = .{ .len = @intCast(raw.len) };
+    @memcpy(fh.buf[0..raw.len], raw);
+    if (fh.named() != .plain) {
+        const blen: usize = fh.buf[1];
+        if (blen < 2 + 4 or 2 + blen + Fh.tag_len > fh.len) return error.BadHandle;
+        if (fh.named() == .dir and fh.len != 2 + blen + Fh.tag_len) return error.BadHandle;
+    }
     return fh;
 }
 
 /// A filehandle from the wire. One of the wrong size is malformed; one
 /// whose tag is not the one barge would write is not barge's.
 pub fn decode(e: *const Export, raw: []const u8) error{ BadHandle, Forged }!Fh {
-    if (raw.len < 1 + 4 + Fh.tag_len or raw.len > Fh.max_len) return error.BadHandle;
-    const body = raw[0 .. raw.len - Fh.tag_len];
-    var tag: [Fh.tag_len]u8 = undefined;
-    Tag.create(&tag, body, &e.key);
-    if (!std.crypto.timing_safe.eql([Fh.tag_len]u8, tag, raw[body.len..][0..Fh.tag_len].*)) return error.Forged;
-    var fh: Fh = .{ .len = @intCast(raw.len) };
-    @memcpy(fh.buf[0..raw.len], raw);
-    return fh;
+    return decodeWire(&e.key, raw);
 }
 
 pub fn check(errno: std.posix.E) !void {
@@ -211,8 +242,12 @@ pub fn check(errno: std.posix.E) !void {
 /// CAP_DAC_READ_SEARCH, which a non-zero fsuid drops, so every handle a
 /// call needs is resolved before this. Returns whether anything changed.
 pub fn enter(e: *const Export) bool {
+    return e.enterIds(e.squash);
+}
+
+pub fn enterIds(_: *const Export, ids_opt: ?Ids) bool {
     if (builtin.os.tag != .linux) return false;
-    const ids = e.squash orelse return false;
+    const ids = ids_opt orelse return false;
     const linux = std.os.linux;
     const one = [1]u32{ids.gid};
     _ = linux.setgroups(1, &one);
@@ -294,20 +329,22 @@ pub fn handleFlags(how: How) std.os.linux.O {
 /// and works on a symlink. On macOS it is the path fsgetpath gives for
 /// the inode, which has to be inside the export.
 pub fn resolve(e: *const Export, fh_in: *const Fh, how: How) !i32 {
+    if (fh_in.isPseudo()) return error.Stale;
+    if (fh_in.exportIndex() != e.index) return error.Stale;
     // a named handle's descriptor is its file's; callers that care tell them apart
     const base = if (fh_in.named() == .plain) fh_in.* else e.baseOf(fh_in.*);
     const fh = &base;
     if (builtin.os.tag == .linux) {
         const linux = std.os.linux;
-        var h: KernelHandle = .{ .bytes = fh.len - 1 - Fh.tag_len, .kind = fh.buf[0], .fid = undefined };
-        @memcpy(h.fid[0..h.bytes], fh.buf[1..][0..h.bytes]);
+        var h: KernelHandle = .{ .bytes = fh.len - 2 - Fh.tag_len, .kind = fh.buf[0], .fid = undefined };
+        @memcpy(h.fid[0..h.bytes], fh.buf[2..][0..h.bytes]);
         const rc = linux.syscall3(.open_by_handle_at, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&h), @as(u32, @bitCast(handleFlags(how))));
         try check(linux.errno(rc));
         return @intCast(rc);
     }
-    if (fh.len != 1 + 8 + Fh.tag_len or fh.buf[0] != 0) return error.Stale;
+    if (fh.len != 2 + 8 + Fh.tag_len or fh.buf[0] != 0) return error.Stale;
     var path: [1024]u8 = undefined;
-    const n = fsgetpath(&path, path.len, &e.fsid, std.mem.readInt(u64, fh.buf[1..9], .little));
+    const n = fsgetpath(&path, path.len, &e.fsid, std.mem.readInt(u64, fh.buf[2..10], .little));
     if (n <= 0) return error.Stale;
     if (e.below(std.mem.sliceTo(&path, 0)) == null) return error.Stale;
     const flags: std.c.O = switch (how) {
@@ -396,7 +433,12 @@ pub fn describe(e: *const Export, fh: *Fh, fd: i32, ino: u64) void {
 
 /// The export: its handle and the path every other must start with.
 pub fn init(dir: Io.Dir, name: []const u8, key: [16]u8) !Export {
-    var e: Export = .{ .dir = dir, .name = name, .key = key };
+    return initAt(dir, name, key, 0);
+}
+
+/// An export at table slot `index` (encoded into every handle it signs).
+pub fn initAt(dir: Io.Dir, name: []const u8, key: [16]u8, index: u8) !Export {
+    var e: Export = .{ .dir = dir, .name = name, .key = key, .index = index };
     var buf: [1024]u8 = undefined;
     const path = pathOf(dir.handle, &buf) orelse return error.NoPath;
     @memcpy(e.prefix[0..path.len], path);
@@ -406,6 +448,9 @@ pub fn init(dir: Io.Dir, name: []const u8, key: [16]u8) !Export {
         if (fstatfs(dir.handle, &fs) != 0) return error.NoFsid;
         e.fsid = fs.fsid;
     }
+    const rst = try statAt(dir.handle, "");
+    e.root_dev = rst.dev;
+    e.root_ino = rst.ino;
     e.root = try e.handleAt(dir.handle, "");
     e.root.setLabel("/", "");
     return e;
@@ -469,7 +514,10 @@ pub fn find(e: *const Export, fh: *Fh, keep_unlinked: bool) !Stat {
 
 pub const Stat = struct {
     kind: enum { file, directory, symlink, other, attrdir, named },
+    dev: u64 = 0,
     ino: u64,
+    /// When non-null (mountpoint entry in READDIR), reported as mounted_on_fileid.
+    mounted_ino: ?u64 = null,
     mode: u32,
     nlink: u32,
     uid: u32,
@@ -568,6 +616,7 @@ pub fn statAt(dirfd: i32, name: [*:0]const u8) !Stat {
             else => .other,
         },
         .ino = @intCast(st.ino),
+        .dev = if (@typeInfo(@TypeOf(st.dev)).int.signedness == .signed) @as(u64, @bitCast(@as(i64, st.dev))) else @intCast(st.dev),
         .mode = mode & 0o7777,
         .nlink = @intCast(st.nlink),
         .uid = @intCast(st.uid),
@@ -608,13 +657,18 @@ pub const Created = struct { fh: Fh, existed: bool };
 /// as the squashed client, so permission is the directory's and the file
 /// and verifier belong to the client.
 pub fn createChild(e: *const Export, dir: Fh, name: []const u8, exclusive: bool, verifier: ?[8]u8, mode: u32, truncate: bool) !Created {
+    return e.createChildAs(e.squash, dir, name, exclusive, verifier, mode, truncate);
+}
+
+/// `createChild` running under an explicit per-rule `squash` identity.
+pub fn createChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, exclusive: bool, verifier: ?[8]u8, mode: u32, truncate: bool) !Created {
     var z: [256]u8 = undefined;
     const path = try nameZ(name, &z);
     const dirfd = try e.resolve(&dir, .look);
     defer close(dirfd);
     var existed = false;
     {
-        const as = e.enter();
+        const as = e.enterIds(ids);
         defer e.leave(as);
         const created = openAt(dirfd, path, .create, mode);
         if (created) |fd| {
@@ -693,12 +747,16 @@ fn openAt(dirfd: i32, path: [*:0]const u8, how: OpenHow, mode: u32) !i32 {
 
 /// CREATE (§18.4) of a directory: mkdirat as the squashed client.
 pub fn mkdirChild(e: *const Export, dir: Fh, name: []const u8, mode: u32) !Fh {
+    return e.mkdirChildAs(e.squash, dir, name, mode);
+}
+
+pub fn mkdirChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, mode: u32) !Fh {
     var z: [256]u8 = undefined;
     const path = try nameZ(name, &z);
     const dirfd = try e.resolve(&dir, .look);
     defer close(dirfd);
     {
-        const as = e.enter();
+        const as = e.enterIds(ids);
         defer e.leave(as);
         if (builtin.os.tag == .linux)
             try rcCheck(std.os.linux.mkdirat(dirfd, path, mode))
@@ -713,6 +771,10 @@ pub fn mkdirChild(e: *const Export, dir: Fh, name: []const u8, mode: u32) !Fh {
 /// CREATE of a symlink: symlinkat as the squashed client. The target is
 /// the client's text, stored as given (§18.4.3).
 pub fn symlinkChild(e: *const Export, dir: Fh, name: []const u8, target: []const u8) !Fh {
+    return e.symlinkChildAs(e.squash, dir, name, target);
+}
+
+pub fn symlinkChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, target: []const u8) !Fh {
     var z: [256]u8 = undefined;
     const path = try nameZ(name, &z);
     if (target.len == 0 or std.mem.indexOfScalar(u8, target, 0) != null) return error.Invalid;
@@ -723,7 +785,7 @@ pub fn symlinkChild(e: *const Export, dir: Fh, name: []const u8, target: []const
     const dirfd = try e.resolve(&dir, .look);
     defer close(dirfd);
     {
-        const as = e.enter();
+        const as = e.enterIds(ids);
         defer e.leave(as);
         if (builtin.os.tag == .linux)
             try rcCheck(std.os.linux.symlinkat(@ptrCast(&t), dirfd, path))
@@ -738,6 +800,10 @@ pub fn symlinkChild(e: *const Export, dir: Fh, name: []const u8, target: []const
 /// REMOVE (§18.25): unlinkat, with AT_REMOVEDIR when the name is a
 /// directory, as the squashed client.
 pub fn removeChild(e: *const Export, dir: Fh, name: []const u8) !void {
+    return e.removeChildAs(e.squash, dir, name);
+}
+
+pub fn removeChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8) !void {
     var z: [256]u8 = undefined;
     const path = try nameZ(name, &z);
     const dirfd = try e.resolve(&dir, .look);
@@ -745,7 +811,7 @@ pub fn removeChild(e: *const Export, dir: Fh, name: []const u8) !void {
     const st = try statAt(dirfd, path);
     // AT_REMOVEDIR: 0x200 on Linux, 0x80 on macOS
     const flags: u32 = if (st.kind != .directory) 0 else if (builtin.os.tag == .linux) 0x200 else 0x80;
-    const as = e.enter();
+    const as = e.enterIds(ids);
     defer e.leave(as);
     if (builtin.os.tag == .linux)
         try rcCheck(std.os.linux.unlinkat(dirfd, path, flags))
@@ -756,6 +822,10 @@ pub fn removeChild(e: *const Export, dir: Fh, name: []const u8) !void {
 /// RENAME (§18.26): renameat from one directory to another, as the
 /// squashed client.
 pub fn renameChild(e: *const Export, src: Fh, old: []const u8, dst: Fh, new: []const u8) !void {
+    return e.renameChildAs(e.squash, src, old, dst, new);
+}
+
+pub fn renameChildAs(e: *const Export, ids: ?Ids, src: Fh, old: []const u8, dst: Fh, new: []const u8) !void {
     var zo: [256]u8 = undefined;
     var zn: [256]u8 = undefined;
     const from = try nameZ(old, &zo);
@@ -764,7 +834,7 @@ pub fn renameChild(e: *const Export, src: Fh, old: []const u8, dst: Fh, new: []c
     defer close(sfd);
     const dfd = try e.resolve(&dst, .look);
     defer close(dfd);
-    const as = e.enter();
+    const as = e.enterIds(ids);
     defer e.leave(as);
     if (builtin.os.tag == .linux)
         try rcCheck(std.os.linux.renameat(sfd, from, dfd, to))
@@ -778,6 +848,10 @@ pub fn renameChild(e: *const Export, src: Fh, old: []const u8, dst: Fh, new: []c
 /// /proc/self/fd entry with AT_SYMLINK_FOLLOW (Linux), or the path the
 /// kernel has for it (macOS).
 pub fn linkChild(e: *const Export, fh: Fh, dir: Fh, name: []const u8) !Fh {
+    return e.linkChildAs(e.squash, fh, dir, name);
+}
+
+pub fn linkChildAs(e: *const Export, ids: ?Ids, fh: Fh, dir: Fh, name: []const u8) !Fh {
     var z: [256]u8 = undefined;
     const path = try nameZ(name, &z);
     const fd = try e.resolve(&fh, .look);
@@ -794,7 +868,7 @@ pub fn linkChild(e: *const Export, fh: Fh, dir: Fh, name: []const u8) !Fh {
         src[p.len] = 0;
     }
     {
-        const as = e.enter();
+        const as = e.enterIds(ids);
         defer e.leave(as);
         if (builtin.os.tag == .linux)
             try rcCheck(std.os.linux.linkat(std.os.linux.AT.FDCWD, @ptrCast(&src), dirfd, path, std.os.linux.AT.SYMLINK_FOLLOW))
@@ -818,6 +892,7 @@ pub const SetTime = union(enum) { now, at: Stat.Time };
 pub const Setter = struct {
     e: *const Export,
     fd: i32,
+    squash: ?Ids = null,
     path: [1025]u8 = undefined,
     /// Run chmod and utimes with barge's own ids, not the squashed
     /// client's: for a file the squashed client may write but does not
@@ -825,11 +900,15 @@ pub const Setter = struct {
     own_ids: bool = false,
 
     fn enter(st: *const Setter) bool {
-        return if (st.own_ids) false else st.e.enter();
+        return if (st.own_ids) false else st.e.enterIds(st.squash);
     }
 
     pub fn init(e: *const Export, fh: Fh) !Setter {
-        var st: Setter = .{ .e = e, .fd = try e.resolve(&fh, .look) };
+        return initAs(e, e.squash, fh);
+    }
+
+    pub fn initAs(e: *const Export, ids: ?Ids, fh: Fh) !Setter {
+        var st: Setter = .{ .e = e, .fd = try e.resolve(&fh, .look), .squash = ids };
         errdefer close(st.fd);
         if (builtin.os.tag == .linux) {
             _ = std.fmt.bufPrintSentinel(&st.path, "/proc/self/fd/{d}", .{st.fd}, 0) catch return error.NameTooLong;
@@ -851,7 +930,7 @@ pub const Setter = struct {
     }
 
     pub fn truncate(st: *const Setter, size: u64) !void {
-        const as = st.e.enter();
+        const as = st.e.enterIds(st.squash);
         defer st.e.leave(as);
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
@@ -880,7 +959,7 @@ pub const Setter = struct {
     /// -1 leaves an id as it is.
     pub fn chown(st: *const Setter, uid: ?u32, gid: ?u32) !void {
         const keep: u32 = 0xffff_ffff;
-        const as = st.e.enter();
+        const as = st.e.enterIds(st.squash);
         defer st.e.leave(as);
         if (builtin.os.tag == .linux)
             try rcCheck(std.os.linux.fchownat(std.os.linux.AT.FDCWD, st.z(), uid orelse keep, gid orelse keep, 0))
@@ -915,7 +994,11 @@ pub const Setter = struct {
 /// barge's own ids decide, and root may do anything a mode bit allows
 /// someone. Returns the r, w and x bits (4, 2, 1).
 pub fn rights(e: *const Export, st: Stat) u32 {
-    const ids = e.squash orelse return @as(u32, if (st.mode & 0o444 != 0) 4 else 0) | 2 | @as(u32, if (st.mode & 0o111 != 0) 1 else 0);
+    return rightsFor(e.squash, st);
+}
+
+pub fn rightsFor(squash_ids: ?Ids, st: Stat) u32 {
+    const ids = squash_ids orelse return @as(u32, if (st.mode & 0o444 != 0) 4 else 0) | 2 | @as(u32, if (st.mode & 0o111 != 0) 1 else 0);
     if (st.uid == ids.uid) return (st.mode >> 6) & 7;
     if (st.gid == ids.gid) return (st.mode >> 3) & 7;
     return st.mode & 7;
@@ -930,12 +1013,17 @@ pub fn rights(e: *const Export, st: Stat) u32 {
 /// (nfsd_permission's MAY_EXEC retry). Directories get no override
 /// (nfsd_open), so LOOKUP and READDIR ask `rights` alone.
 pub fn mayData(e: *const Export, st: Stat, want: u32) bool {
-    if (e.squash) |ids| if (st.uid == ids.uid) return true;
-    const may = e.rights(st);
+    return mayDataFor(e.squash, st, want);
+}
+
+pub fn mayDataFor(squash_ids: ?Ids, st: Stat, want: u32) bool {
+    if (squash_ids) |ids| if (st.uid == ids.uid) return true;
+    const may = rightsFor(squash_ids, st);
     return may & want == want or (want == 4 and may & 1 != 0);
 }
 
 pub const StatFs = struct {
+    id: u64 = 0,
     clone_blksize: u32 = 4096,
     space_avail: u64 = 0,
     space_free: u64 = 0,
@@ -984,6 +1072,7 @@ pub fn statfs(e: *const Export) !StatFs {
             std.os.linux.syscall2(.fstatfs, @as(usize, @bitCast(@as(isize, e.dir.handle))), @intFromPtr(&raw));
         try rcCheck(rc);
         return .{
+            .id = @as(u64, e.index) + 1,
             .clone_blksize = @intCast(raw.bsize),
             .space_avail = raw.bavail * raw.frsize,
             .space_free = raw.bfree * raw.frsize,
@@ -995,6 +1084,7 @@ pub fn statfs(e: *const Export) !StatFs {
     var fs: Statfs = undefined;
     if (fstatfs(e.dir.handle, &fs) != 0) return error.NoFsid;
     return .{
+        .id = @as(u64, e.index) + 1,
         .clone_blksize = fs.bsize,
         .space_avail = fs.bavail * fs.bsize,
         .space_free = fs.bfree * fs.bsize,
@@ -1065,9 +1155,13 @@ fn sizeResult(rc: anytype) !usize {
 
 /// The length of attribute `attr`'s value; error.NoAttr when it has none.
 pub fn xattrSize(e: *const Export, base: Fh, attr: []const u8) !usize {
+    return e.xattrSizeAs(e.squash, base, attr);
+}
+
+pub fn xattrSizeAs(e: *const Export, ids: ?Ids, base: Fh, attr: []const u8) !usize {
     var x = try XattrPath.open(e, base, attr);
     defer x.deinit();
-    const as = e.enter();
+    const as = e.enterIds(ids);
     defer e.leave(as);
     if (builtin.os.tag == .linux) return sizeResult(std.os.linux.getxattr(x.p(), x.n(), undefined, 0));
     return sizeResult(getxattr(x.p(), x.n(), null, 0, 0, darwin_nofollow));
@@ -1075,9 +1169,13 @@ pub fn xattrSize(e: *const Export, base: Fh, attr: []const u8) !usize {
 
 /// The value of attribute `attr` of `base`, into `buf` (xattr_max bytes).
 pub fn xattrGet(e: *const Export, base: Fh, attr: []const u8, buf: []u8) !usize {
+    return e.xattrGetAs(e.squash, base, attr, buf);
+}
+
+pub fn xattrGetAs(e: *const Export, ids: ?Ids, base: Fh, attr: []const u8, buf: []u8) !usize {
     var x = try XattrPath.open(e, base, attr);
     defer x.deinit();
-    const as = e.enter();
+    const as = e.enterIds(ids);
     defer e.leave(as);
     if (builtin.os.tag == .linux) return sizeResult(std.os.linux.getxattr(x.p(), x.n(), buf.ptr, buf.len));
     return sizeResult(getxattr(x.p(), x.n(), buf.ptr, buf.len, 0, darwin_nofollow));
@@ -1086,9 +1184,13 @@ pub fn xattrGet(e: *const Export, base: Fh, attr: []const u8, buf: []u8) !usize 
 pub const SetHow = enum { any, create, replace };
 
 pub fn xattrSet(e: *const Export, base: Fh, attr: []const u8, value: []const u8, how: SetHow) !void {
+    return e.xattrSetAs(e.squash, base, attr, value, how);
+}
+
+pub fn xattrSetAs(e: *const Export, ids: ?Ids, base: Fh, attr: []const u8, value: []const u8, how: SetHow) !void {
     var x = try XattrPath.open(e, base, attr);
     defer x.deinit();
-    const as = e.enter();
+    const as = e.enterIds(ids);
     defer e.leave(as);
     if (builtin.os.tag == .linux) {
         const flags: usize = switch (how) {
@@ -1107,9 +1209,13 @@ pub fn xattrSet(e: *const Export, base: Fh, attr: []const u8, value: []const u8,
 }
 
 pub fn xattrRemove(e: *const Export, base: Fh, attr: []const u8) !void {
+    return e.xattrRemoveAs(e.squash, base, attr);
+}
+
+pub fn xattrRemoveAs(e: *const Export, ids: ?Ids, base: Fh, attr: []const u8) !void {
     var x = try XattrPath.open(e, base, attr);
     defer x.deinit();
-    const as = e.enter();
+    const as = e.enterIds(ids);
     defer e.leave(as);
     if (builtin.os.tag == .linux) return rcCheck(std.os.linux.removexattr(x.p(), x.n()));
     return rcCheck(removexattr(x.p(), x.n(), darwin_nofollow));

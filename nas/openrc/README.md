@@ -77,21 +77,42 @@ If activation fails, roll back the installed files. Do not delete or restore
 `barge.key`, `barge.clients/` or `barge.deny` when rolling back executable files.
 For an intentional return to kernel nfsd, stop barge before taking port 2049.
 
-Clients mount paths below the export, at NFSv4.1 or 4.2:
+Clients mount paths below the export (or pseudo-root `/` when using an exports file), at NFSv4.1 or 4.2:
 `192.168.88.22:/books /mnt/books nfs vers=4.2,...` (no rpcbind/mountd needed).
 
-Which hosts may connect is `BARGE_CLIENTS` in `/etc/conf.d/barge`: IPv4 addresses or CIDR networks,
-separated by commas with no spaces (the init script passes it as one argument). Unset or `0`, every host
-that reaches 2049 may connect and the log's first lines say so. List each host by its static lease, not
-`192.168.88.0/24`, which still holds IoT devices. A change takes effect at the next service restart;
-peers that are refused appear in the log as `not in CLIENTS, closed`.
+### Single-export vs `/etc/barge.exports` (#27)
+
+Without an exports file, barge serves one tree (`BARGE_DIR=/mnt/HD/HD_a2`) with one `BARGE_WRITABLE`, one
+`BARGE_SQUASH` (`501:1000`), and one accept allowlist `BARGE_CLIENTS` in `/etc/conf.d/barge`.
+
+When `/etc/barge.exports` exists (or `BARGE_EXPORTS` points to another path in `/etc/conf.d/barge`, unless
+set to `0` to disable), barge runs in multi-export mode:
+- **Syntax:** `/etc/exports` lines — a path below `BARGE_DIR` (e.g. `/mnt/HD/HD_a2/books` or `/books`) followed
+  by `<host>(opts)` rules where `<host>` is an IPv4 address, IPv4 CIDR, or `*`. Supported options: `rw`/`ro`,
+  `all_squash`/`no_all_squash`, `anonuid=<uid>`, `anongid=<gid>`, plus benign kernel-nfsd flags (`sync`,
+  `async`, `no_subtree_check`, `subtree_check`, `insecure`, `secure`, `no_root_squash`, `wdelay`, `no_wdelay`,
+  `nohide`, `hide`, `crossmnt`). An optionless rule defaults to `(ro,no_all_squash)`.
+- **Host matching and `BARGE_CLIENTS`:** Per export, the narrowest matching CIDR wins (`/32` > CIDR > `*`);
+  unlisted hosts see neither the export in pseudo-root `READDIR` nor access on `LOOKUP`/`PUTFH` (`NFS4ERR_ACCESS`).
+  At TCP accept, the union of all exports' allowed hosts replaces `BARGE_CLIENTS` (any `*` rule admits all peers
+  to TCP while still isolating unlisted shares at the NFS layer). Unaccepted peers log `not in allowed clients, closed`.
+- **Migrating from kernel nfsd's `/etc/exports`:** Split the eight NAS shares back to per-share rules under
+  `/mnt/HD/HD_a2`: `movies`, `tvshows`, `books`, `immich`, `Media`, `Public` with `anonuid=501,anongid=1000`;
+  `backups` with `anonuid=1001,anongid=1000`; `private` with `anonuid=1002,anongid=1000`; nested sub-exports such
+  as `Media/icloud` with per-host `ro`/`rw`; and explicit host IPs so devices like the TV see only media shares.
+  `private` and `backups` were moved to group 1000 (`g+rwX`) on 2026-11-08/09 (old modes and owners saved in
+  `/root/private-modes-2026-11-08.txt` and `/root/backups-modes-2026-11-09.txt.gz`): keep group 1000 with
+  `anongid=1000` or restore the saved owners once `/etc/barge.exports` sets `1002`/`1001`. A change takes effect
+  on the next service restart (note: replacing handles with export-tagged ones invalidates old pre-#27 handles
+  with `STALE`, so unmount clients before activating).
+
+Single-tree `BARGE_CLIENTS` syntax (IPv4 addresses or CIDR networks separated by commas with no spaces;
+unset or `0` allows every host that reaches 2049, logged at start). List each host by its static lease, not
+`192.168.88.0/24`, which still holds IoT devices.
 The init script reads `/etc/conf.d/barge` itself. `/etc/init.d/barge` links into the current
 release, and openrc-run resolves that link before looking for `conf.d` beside the script, so until
 2026-11-11 the file was never read and every setting was its default.
 
-With one squash identity (501:1000), a client reaches what group 1000 (share) may: `private` and
-`backups` were moved to group 1000 with `g+rwX` on 2026-11-08/09 (old modes and owners in
-`/root/private-modes-2026-11-08.txt` and `/root/backups-modes-2026-11-09.txt.gz`).
 laptop-asus has `kernel.hung_task_panic=1`: a hard mount stalled for 120 s reboots it.
 
 macOS: mount with `namedattr` (off by default in mount_nfs). barge then keeps xattrs as the
