@@ -374,9 +374,10 @@ pub fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
         const accept = r.word() catch 1;
         const status = if (accept == 0) r.word() catch 0 else 0;
         log("callback reply xid {x}: accept_stat {d}, CB_COMPOUND status {d}", .{ xid, accept, status });
-        // 0: the client is returning it; NFS4ERR_BADHANDLE: it holds no
-        // delegation on that handle any more (nfs4_callback_recall)
-        heard = accept == 0 and (status == 0 or status == @backingInt(Status.badhandle));
+        // NFS4ERR_BADHANDLE: the client holds no delegation on that handle
+        // any more (nfs4_callback_recall); 0 means DELEGRETURN is coming,
+        // so keep the unlinked delegation live until DELEGRETURN or revocation (#23).
+        heard = accept == 0 and status == @backingInt(Status.badhandle);
         if (accept == 0) {
             _ = r.bytes() catch ""; // tag
             const ran = r.word() catch 0;
@@ -413,13 +414,9 @@ pub fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
     }
 }
 
-/// A recalled delegation on an inode with no name left cannot come
-/// back: the client returns a delegation with PUTFH of its handle,
-/// GETATTR and DELEGRETURN, and PUTFH answers NFS4ERR_STALE for an
-/// inode whose link count is 0 (unlinked, or renamed over), so
-/// DELEGRETURN never runs. The client has answered the recall, so
-/// barge lets go now. A rename away, of the file or a folder above it,
-/// keeps the handle good, and the return arrives as usual.
+/// A recalled delegation whose client answered NFS4ERR_BADHANDLE will
+/// never get a DELEGRETURN: the client already dropped that handle, so
+/// barge lets go now if the inode has no name left.
 pub fn releaseNameless(s: *Server, clientid: u64) void {
     for (&s.delegs, 0..) |*entry, i| {
         const d = entry.* orelse continue;

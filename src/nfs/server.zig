@@ -26,6 +26,7 @@ delegations_enabled: bool = true,
 next_clientid: u64 = 1,
 clients: [max_clients]?Client = @splat(null),
 opens: [max_opens]?Open = @splat(null),
+inodes: [max_opens]?HeldInode = @splat(null),
 delegs: [max_delegs]?Deleg = @splat(null),
 locks: [max_locks]?LockState = @splat(null),
 ranges: [max_ranges]?Range = @splat(null),
@@ -179,7 +180,17 @@ pub const Open = struct {
     owner: [max_owner]u8,
     owner_len: u8,
     seqid: u32 = 1,
+    inode: ?usize = null,
 };
+
+/// One open-inode descriptor shared across every Open slot naming the
+/// same file handle, kept alive until the last open drops (#23).
+pub const HeldInode = struct {
+    fh: Export.Fh,
+    fd: i32,
+    refs: u32 = 1,
+};
+
 pub const deny_read: u32 = 1; // OPEN4_SHARE_DENY_READ
 /// Every client's opens together: a Linux client holds one per open
 /// file per process owner, and a media scan or a build opens many.
@@ -325,6 +336,9 @@ pub const open = opens_ops.open;
 pub const allocOpen = opens_ops.allocOpen;
 pub const upgradeOpen = opens_ops.upgradeOpen;
 pub const close = opens_ops.close;
+pub const retainInode = opens_ops.retainInode;
+pub const dropInode = opens_ops.dropInode;
+pub const holdsHandle = opens_ops.holdsHandle;
 const delegations_ops = @import("delegations.zig");
 pub const grantRecalled = delegations_ops.grantRecalled;
 pub const forget = delegations_ops.forget;

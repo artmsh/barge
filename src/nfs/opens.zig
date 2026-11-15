@@ -312,6 +312,13 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         log("  OPEN \"{s}\": all {d} open slots in use, none a courtesy client's -> resource", .{ fh.label(), max_opens });
         return result(w, .open, .resource);
     };
+    if (upgraded == null) {
+        s.opens[slot].?.inode = s.retainInode(fh) catch |err| {
+            s.opens[slot] = null;
+            log("  OPEN \"{s}\": hold inode failed ({t})", .{ fh.label(), err });
+            return result(w, .open, if (err == error.Resource) .resource else fsStatus(err));
+        };
+    }
     // §18.16.3: the owner's clientid field "MUST be ignored"; the client is the session's
     log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.label(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
     if (upgraded != null) log("  OPEN \"{s}\": this owner had it open; slot {d} upgraded to seqid {d}", .{ fh.label(), slot, s.opens[slot].?.seqid });
@@ -354,16 +361,16 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     return .ok;
 }
 
-/// `allocOpen`; while the table is full, the courtesy client idle
+/// `allocSlot`; while the table is full, the courtesy client idle
 /// longest that holds an open is released for a slot.
 fn allocOrRelease(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
     while (true) {
-        if (s.allocOpen(fh, access, deny, clientid, owner)) |i| return i;
+        if (allocSlot(s, fh, access, deny, clientid, owner)) |i| return i;
         if (!s.releaseIdlest(.opens, clientid, "for an OPEN: all open slots in use")) return null;
     }
 }
 
-pub fn allocOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
+fn allocSlot(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
     for (&s.opens, 0..) |*slot, i| {
         if (slot.* != null) continue;
         slot.* = .{ .fh = fh, .gen = s.next_gen, .access = access, .deny = deny, .clientid = clientid, .owner = undefined, .owner_len = @intCast(owner.len) };
@@ -372,6 +379,59 @@ pub fn allocOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u6
         return i;
     }
     return null;
+}
+
+pub fn allocOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
+    const slot = allocSlot(s, fh, access, deny, clientid, owner) orelse return null;
+    if (fh.len > 0) {
+        s.opens[slot].?.inode = s.retainInode(fh) catch {
+            s.opens[slot] = null;
+            return null;
+        };
+    }
+    return slot;
+}
+
+/// Hold one shared ref-counted open-inode descriptor (`O_PATH` on
+/// Linux) for `fh`, keeping unlinked open files alive until the last
+/// CLOSE, lease release or grace purge (#23).
+pub fn retainInode(s: *Server, fh: Export.Fh) !usize {
+    var base = s.export_dir.baseOf(fh);
+    var free: ?usize = null;
+    for (&s.inodes, 0..) |*entry, i| {
+        if (entry.*) |*in| {
+            if (in.fh.eql(&base)) {
+                in.refs += 1;
+                return i;
+            }
+        } else if (free == null) free = i;
+    }
+    const i = free orelse return error.Resource;
+    const fd = try s.export_dir.resolve(&base, .look);
+    s.inodes[i] = .{ .fh = base, .fd = fd };
+    return i;
+}
+
+pub fn dropInode(s: *Server, idx: ?usize) void {
+    const i = idx orelse return;
+    const entry = &(s.inodes[i] orelse return);
+    entry.refs -= 1;
+    if (entry.refs == 0) {
+        Export.close(entry.fd);
+        s.inodes[i] = null;
+    }
+}
+
+/// True while an open inode descriptor or delegation keeps `fh` live.
+pub fn holdsHandle(s: *const Server, fh: Export.Fh) bool {
+    const base = s.export_dir.baseOf(fh);
+    for (s.inodes) |entry| {
+        if (entry) |in| if (in.fh.eql(&base)) return true;
+    }
+    for (s.delegs) |entry| {
+        if (entry) |d| if (s.export_dir.baseOf(d.fh).eql(&base)) return true;
+    }
+    return false;
 }
 
 /// §9.9: an OPEN by an open-owner that has the file open already is
@@ -410,6 +470,7 @@ pub fn close(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, se
         return result(w, .close, .locks_held);
     }
     log("  CLOSE \"{s}\" slot {d}", .{ fh.label(), slot });
+    s.dropInode(s.opens[slot].?.inode);
     s.opens[slot] = null;
     _ = try result(w, .close, .ok);
     // §18.2.4: the returned stateid is deprecated, and the server SHOULD

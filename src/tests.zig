@@ -9,9 +9,9 @@ const worker_stack = @import("transport.zig").worker_stack;
 
 // ---------------------------------------------------------------------------
 // Tests. The repository's tests from Parts 3-6 and their exercises, carried
-// onto the Part 13 code, then the production work's (issues #2-#9). The ones about path handles, statfs attributes and
-// an open's own descriptor are gone with the designs they tested: Part 10
-// made handles the kernel's, and an OPEN no longer holds a file.
+// onto the Part 13 code, then the production work's (issues #2-#9, #23). The ones about path handles and statfs attributes
+// are gone with the designs they tested: Part 10
+// made handles the kernel's, and #23 holds one shared descriptor per open inode.
 
 /// A server with one client that has one session, as CREATE_SESSION leaves it.
 fn testSession(server: *Nfs4.Server, sid: [16]u8, maxops: u32) void {
@@ -2779,4 +2779,239 @@ test "EXCLUSIVE4_1 under all_squash creates the file and verifier times as the s
 
     testSession(server, @splat(0xbc), 16);
     try std.testing.expectEqual(0, (try openExcl(&c, server, &conn, "sq2", "squashed", 2, 0, 3, verf, .{ .mode = 0o444 })).status);
+}
+
+fn fdAlive(fd: i32) bool {
+    if (@import("builtin").os.tag == .linux) {
+        const linux = std.os.linux;
+        return linux.errno(linux.fcntl(fd, linux.F.GETFD, 0)) == .SUCCESS;
+    }
+    return std.c.fcntl(fd, std.c.F.GETFD) >= 0;
+}
+
+fn heldInodeSlot(server: *const Nfs4.Server) ?usize {
+    var found: ?usize = null;
+    for (server.inodes, 0..) |entry, i| {
+        if (entry != null) {
+            if (found != null) return null;
+            found = i;
+        }
+    }
+    return found;
+}
+
+fn closeOpen(c: *Comp, server: *Nfs4.Server, conn: *Connection, name: []const u8, sid: Nfs4.Server.Stateid) !u32 {
+    var a = try c.begin(server, 3);
+    try lookupPath(a, &.{name});
+    try a.word(@backingInt(Nfs4.Op.close));
+    try a.word(sid.seqid);
+    try a.word(sid.seqid);
+    try a.fixed(&sid.other);
+    return (try c.run(server, conn)).status;
+}
+
+fn openAndRemove(c: *Comp, server: *Nfs4.Server, conn: *Connection) !struct { fh_buf: [Export.Fh.max_len]u8, fh_len: usize, sid: Nfs4.Server.Stateid, inode_slot: usize, fd: i32 } {
+    var a = try c.begin(server, 3);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.open));
+    try a.word(0); // seqid
+    try a.word(3); // READ | WRITE
+    try a.word(0); // deny none
+    try a.hyper(1);
+    try a.bytes("open-unlinked");
+    try a.word(1); // OPEN4_CREATE
+    try a.word(0); // UNCHECKED4
+    try modeAttrs(a, 0o600);
+    try a.word(0); // CLAIM_NULL
+    try a.bytes("f");
+    try a.word(@backingInt(Nfs4.Op.getfh));
+    var res = try c.run(server, conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .open, .ok);
+    const open_sid = try Nfs4.Server.readStateid(&res.r);
+    _ = try res.r.fixed(4 + 16); // change_info
+    _ = try res.r.word(); // rflags
+    const attr_words = try res.r.word();
+    for (0..attr_words) |_| _ = try res.r.word();
+    try std.testing.expectEqual(0, try res.r.word()); // OPEN_DELEGATE_NONE
+    try expectOp(&res.r, .getfh, .ok);
+    const raw_fh = try res.r.bytes();
+    var fh_buf: [Export.Fh.max_len]u8 = undefined;
+    @memcpy(fh_buf[0..raw_fh.len], raw_fh);
+
+    // Write through the handle
+    a = try c.begin(server, 2);
+    try a.word(@backingInt(Nfs4.Op.putfh));
+    try a.bytes(fh_buf[0..raw_fh.len]);
+    try a.word(@backingInt(Nfs4.Op.write));
+    try a.word(open_sid.seqid);
+    try a.fixed(&open_sid.other);
+    try a.hyper(0);
+    try a.word(2); // FILE_SYNC4
+    try a.bytes("hello");
+    res = try c.run(server, conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putfh, .ok);
+    try expectOp(&res.r, .write, .ok);
+
+    // Unlink "f" while still open
+    a = try c.begin(server, 2);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.remove));
+    try a.bytes("f");
+    res = try c.run(server, conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putrootfh, .ok);
+    try expectOp(&res.r, .remove, .ok);
+
+    const inode_slot = heldInodeSlot(server).?;
+    const fd = server.inodes[inode_slot].?.fd;
+    try std.testing.expect(fdAlive(fd));
+    return .{ .fh_buf = fh_buf, .fh_len = raw_fh.len, .sid = open_sid, .inode_slot = inode_slot, .fd = fd };
+}
+
+test "unlinked open file holds O_PATH descriptor: PUTFH, READ, GETATTR numlinks=0 and CLOSE succeed, then PUTFH is STALE (#23)" {
+    if (@import("builtin").os.tag != .linux) return;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const sid: [16]u8 = @splat(0x23);
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, sid, 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+
+    const st = try openAndRemove(&c, server, &conn);
+    const fh = st.fh_buf[0..st.fh_len];
+
+    // PUTFH, READ, GETATTR (numlinks = 0), CLOSE on the unlinked held handle
+    var a = try c.begin(server, 4);
+    try a.word(@backingInt(Nfs4.Op.putfh));
+    try a.bytes(fh);
+    try a.word(@backingInt(Nfs4.Op.read));
+    try a.word(st.sid.seqid);
+    try a.fixed(&st.sid.other);
+    try a.hyper(0);
+    try a.word(16);
+    try a.word(@backingInt(Nfs4.Op.getattr));
+    try a.word(2);
+    try a.word(0);
+    try a.word(@as(u32, 1) << (Nfs4.nfs4.Attr.numlinks - 32));
+    try a.word(@backingInt(Nfs4.Op.close));
+    try a.word(st.sid.seqid);
+    try a.word(st.sid.seqid);
+    try a.fixed(&st.sid.other);
+    var res = try c.run(server, &conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .putfh, .ok);
+    try expectOp(&res.r, .read, .ok);
+    try std.testing.expectEqual(1, try res.r.word()); // eof
+    try std.testing.expectEqualStrings("hello", try res.r.bytes());
+    try expectOp(&res.r, .getattr, .ok);
+    const nwords = try res.r.word();
+    for (0..nwords) |_| _ = try res.r.word();
+    const vals = try res.r.bytes();
+    try std.testing.expectEqual(4, vals.len);
+    try std.testing.expectEqual(0, std.mem.readInt(u32, vals[0..4], .big));
+    try expectOp(&res.r, .close, .ok);
+
+    try std.testing.expect(server.inodes[st.inode_slot] == null);
+    try std.testing.expect(!fdAlive(st.fd));
+
+    // After CLOSE, PUTFH answers STALE
+    a = try c.begin(server, 1);
+    try a.word(@backingInt(Nfs4.Op.putfh));
+    try a.bytes(fh);
+    res = try c.run(server, &conn);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.stale), res.status);
+}
+
+test "unlinked open file releases descriptor and returns PUTFH STALE when expired client is released (#23)" {
+    if (@import("builtin").os.tag != .linux) return;
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    const sid: [16]u8 = @splat(0x24);
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, sid, 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+
+    const st = try openAndRemove(&c, server, &conn);
+    const fh = st.fh_buf[0..st.fh_len];
+
+    // Lease runs out -> courtesy client keeps open, then a 65th EXCHANGE_ID releases it
+    server.clients[0].?.renewed = server.now() - server.limits.lease - 1;
+    try std.testing.expectEqual(0, server.expire());
+    try std.testing.expect(server.clients[0].?.courtesy);
+    try std.testing.expect(fdAlive(st.fd));
+
+    for (1..Nfs4.Server.max_clients) |i| testClient(server, i, i + 1, 0);
+    var ex: Xdr.Writer = .{ .buf = &c.args };
+    try ex.bytes("x");
+    try ex.word(1);
+    try ex.word(1);
+    try ex.word(@backingInt(Nfs4.Op.exchange_id));
+    try ex.fixed(&@as([8]u8, @splat(1)));
+    try ex.bytes("evictor");
+    for (0..3) |_| try ex.word(0);
+    var w: Xdr.Writer = .{ .buf = &c.out };
+    if (try server.compound(testCall(ex.written()), &w, &conn)) |t| t.file.close(io);
+    var r: Xdr.Reader = .{ .buf = w.written() };
+    try std.testing.expectEqual(0, try r.word());
+
+    try std.testing.expect(server.inodes[st.inode_slot] == null);
+    try std.testing.expect(!fdAlive(st.fd));
+
+    // Fresh session on record 0: PUTFH on the unlinked released handle answers STALE
+    testSession(server, @splat(0x25), 16);
+    const a = try c.begin(server, 1);
+    try a.word(@backingInt(Nfs4.Op.putfh));
+    try a.bytes(fh);
+    const res = try c.run(server, &conn);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.stale), res.status);
+}
+
+test "two opens of one inode share one descriptor and close it at the second CLOSE (#23)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "abc" });
+    const sid: [16]u8 = @splat(0x25);
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 1, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, sid, 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+
+    const o1 = try openAs(&c, server, &conn, "owner-1", "f", 1, null);
+    try std.testing.expectEqual(0, o1.status);
+    const slot = heldInodeSlot(server).?;
+    const fd = server.inodes[slot].?.fd;
+    try std.testing.expectEqual(1, server.inodes[slot].?.refs);
+    try std.testing.expect(fdAlive(fd));
+
+    const o2 = try openAs(&c, server, &conn, "owner-2", "f", 1, null);
+    try std.testing.expectEqual(0, o2.status);
+    try std.testing.expectEqual(slot, heldInodeSlot(server).?);
+    try std.testing.expectEqual(fd, server.inodes[slot].?.fd);
+    try std.testing.expectEqual(2, server.inodes[slot].?.refs);
+    try std.testing.expect(fdAlive(fd));
+
+    // First CLOSE drops refcount to 1 and keeps the shared descriptor alive
+    try std.testing.expectEqual(0, try closeOpen(&c, server, &conn, "f", o1.sid));
+    try std.testing.expectEqual(slot, heldInodeSlot(server).?);
+    try std.testing.expectEqual(1, server.inodes[slot].?.refs);
+    try std.testing.expect(fdAlive(fd));
+
+    // Second CLOSE frees the inode entry and closes the descriptor
+    try std.testing.expectEqual(0, try closeOpen(&c, server, &conn, "f", o2.sid));
+    try std.testing.expect(server.inodes[slot] == null);
+    try std.testing.expect(!fdAlive(fd));
 }
