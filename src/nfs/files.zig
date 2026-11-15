@@ -373,6 +373,36 @@ fn dataFailed(s: *Server, op: protocol.Op, fh: Export.Fh, err: anyerror) Status 
     return status;
 }
 
+fn split64(v: u64) [2]u32 {
+    const lo: u32 = @truncate(v);
+    const hi: u32 = @truncate(v >> 32);
+    return if (comptime builtin.cpu.arch.endian() == .little) .{ lo, hi } else .{ hi, lo };
+}
+
+/// Linux SYNC_FILE_RANGE_WRITE: start asynchronous writeback of dirty
+/// pages in [offset, offset + len) without waiting for completion (#30).
+pub fn startWriteback(fd: i32, offset: u64, len: u64) !void {
+    if (comptime builtin.os.tag != .linux) return;
+    if (len == 0) return;
+    if (offset > std.math.maxInt(i64) or len > std.math.maxInt(i64) - offset) return error.Invalid;
+    const linux = std.os.linux;
+    const sync_file_range_write: u32 = 2; // SYNC_FILE_RANGE_WRITE
+    const rc: usize = if (comptime builtin.cpu.arch.isArm()) blk: {
+        // ARM32 EABI (syscall 341): sys_arm_sync_file_range(fd, flags, off, len)
+        // puts flags before off/len so both 64-bit args stay in aligned pairs.
+        const off = split64(offset);
+        const n = split64(len);
+        break :blk linux.syscall6(.sync_file_range, @as(u32, @bitCast(fd)), sync_file_range_write, off[0], off[1], n[0], n[1]);
+    } else if (comptime @sizeOf(usize) == 8)
+        // 64-bit Linux: sync_file_range(fd, off, len, flags)
+        linux.syscall4(.sync_file_range, @as(u32, @bitCast(fd)), offset, len, sync_file_range_write)
+    else
+        @compileError("unsupported 32-bit Linux target for sync_file_range");
+    const e = linux.errno(rc);
+    if (e == .NOSYS or e == .OPNOTSUPP) return error.Unsupported;
+    try Export.check(e);
+}
+
 /// WRITE (§18.32): the bytes a client sends land in the file the stateid
 /// opened for write. Every client writes this way; vcopy also uses it as the
 /// baseline that moves data through the client, against COPY, which does
@@ -408,7 +438,13 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     var file = s.export_dir.openWrite(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
     defer file.close(s.io);
     file.writePositionalAll(s.io, data, offset) catch |err| return result(w, .write, dataFailed(s, .write, fh, err));
-    if (stable != 0) file.sync(s.io) catch |err| return result(w, .write, dataFailed(s, .write, fh, err));
+    if (stable != 0)
+        file.sync(s.io) catch |err| return result(w, .write, dataFailed(s, .write, fh, err))
+    else
+        startWriteback(file.handle, offset, data.len) catch |err| switch (err) {
+            error.Unsupported => {},
+            else => return result(w, .write, dataFailed(s, .write, fh, err)),
+        };
     _ = try result(w, .write, .ok);
     try w.word(@intCast(data.len)); // count written
     try w.word(if (stable != 0) 2 else 0); // committed: FILE_SYNC4 or UNSTABLE4
