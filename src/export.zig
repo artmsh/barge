@@ -453,15 +453,16 @@ pub fn parent(e: *const Export, fh: Fh) !?Fh {
     return p;
 }
 
-/// PUTFH's check: the inode the handle names, if it still has a name.
-/// An inode that is still open somewhere, as a delegated file is in
-/// barge, outlives its last name, and open_by_handle_at still finds it;
-/// a link count of 0 is NFS4ERR_STALE as surely as ESTALE is.
-pub fn find(e: *const Export, fh: *Fh) !Stat {
+/// PUTFH's check: the inode the handle names, if it still has a name or
+/// is kept open/delegated by barge (#23). On Linux an unlinked inode
+/// with a held descriptor outlives its last name, and open_by_handle_at
+/// still finds it; otherwise a link count of 0 is NFS4ERR_STALE as
+/// surely as ESTALE is.
+pub fn find(e: *const Export, fh: *Fh, keep_unlinked: bool) !Stat {
     const fd = try e.resolve(fh, .look);
     defer close(fd);
     const st = try statAt(fd, "");
-    if (st.nlink == 0) return error.Unlinked;
+    if (st.nlink == 0 and !keep_unlinked) return error.Unlinked;
     e.describe(fh, fd, st.ino);
     return st;
 }

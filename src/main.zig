@@ -101,6 +101,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     else
         log("clients: {f}; other hosts are disconnected at accept", .{&allow});
     log("barge: NFSv4.1 and 4.2 on {f}, exporting \"{s}\" {s}, granting up to {d}-byte requests and replies, {d} slots, {d} workers per connection, {d} shared buffers, {d} s lease, read delegations {s}", .{ addr, export_path, if (writable) "read-write" else "read-only", limits.max_request, limits.slots, workers, pool.slots.len, limits.lease, if (Nfs4.delegations and delegations_enabled) "on" else "off" });
+    ensureNofile();
     if (server.reclaimers == 0)
         log("no client from the last instance to wait for: no grace period", .{})
     else
@@ -121,6 +122,44 @@ pub fn main(init: std.process.Init.Minimal) !void {
             stream.close(io);
         };
     }
+}
+
+/// Check `RLIMIT_NOFILE`, raise the soft limit to the hard limit if it is
+/// lower than the open and delegation tables need, and log the limit
+/// next to the table sizes (#23).
+fn ensureNofile() void {
+    const need: std.posix.rlim_t = Nfs4.Server.max_opens + Nfs4.Server.max_delegs + 64;
+    var lim = std.posix.getrlimit(.NOFILE) catch |err| {
+        log("tables: {d} clients, {d} opens, {d} delegations, {d} locks, RLIMIT_NOFILE unavailable ({t})", .{ Nfs4.Server.max_clients, Nfs4.Server.max_opens, Nfs4.Server.max_delegs, Nfs4.Server.max_locks, err });
+        return;
+    };
+    if (lim.cur < need and lim.max > lim.cur) {
+        std.posix.setrlimit(.NOFILE, .{ .cur = lim.max, .max = lim.max }) catch |err| {
+            // macOS reports RLIM_INFINITY for the hard limit and rejects setting it literally (EINVAL)
+            if (err == error.LimitTooBig) {
+                std.posix.setrlimit(.NOFILE, .{ .cur = @min(lim.max, 10240), .max = lim.max }) catch {};
+            }
+        };
+        lim = std.posix.getrlimit(.NOFILE) catch lim;
+    }
+    var cur_buf: [24]u8 = undefined;
+    var max_buf: [24]u8 = undefined;
+    log("tables: {d} clients, {d} opens, {d} delegations, {d} locks, RLIMIT_NOFILE {s}/{s}", .{
+        Nfs4.Server.max_clients,
+        Nfs4.Server.max_opens,
+        Nfs4.Server.max_delegs,
+        Nfs4.Server.max_locks,
+        formatLimit(&cur_buf, lim.cur),
+        formatLimit(&max_buf, lim.max),
+    });
+    if (lim.cur < need) {
+        log("warning: RLIMIT_NOFILE soft limit {s} is below {d} descriptors needed by tables and sockets", .{ formatLimit(&cur_buf, lim.cur), need });
+    }
+}
+
+fn formatLimit(buf: []u8, value: std.posix.rlim_t) []const u8 {
+    if (value == std.posix.system.RLIM.INFINITY) return "unlimited";
+    return std.fmt.bufPrint(buf, "{d}", .{value}) catch "?";
 }
 
 test {

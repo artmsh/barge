@@ -96,6 +96,7 @@ This file describes `main` at `aa915ce`. From `fc32cfe` on, main goes beyond the
 
   Part 7 released a client at the first expiry. With a 3 s lease, a paused reader recovered only by reopening its file. Courtesy follows RFC 8881 §8.4.3. (P7 → ex7-1)
 - … unmount promptly. A second OPEN of a file by the same owner upgrades the existing open (§9.9), so one CLOSE ends it. When each OPEN made a new open, the Linux client forgot one after a restart, and its unmount retried DESTROY_CLIENTID ten times over 10.46 s; now it takes 0.19 s. DESTROY_CLIENTID answers CLIENTID_BUSY while the client still has a session, opens or delegations, as §18.50.3 requires. (P11 `325fa94`)
+- … keep using and closing a file removed while open, without PUTFH answering STALE. Each open file holds one reference-counted descriptor (`O_PATH` on Linux) shared across opens of the same inode until the last CLOSE, client release or grace purge; PUTFH accepts link count 0 while an open or delegation holds that handle, so READ, WRITE, GETATTR (`numlinks` 0), OPEN_DOWNGRADE, LOCKU, DELEGRETURN and CLOSE succeed until the last close or return. At start-up, barge raises a soft `RLIMIT_NOFILE` below the table budget toward the hard limit and logs `RLIMIT_NOFILE` beside the table sizes. (#23)
 
 ## Surviving a restart
 
@@ -245,7 +246,6 @@ This file describes `main` at `aa915ce`. From `fc32cfe` on, main goes beyond the
 | Locks right after a restart | A new LOCK gets GRACE until the grace period ends: at the last recorded client's RECLAIM_COMPLETE, or one lease after start if a recorded client stays away. OPEN is allowed earlier. nfsd does the same for LOCK and also refuses OPEN, and RFC 8881 §8.4.2.1 allows it. Linux retries with backoff up to 15 s and macOS every 2 s, so the lock call waits rather than fails |
 | A Mac that reconnects | Gets no back channel on the new connection, so no further delegations until it makes a new session, and a recall for it is revoked on the spot. Telling it (CB_PATH_DOWN) would start a full recovery |
 | A revoked delegation | Is not announced (no RECALLABLE_STATE_REVOKED in SEQUENCE), so the client keeps reading its cached copy until it next returns the delegation. Linux would check with TEST_STATEID; macOS would start a full recovery (#18) |
-| A Mac that removes a file it still has open | barge frees the inode, and PUTFH answers STALE to the CLOSE that follows, which the Mac retries forever. Seen with `xattr -w` on a mount without `namedattr`, where the Mac's AppleDouble `._` file is removed while open (#23) |
 | Reflink on the NAS | The export is ext4, so CLONE is NOTSUPP and every `cp` spends one refused CLONE before COPY |
 | READ_PLUS | Checked on the wire only; no kernel client has used it yet |
 | Older and secured clients | No NFSv4.0 (MINOR_VERS_MISMATCH), no Kerberos; without SQUASH, owners must be numeric (`user@domain` gets BADOWNER) |

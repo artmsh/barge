@@ -243,9 +243,15 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
                     return result(w, op, .stale);
                 },
             };
-            // an inode that is gone, or has no name left, is dead:
+            // an inode that is gone, or has no name left unless barge
+            // holds an open or delegation on it (#23), is dead:
             // NFS4ERR_STALE, and the client looks the name up again
-            _ = s.export_dir.find(&fh) catch |err| {
+            const held = blk: {
+                s.hold();
+                defer s.release();
+                break :blk s.holdsHandle(fh);
+            };
+            _ = s.export_dir.find(&fh, held) catch |err| {
                 log("  PUTFH {x} -> stale ({t})", .{ fh.wire()[0 .. fh.len - Export.Fh.tag_len], err });
                 return result(w, op, .stale);
             };

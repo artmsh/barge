@@ -57,6 +57,7 @@ pub fn dropOpens(s: *Server, clientid: u64) u32 {
     var n: u32 = 0;
     for (&s.opens) |*o| {
         if (o.*) |held| if (held.clientid == clientid) {
+            s.dropInode(held.inode);
             o.* = null;
             n += 1;
         };
