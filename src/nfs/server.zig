@@ -94,12 +94,12 @@ pub const Client = struct {
     /// comes, an OPEN or LOCK finds a table full, or `courtesyLimit`
     /// passes (§8.4.3). (Part 7, exercise 1)
     courtesy: bool = false,
-    /// SEQUENCE may tell this client that its backchannel is down
-    /// (SEQ4_STATUS_CB_PATH_DOWN), so that it binds a new connection with
-    /// BIND_CONN_TO_SESSION. False for a client that says it is apple.com:
-    /// macOS has no BIND_CONN_TO_SESSION, and its nfs41_sequence_get turns
-    /// that flag into NFSERR_SEQSTATUSERR and a full state recovery.
-    cb_path_down: bool = true,
+    /// SEQUENCE may tell this client status flags such as CB_PATH_DOWN
+    /// or RECALLABLE_STATE_REVOKED. False for a client that says it is
+    /// apple.com: macOS has no BIND_CONN_TO_SESSION, and its
+    /// nfs41_sequence_get turns unexpected flags into NFSERR_SEQSTATUSERR
+    /// and a full state recovery.
+    seq_flags: bool = true,
 
     pub fn ownedBy(c: *const Client, owner: []const u8) bool {
         return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
@@ -204,9 +204,16 @@ pub const Deleg = struct {
     fh: Export.Fh,
     gen: u32,
     clientid: u64,
-    file: Io.File,
-    state: enum { held, breaking, recalled } = .held,
+    file: ?Io.File = null,
+    state: enum { held, breaking, recalled, revoked } = .held,
     since: i64 = 0,
+    revoked_at: i64 = 0,
+    /// Session slot and sequence id of the OPEN that granted this
+    /// delegation, so a rejected CB_RECALL knows whether the OPEN reply
+    /// had already been received (RFC 8881 §2.10.6.1).
+    open_slot: ?u32 = null,
+    open_seq: u32 = 0,
+    recall_rejected: bool = false,
     /// The inotify watch on the file's inode, shared with every other
     /// delegation on the same inode, and the inode's change time when
     /// the delegation was granted.
@@ -328,6 +335,7 @@ pub const readStateid = opens_ops.readStateid;
 pub const stateidOf = opens_ops.stateidOf;
 pub const writeStateid = opens_ops.writeStateid;
 pub const writeDelegStateid = opens_ops.writeDelegStateid;
+pub const findDeleg = opens_ops.findDeleg;
 pub const lookupDeleg = opens_ops.lookupDeleg;
 pub const lookupOpen = opens_ops.lookupOpen;
 pub const checkSeqid = opens_ops.checkSeqid;
@@ -350,6 +358,7 @@ pub const lease = delegations_ops.lease;
 pub const watchInode = delegations_ops.watchInode;
 pub const inodeOf = delegations_ops.inodeOf;
 pub const freeDeleg = delegations_ops.freeDeleg;
+pub const revokeDeleg = delegations_ops.revokeDeleg;
 pub const dropDelegs = delegations_ops.dropDelegs;
 pub const delegreturn = delegations_ops.delegreturn;
 pub const millis = delegations_ops.millis;

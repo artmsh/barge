@@ -85,10 +85,11 @@ pub fn releaseClient(s: *Server, i: usize, why: []const u8, idle: i64) void {
 }
 
 /// §8.3, §18.46.3: a successful SEQUENCE renews the lease. A courtesy
-/// client had nothing revoked, so §8.3's "the server MAY renew the
-/// lease" is taken: it is a client that was only quiet, and it leaves
-/// the courtesy state with its opens, delegations, session and slots
-/// intact.
+/// client was only quiet, so §8.3's "the server MAY renew the lease"
+/// is taken and the remaining courtesy state stays intact; any
+/// delegation revoked while it was quiet stays parked as `.revoked`
+/// and is announced on SEQUENCE (unless `seq_flags` is false) until
+/// DELEGRETURN or FREE_STATEID frees it.
 pub fn renew(s: *Server, c: *Client) void {
     const t = s.now();
     if (c.courtesy) {
@@ -141,7 +142,7 @@ pub fn expire(s: *Server) u32 {
 /// weekend.
 pub fn courtesyLimit(s: *Server, clientid: u64) i64 {
     const holds = s.countOpens(clientid) > 0 or for (&s.delegs) |*d| {
-        if (d.*) |*held| if (held.clientid == clientid) break true;
+        if (d.*) |*held| if (held.clientid == clientid and held.state != .revoked) break true;
     } else false;
     return if (holds) std.math.maxInt(i64) else @as(i64, courtesy_leases) * s.limits.lease;
 }
@@ -291,8 +292,8 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
         if (client.recorded) log("    the last instance recorded this owner: it may reclaim", .{});
         log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
     }
-    client.cb_path_down = !std.mem.eql(u8, domain, "apple.com");
-    if (!client.cb_path_down) log("    apple.com: a lost backchannel is not announced to it", .{});
+    client.seq_flags = !std.mem.eql(u8, domain, "apple.com");
+    if (!client.seq_flags) log("    apple.com: CB_PATH_DOWN and RECALLABLE_STATE_REVOKED are not announced to it", .{});
     const clientid = client.clientid;
 
     _ = try result(w, .exchange_id, .ok);
@@ -411,14 +412,24 @@ pub fn sessionFlags(asked: u32) u32 {
 /// the client's global RECLAIM_COMPLETE after a restart. CB_PATH_DOWN
 /// while a session that asked for a backchannel has none, because its
 /// connection closed: the client then binds a new one with
-/// BIND_CONN_TO_SESSION (Linux, nfs41_handle_cb_path_down). Never to a
-/// client that cannot (`cb_path_down`).
-pub fn statusFlags(client: *const Client) u32 {
+/// BIND_CONN_TO_SESSION (Linux, nfs41_handle_cb_path_down).
+/// RECALLABLE_STATE_REVOKED (0x40) while the client has a parked
+/// `.revoked` delegation awaiting FREE_STATEID or DELEGRETURN. Both
+/// `CB_PATH_DOWN` and `0x40` are suppressed when `seq_flags` is false
+/// (`apple.com`).
+pub fn statusFlags(s: *const Server, client: *const Client) u32 {
     var flags: u32 = 0;
     if (client.recorded and !client.reclaimed) flags |= nfs4.seq4_status_restart_reclaim_needed;
+    if (!client.seq_flags) return flags;
     if (client.session) |*session| {
         const asked = session.csr_flags & create_session_flag_conn_back_chan != 0;
-        if (asked and session.back.conn == null and client.cb_path_down) flags |= nfs4.seq4_status_cb_path_down;
+        if (asked and session.back.conn == null) flags |= nfs4.seq4_status_cb_path_down;
+    }
+    for (&s.delegs) |*entry| {
+        if (entry.*) |d| if (d.clientid == client.clientid and d.state == .revoked) {
+            flags |= nfs4.seq4_status_recallable_state_revoked;
+            break;
+        };
     }
     return flags;
 }
@@ -551,7 +562,9 @@ pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, p
     try w.word(slotid);
     try w.word(granted.maxrequests - 1);
     try w.word(granted.maxrequests - 1);
-    try w.word(statusFlags(client));
+    const flags = statusFlags(s, client);
+    try w.word(flags);
+    if (flags != 0) log("    status flags 0x{x}", .{flags});
     seq.seq_end = w.pos;
     return .ok;
 }

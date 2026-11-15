@@ -53,7 +53,7 @@ pub fn shareConflict(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid
     }
     for (&s.delegs) |*entry| {
         const d = entry.* orelse continue;
-        if (d.fh.eql(&fh) and d.clientid != clientid and deny & deny_read != 0) return true;
+        if (d.state != .revoked and d.fh.eql(&fh) and d.clientid != clientid and deny & deny_read != 0) return true;
     }
     return false;
 }
@@ -90,15 +90,29 @@ pub fn writeDelegStateid(s: *Server, w: *Xdr.Writer, i: usize) !void {
 }
 
 /// The same four checks for a delegation's stateid.
-pub fn lookupDeleg(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?usize {
+pub const DelegMatch = union(enum) {
+    none,
+    active: usize,
+    revoked: usize,
+};
+
+pub fn findDeleg(s: *const Server, sid: Stateid, fh: ?Export.Fh, clientid: u64) DelegMatch {
     const boot = std.mem.readInt(u32, sid.other[0..4], .big);
     const slot = std.mem.readInt(u32, sid.other[4..8], .big);
     const gen = std.mem.readInt(u32, sid.other[8..12], .big);
-    if (boot != @as(u32, @truncate(s.boot)) or slot < max_opens or slot >= max_opens + max_delegs) return null;
-    const d = s.delegs[slot - max_opens] orelse return null;
-    if (d.gen != gen or !d.fh.eql(&fh)) return null;
-    if (d.clientid != clientid) return null;
-    return slot - max_opens;
+    if (boot != @as(u32, @truncate(s.boot)) or slot < max_opens or slot >= max_opens + max_delegs) return .none;
+    const i = slot - max_opens;
+    const d = s.delegs[i] orelse return .none;
+    if (d.gen != gen or d.clientid != clientid) return .none;
+    if (fh) |f| if (!d.fh.eql(&f)) return .none;
+    return if (d.state == .revoked) .{ .revoked = i } else .{ .active = i };
+}
+
+pub fn lookupDeleg(s: *const Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?usize {
+    return switch (findDeleg(s, sid, fh, clientid)) {
+        .active => |i| i,
+        .revoked, .none => null,
+    };
 }
 
 /// §8.2.4's four checks on a stateid that is not special: the index
@@ -256,9 +270,16 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         2, 5 => blk: { // CLAIM_DELEGATE_CUR, CLAIM_DELEG_CUR_FH: an open made under a delegation being returned
             const sid = try readStateid(r);
             const fh = if (claim == 2) s.export_dir.child(start, try r.bytes()) catch return result(w, .open, .noent) else start;
-            if (s.lookupDeleg(sid, fh, seq.clientid) == null) {
-                log("  OPEN claim {d} \"{s}\" with a delegation that is not this client's -> bad_stateid", .{ claim, fh.label() });
-                return result(w, .open, .bad_stateid);
+            switch (s.findDeleg(sid, fh, seq.clientid)) {
+                .active => {},
+                .revoked => {
+                    log("  OPEN claim {d} \"{s}\" with a revoked delegation -> deleg_revoked", .{ claim, fh.label() });
+                    return result(w, .open, .deleg_revoked);
+                },
+                .none => {
+                    log("  OPEN claim {d} \"{s}\" with a delegation that is not this client's -> bad_stateid", .{ claim, fh.label() });
+                    return result(w, .open, .bad_stateid);
+                },
             }
             break :blk fh;
         },
@@ -429,7 +450,7 @@ pub fn holdsHandle(s: *const Server, fh: Export.Fh) bool {
         if (entry) |in| if (in.fh.eql(&base)) return true;
     }
     for (s.delegs) |entry| {
-        if (entry) |d| if (s.export_dir.baseOf(d.fh).eql(&base)) return true;
+        if (entry) |d| if (d.state != .revoked and s.export_dir.baseOf(d.fh).eql(&base)) return true;
     }
     return false;
 }

@@ -121,16 +121,23 @@ pub fn grant(s: *Server, fh: Export.Fh, want: u32, seq: *Sequenced) ?usize {
         else => return null, // WANT_NO_DELEG, WANT_WRITE_DELEG, WANT_CANCEL
     }
     const client = s.findClient(seq.clientid) orelse return null;
-    const back = &(client.session orelse return null).back;
+    const session = &(client.session orelse return null);
+    const back = &session.back;
     if (back.conn == null) return null;
+    const open_seq = if (seq.slot) |slot| if (slot < session.slots.len) session.slots[slot].seq else 0 else 0;
     var free: ?usize = null;
     for (&s.delegs, 0..) |*entry, i| {
         const d = &(entry.* orelse {
             if (free == null) free = i;
             continue;
         });
+        if (d.state == .revoked) continue;
         if (d.fh.eql(&fh)) {
-            if (d.clientid == seq.clientid and d.state == .held) return i;
+            if (d.clientid == seq.clientid and d.state == .held) {
+                d.open_slot = seq.slot;
+                d.open_seq = open_seq;
+                return i;
+            }
             if (d.state != .held) return null; // a recall is under way; no new delegations until it is done
         }
     }
@@ -150,7 +157,7 @@ pub fn grant(s: *Server, fh: Export.Fh, want: u32, seq: *Sequenced) ?usize {
         file.close(s.io);
         return null;
     }
-    s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .watch = watch.?, .ctime = inode.?.ctime };
+    s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .open_slot = seq.slot, .open_seq = open_seq, .watch = watch.?, .ctime = inode.?.ctime };
     s.next_gen += 1;
     log("  OPEN \"{s}\": read delegation {d} for clientid {x}", .{ fh.label(), i, seq.clientid });
     return i;
@@ -186,17 +193,50 @@ pub fn inodeOf(file: Io.File) ?struct { ino: u64, ctime: Export.Stat.Time } {
     return .{ .ino = st.ino, .ctime = st.ctime };
 }
 
+fn releaseFile(s: *Server, i: usize) void {
+    const d = &(s.delegs[i] orelse return);
+    if (d.file) |file| {
+        file.close(s.io);
+        d.file = null;
+    }
+    const watch = d.watch;
+    d.watch = -1;
+    if (!delegations or watch < 0) return;
+    // closing the descriptor does not remove the watch, and another
+    // live delegation on the same inode may still need it
+    for (&s.delegs) |*entry| if (entry.*) |other| if (other.state != .revoked and other.watch == watch) return;
+    _ = std.os.linux.inotify_rm_watch(s.notify, watch);
+}
+
 /// Give up delegation `i`: closing the descriptor ends the lease, and
 /// the writer the kernel was holding up goes ahead.
 pub fn freeDeleg(s: *Server, i: usize) void {
-    const d = s.delegs[i].?;
-    d.file.close(s.io);
+    releaseFile(s, i);
     s.delegs[i] = null;
-    if (!delegations or d.watch < 0) return;
-    // closing the descriptor does not remove the watch, and another
-    // delegation on the same inode may still need it
-    for (&s.delegs) |*entry| if (entry.*) |other| if (other.watch == d.watch) return;
-    _ = std.os.linux.inotify_rm_watch(s.notify, d.watch);
+}
+
+fn slotRetired(c: *const Server.Client, d: *const Deleg) bool {
+    const slot_id = d.open_slot orelse return false;
+    const session = &(c.session orelse return true);
+    if (slot_id >= session.slots.len) return true;
+    return session.slots[slot_id].seq != d.open_seq;
+}
+
+/// Revoke delegation `i`: release its kernel lease and inotify watch,
+/// and park the record as `.revoked` unless its CB_RECALL was already
+/// rejected after the granting OPEN's session slot moved on.
+pub fn revokeDeleg(s: *Server, i: usize) void {
+    const d = &(s.delegs[i] orelse return);
+    if (d.recall_rejected) {
+        log("  delegation {d} on \"{s}\" freed on revocation: CB_RECALL was rejected after its OPEN slot retired", .{ i, d.fh.label() });
+        s.freeDeleg(i);
+        return;
+    }
+    releaseFile(s, i);
+    d.state = .revoked;
+    d.revoked_at = s.millis();
+    if (d.since == 0) d.since = d.revoked_at;
+    if (d.why.len == 0) d.why = "it was revoked";
 }
 
 /// A client that is gone takes its delegations with it (§10.2).
@@ -212,13 +252,17 @@ pub fn dropDelegs(s: *Server, clientid: u64, why: []const u8) void {
 pub fn delegreturn(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
     const fh = current orelse return result(w, .delegreturn, .nofilehandle);
     const sid = resolve(try readStateid(r), seq) orelse return result(w, .delegreturn, .bad_stateid);
-    const i = s.lookupDeleg(sid, fh, seq.clientid) orelse {
-        log("  DELEGRETURN \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
-        return result(w, .delegreturn, .bad_stateid);
+    const i = switch (s.findDeleg(sid, fh, seq.clientid)) {
+        .active, .revoked => |i| i,
+        .none => {
+            log("  DELEGRETURN \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
+            return result(w, .delegreturn, .bad_stateid);
+        },
     };
     const d = s.delegs[i].?;
     switch (d.state) {
         .held => log("  DELEGRETURN \"{s}\" delegation {d}, not recalled", .{ fh.label(), i }),
+        .revoked => log("  DELEGRETURN \"{s}\" revoked delegation {d}, {d} ms after {s}", .{ fh.label(), i, s.millis() - d.since, d.why }),
         else => log("  DELEGRETURN \"{s}\" delegation {d}, {d} ms after {s}", .{ fh.label(), i, s.millis() - d.since, d.why }),
     }
     s.freeDeleg(i);
@@ -235,7 +279,8 @@ pub fn millis(s: *Server) i64 {
 pub fn leaseBroken(s: *Server, fd: i32) void {
     for (&s.delegs, 0..) |*entry, i| {
         const d = &(entry.* orelse continue);
-        if (d.file.handle != fd or d.state != .held) continue;
+        const file = d.file orelse continue;
+        if (file.handle != fd or d.state != .held) continue;
         d.state = .breaking;
         d.since = s.millis();
         d.why = "the kernel broke the lease";
@@ -328,7 +373,7 @@ pub fn encodeRecall(s: *Server, session: *Session, d: *Deleg, i: usize, w: *Xdr.
 pub fn sendRecalls(s: *Server, clientid: u64) void {
     const client = s.findClient(clientid);
     const session = if (client) |c| (if (c.session) |*session| session else null) else null;
-    const rebinds = if (client) |c| Server.statusFlags(c) & protocol.nfs4.seq4_status_cb_path_down != 0 else false;
+    const rebinds = if (client) |c| s.statusFlags(c) & protocol.nfs4.seq4_status_cb_path_down != 0 else false;
     for (&s.delegs, 0..) |*entry, i| {
         const d = &(entry.* orelse continue);
         if (d.clientid != clientid or d.state != .breaking) continue;
@@ -338,15 +383,21 @@ pub fn sendRecalls(s: *Server, clientid: u64) void {
             return;
         }
         if (back == null or back.?.conn == null) {
-            log("  delegation {d} revoked: clientid {x} has no backchannel", .{ i, clientid });
-            s.freeDeleg(i);
+            log("  delegation {d} on \"{s}\" revoked: clientid {x} has no backchannel", .{ i, d.fh.label(), clientid });
+            s.revokeDeleg(i);
             continue;
         }
         if (back.?.busy) return; // the reply to the last callback sends the next one
         if (back.?.not_before != 0) return; // recallsDue sends it
         s.callRecall(session.?, d, i) catch |err| {
-            log("  CB_RECALL for delegation {d} not sent ({t}); revoked", .{ i, err });
-            s.freeDeleg(i);
+            s.loseBackchannel(session.?);
+            const tells_down = s.statusFlags(client.?) & protocol.nfs4.seq4_status_cb_path_down != 0;
+            if (tells_down) {
+                log("  CB_RECALL for delegation {d} not sent ({t}); clientid {x} notified CB_PATH_DOWN", .{ i, err, clientid });
+                return;
+            }
+            log("  CB_RECALL for delegation {d} on \"{s}\" not sent ({t}); revoked", .{ i, d.fh.label(), err });
+            s.revokeDeleg(i);
             continue;
         };
         return;
@@ -362,6 +413,7 @@ pub fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
     const xid = r.word() catch 0;
     _ = r.word() catch 0; // REPLY
     var heard = false;
+    var rejected = false;
     var unmoved = false;
     var delay = false;
     if (r.word() catch 1 != @backingInt(Rpc.ReplyStat.accepted)) {
@@ -375,8 +427,10 @@ pub fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
         const status = if (accept == 0) r.word() catch 0 else 0;
         log("callback reply xid {x}: accept_stat {d}, CB_COMPOUND status {d}", .{ xid, accept, status });
         // NFS4ERR_BADHANDLE: the client holds no delegation on that handle
-        // any more (nfs4_callback_recall); 0 means DELEGRETURN is coming,
-        // so keep the unlinked delegation live until DELEGRETURN or revocation (#23).
+        // any more (nfs4_callback_recall); BAD_STATEID: it holds no delegation
+        // on that stateid any more; 0 means DELEGRETURN is coming, so keep
+        // the unlinked delegation live until DELEGRETURN or revocation (#23).
+        rejected = accept == 0 and (status == @backingInt(Status.badhandle) or status == @backingInt(Status.bad_stateid));
         heard = accept == 0 and status == @backingInt(Status.badhandle);
         if (accept == 0) {
             _ = r.bytes() catch ""; // tag
@@ -408,6 +462,15 @@ pub fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
                 s.recallLater(back, back.backoff);
             }
         } else back.backoff = 0;
+        if (rejected) {
+            if (back.pending) |pi| {
+                if (s.delegs[pi]) |*d| {
+                    if (d.gen == back.pending_gen and d.state == .recalled and slotRetired(c, d)) {
+                        d.recall_rejected = true;
+                    }
+                }
+            }
+        }
         back.pending = null;
         if (heard) s.releaseNameless(c.clientid);
         s.sendRecalls(c.clientid);
@@ -421,7 +484,8 @@ pub fn releaseNameless(s: *Server, clientid: u64) void {
     for (&s.delegs, 0..) |*entry, i| {
         const d = entry.* orelse continue;
         if (d.clientid != clientid or d.state != .recalled) continue;
-        const st = Export.statAt(d.file.handle, "") catch continue;
+        const file = d.file orelse continue;
+        const st = Export.statAt(file.handle, "") catch continue;
         if (st.nlink != 0) continue;
         log("  delegation {d} on \"{s}\" released, {d} ms after {s}: the inode has no name left, so the client cannot return it", .{ i, d.fh.label(), s.millis() - d.since, d.why });
         s.freeDeleg(i);
@@ -432,23 +496,39 @@ pub fn releaseNameless(s: *Server, clientid: u64) void {
 /// signal never arrived (the real-time queue has a limit) is recalled
 /// now, and so is a file whose change time moved without an inotify
 /// event (the event queue has a limit too); a recall unanswered for a
-/// whole lease is revoked (§10.4.5). Called under the lock.
+/// whole lease is revoked (§10.4.5), parked as `.revoked` until
+/// DELEGRETURN/FREE_STATEID or `courtesy_leases` leases (kept past
+/// `courtesy_leases` for `apple.com` until DELEGRETURN or client
+/// release). Called under the lock.
 pub fn sweepDelegs(s: *Server) void {
-    const linux = std.os.linux;
     const t = s.millis();
     for (&s.delegs, 0..) |*entry, i| {
         const d = entry.* orelse continue;
         if (d.state == .held) {
-            // F_GETLEASE answers F_UNLCK for a lease that is being broken
-            if (linux.fcntl(d.file.handle, linux.F.GETLEASE, 0) == linux.F.UNLCK) {
-                s.leaseBroken(d.file.handle);
-            } else if (inodeOf(d.file)) |current| {
-                if (current.ctime.sec != d.ctime.sec or current.ctime.nsec != d.ctime.nsec) s.fileChanged(d.watch, "changed, seen by the sweep");
+            if (delegations) {
+                const linux = std.os.linux;
+                const file = d.file orelse continue;
+                // F_GETLEASE answers F_UNLCK for a lease that is being broken
+                if (linux.fcntl(file.handle, linux.F.GETLEASE, 0) == linux.F.UNLCK) {
+                    s.leaseBroken(file.handle);
+                } else if (inodeOf(file)) |current| {
+                    if (current.ctime.sec != d.ctime.sec or current.ctime.nsec != d.ctime.nsec) s.fileChanged(d.watch, "changed, seen by the sweep");
+                }
+            }
+            continue;
+        }
+        if (d.state == .revoked) {
+            const client = s.findClient(d.clientid);
+            if (client == null or client.?.seq_flags) {
+                if (t - d.revoked_at > @as(i64, Server.courtesy_leases) * s.limits.lease * 1000) {
+                    log("  revoked delegation {d} on \"{s}\" dropped after {d} leases", .{ i, d.fh.label(), Server.courtesy_leases });
+                    s.freeDeleg(i);
+                }
             }
             continue;
         }
         if (t - d.since <= @as(i64, s.limits.lease) * 1000) continue;
         log("  delegation {d} on \"{s}\" revoked: recalled {d} ms ago and not returned", .{ i, d.fh.label(), t - d.since });
-        s.freeDeleg(i);
+        s.revokeDeleg(i);
     }
 }
