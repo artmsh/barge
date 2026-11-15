@@ -3015,3 +3015,121 @@ test "two opens of one inode share one descriptor and close it at the second CLO
     try std.testing.expect(server.inodes[slot] == null);
     try std.testing.expect(!fdAlive(fd));
 }
+
+test "startWriteback invokes Linux sync_file_range with SYNC_FILE_RANGE_WRITE without error (#30)" {
+    const io = std.testing.io;
+    const files = @import("nfs/files.zig");
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    var file = try tmp.dir.createFile(io, "w", .{ .read = true });
+    defer file.close(io);
+    try file.writePositionalAll(io, "hello world", 0);
+
+    try files.startWriteback(file.handle, 0, 11);
+    try files.startWriteback(file.handle, 0, 0);
+    // Offset past 4 GiB exercises both 32-bit halves on ARM32 EABI (syscall 341).
+    try files.startWriteback(file.handle, @as(u64, 1) << 32, 4096);
+    if (@import("builtin").os.tag == .linux) {
+        try std.testing.expectError(error.Invalid, files.startWriteback(file.handle, @as(u64, std.math.maxInt(i64)) + 1, 1));
+        try std.testing.expectError(error.Invalid, files.startWriteback(file.handle, std.math.maxInt(i64), 1));
+    }
+}
+
+test "UNSTABLE WRITE starts writeback without blocking on fsync and keeps COMMIT and verifier rotation intact (#30)" {
+    const Hooks = struct {
+        var sync_calls: usize = 0;
+        var sync_err: ?Io.File.SyncError = null;
+        fn sync(userdata: ?*anyopaque, file: Io.File) Io.File.SyncError!void {
+            sync_calls += 1;
+            if (sync_err) |e| return e;
+            return std.testing.io.vtable.fileSync(userdata, file);
+        }
+    };
+    const Write = struct {
+        fn at(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, sid: Nfs4.Server.Stateid, offset: u64, stable: u32, data: []const u8) !struct { status: Nfs4.Status, count: u32, committed: u32, verf: [8]u8 } {
+            var a = try c.begin(srv, 3);
+            try lookupPath(a, &.{name});
+            try a.word(@backingInt(Nfs4.Op.write));
+            try a.word(sid.seqid);
+            try a.fixed(&sid.other);
+            try a.hyper(offset);
+            try a.word(stable);
+            try a.bytes(data);
+            var res = try c.run(srv, conn);
+            try expectOp(&res.r, .putrootfh, .ok);
+            try expectOp(&res.r, .lookup, .ok);
+            _ = try res.r.word();
+            const status: Nfs4.Status = @fromBackingInt(try res.r.word());
+            if (status != .ok) return .{ .status = status, .count = 0, .committed = 0, .verf = @splat(0) };
+            const count = try res.r.word();
+            const committed = try res.r.word();
+            var verf: [8]u8 = undefined;
+            @memcpy(&verf, try res.r.fixed(8));
+            return .{ .status = status, .count = count, .committed = committed, .verf = verf };
+        }
+    };
+
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "f", .data = "" });
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, @splat(0xab), 16);
+    var vtable = io.vtable.*;
+    vtable.fileSync = Hooks.sync;
+    server.io.vtable = &vtable;
+    Hooks.sync_calls = 0;
+    Hooks.sync_err = null;
+    defer {
+        Hooks.sync_calls = 0;
+        Hooks.sync_err = null;
+    }
+
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const opened = try openAs(&c, server, &conn, "o", "f", 3, null);
+    try std.testing.expectEqual(0, opened.status);
+    Hooks.sync_calls = 0; // openAs fsyncs the client record and its directory
+
+    // Two UNSTABLE writes at distinct offsets do not call fsync.
+    const w1 = try Write.at(&c, server, &conn, "f", opened.sid, 0, 0, "hello ");
+    try std.testing.expectEqual(Nfs4.Status.ok, w1.status);
+    try std.testing.expectEqual(6, w1.count);
+    try std.testing.expectEqual(0, w1.committed);
+    const w2 = try Write.at(&c, server, &conn, "f", opened.sid, 6, 0, "world!");
+    try std.testing.expectEqual(Nfs4.Status.ok, w2.status);
+    try std.testing.expectEqual(6, w2.count);
+    try std.testing.expectEqual(0, w2.committed);
+    try std.testing.expectEqualSlices(u8, &w1.verf, &w2.verf);
+    try std.testing.expectEqual(0, Hooks.sync_calls);
+
+    // COMMIT still fsyncs and keeps the same verifier when healthy.
+    const cm1 = try writeOrCommit(&c, server, &conn, "f", null, 0, "");
+    try std.testing.expectEqual(Nfs4.Status.ok, cm1.status);
+    try std.testing.expectEqualSlices(u8, &w1.verf, &cm1.verf);
+    try std.testing.expectEqual(1, Hooks.sync_calls);
+    var buf: [16]u8 = undefined;
+    try std.testing.expectEqualStrings("hello world!", try tmp.dir.readFile(io, "f", &buf));
+
+    // A writeback failure surfaced at COMMIT still maps via fsStatus and rotates the verifier.
+    const w3 = try Write.at(&c, server, &conn, "f", opened.sid, 0, 0, "HELLO ");
+    try std.testing.expectEqual(Nfs4.Status.ok, w3.status);
+    try std.testing.expectEqual(1, Hooks.sync_calls);
+    Hooks.sync_err = error.InputOutput;
+    try std.testing.expectEqual(Nfs4.Status.io, (try writeOrCommit(&c, server, &conn, "f", null, 0, "")).status);
+    Hooks.sync_err = null;
+    const cm2 = try writeOrCommit(&c, server, &conn, "f", null, 0, "");
+    try std.testing.expectEqual(Nfs4.Status.ok, cm2.status);
+    try std.testing.expect(!std.mem.eql(u8, &w3.verf, &cm2.verf));
+    try std.testing.expectEqualSlices(u8, w3.verf[0..4], cm2.verf[0..4]);
+
+    // A stable WRITE still fsyncs directly.
+    const w4 = try Write.at(&c, server, &conn, "f", opened.sid, 6, 2, "WORLD!");
+    try std.testing.expectEqual(Nfs4.Status.ok, w4.status);
+    try std.testing.expectEqual(2, w4.committed);
+    try std.testing.expectEqualSlices(u8, &cm2.verf, &w4.verf);
+    try std.testing.expectEqual(4, Hooks.sync_calls);
+    try std.testing.expectEqualStrings("HELLO WORLD!", try tmp.dir.readFile(io, "f", &buf));
+}
