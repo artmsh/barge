@@ -114,9 +114,18 @@ class ServiceTests(unittest.TestCase):
             self.assertEqual(args[4], '30')
             self.assertEqual(args[10], '192.168.88.42,192.168.88.33')
             env['BARGE_CONF'] = str(pathlib.Path(d)/'absent')
+            env.pop('BARGE_EXPORTS', None)
             args = subprocess.run(['sh', '-c', f'. "{initd}"; printf %s "$command_args"'],
                                   env=env, check=True, capture_output=True, text=True).stdout.split()
             self.assertEqual(args, ['2049', '/mnt/HD/HD_a2', '4', '64', '90', '1', '0', '501:1000', '0', '1', '0'])
+            exported = subprocess.run(['sh', '-c', f'. "{initd}"; printenv BARGE_EXPORTS || true'],
+                                      env=env, check=True, capture_output=True, text=True).stdout
+            self.assertEqual(exported, '')
+            conf.write_text('BARGE_EXPORTS=/etc/barge.exports\n')
+            env['BARGE_CONF'] = str(conf)
+            exported = subprocess.run(['sh', '-c', f'. "{initd}"; printenv BARGE_EXPORTS || true'],
+                                      env=env, check=True, capture_output=True, text=True).stdout.strip()
+            self.assertEqual(exported, '/etc/barge.exports')
 
 
 FAKE_SSH = """#!/bin/sh

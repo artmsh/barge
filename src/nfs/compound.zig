@@ -193,6 +193,8 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
                 .fh => {},
                 .noent => return result(w, op, .noent),
                 .access => return result(w, op, .access),
+            } else if (v.exp) |exp| if (s.exports.nestedChild(exp, fh, name) catch |err| return result(w, op, fsStatus(err))) |sub| {
+                _ = sub.ruleFor(s.exports.rules[0..s.exports.rules_len], seq.conn.peer) orelse return result(w, op, .access);
             };
             log("  SECINFO \"{s}\" -> AUTH_SYS only", .{name});
             _ = try result(w, op, .ok);
@@ -326,26 +328,15 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             }
             if (@import("files.zig").refusesView(v, op, dir, dst, 1)) return result(w, op, .access); // #14: search on the directory
             // Check nested child exports before handle lookup so mount crossings get the sub-export's rules and index.
-            if (s.exports.has_nested) {
-                var z: [256]u8 = undefined;
-                if (name.len < z.len and std.mem.indexOfScalar(u8, name, '/') == null and std.mem.indexOfScalar(u8, name, 0) == null and !std.mem.eql(u8, name, ".") and !std.mem.eql(u8, name, "..")) {
-                    @memcpy(z[0..name.len], name);
-                    z[name.len] = 0;
-                    const dfd = exp.resolve(&dir, .look) catch |err| return result(w, op, fsStatus(err));
-                    defer Export.close(dfd);
-                    if (Export.statAt(dfd, @ptrCast(&z))) |cst| {
-                        if (s.exports.nestedAt(exp.index, cst)) |sub| {
-                            _ = sub.ruleFor(s.exports.rules[0..s.exports.rules_len], seq.conn.peer) orelse {
-                                log("  LOOKUP nested \"{s}\" -> access", .{name});
-                                return result(w, op, .access);
-                            };
-                            log("  LOOKUP nested \"{s}\" -> export {d}", .{ name, sub.exp.index });
-                            current.* = sub.exp.root;
-                            seq.current_sid = null;
-                            return result(w, op, .ok);
-                        }
-                    } else |_| {}
-                }
+            if (s.exports.nestedChild(exp, dir, name) catch |err| return result(w, op, fsStatus(err))) |sub| {
+                _ = sub.ruleFor(s.exports.rules[0..s.exports.rules_len], seq.conn.peer) orelse {
+                    log("  LOOKUP nested \"{s}\" -> access", .{name});
+                    return result(w, op, .access);
+                };
+                log("  LOOKUP nested \"{s}\" -> export {d}", .{ name, sub.exp.index });
+                current.* = sub.exp.root;
+                seq.current_sid = null;
+                return result(w, op, .ok);
             }
             const child = exp.child(dir, name) catch |err| {
                 const st: Status = switch (err) {
