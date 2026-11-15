@@ -87,8 +87,9 @@ Without an exports file, barge serves one tree (`BARGE_DIR=/mnt/HD/HD_a2`) with 
 
 When `/etc/barge.exports` exists (or `BARGE_EXPORTS` points to another path in `/etc/conf.d/barge`, unless
 set to `0` to disable), barge runs in multi-export mode:
-- **Syntax:** `/etc/exports` lines — a path below `BARGE_DIR` (e.g. `/mnt/HD/HD_a2/books` or `/books`) followed
-  by `<host>(opts)` rules where `<host>` is an IPv4 address, IPv4 CIDR, or `*`. Supported options: `rw`/`ro`,
+- **Syntax:** `/etc/exports` lines — each line starts with a full disk directory path under `BARGE_DIR` (e.g.
+  `/mnt/HD/HD_a2/books`, which barge strips by `BARGE_DIR` and exposes on pseudo-root `/` as `HOST:/books`;
+  or `BARGE_DIR` itself to export `/`), followed by `<host>(opts)` rules where `<host>` is an IPv4 address, IPv4 CIDR, or `*`. Supported options: `rw`/`ro`,
   `all_squash`/`no_all_squash`, `anonuid=<uid>`, `anongid=<gid>`, plus benign kernel-nfsd flags (`sync`,
   `async`, `no_subtree_check`, `subtree_check`, `insecure`, `secure`, `no_root_squash`, `wdelay`, `no_wdelay`,
   `nohide`, `hide`, `crossmnt`). An optionless rule defaults to `(ro,no_all_squash)`.

@@ -261,20 +261,9 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 created = !made.existed;
                 break :blk made.fh;
             }
-            if (s.exports.has_nested) {
-                var z: [256]u8 = undefined;
-                if (name.len < z.len and std.mem.indexOfScalar(u8, name, '/') == null and std.mem.indexOfScalar(u8, name, 0) == null) {
-                    @memcpy(z[0..name.len], name);
-                    z[name.len] = 0;
-                    const dfd = exp.resolve(&start, .look) catch |err| return result(w, .open, fsStatus(err));
-                    defer Export.close(dfd);
-                    if (Export.statAt(dfd, @ptrCast(&z))) |cst| {
-                        if (s.exports.nestedAt(exp.index, cst)) |sub| {
-                            _ = sub.ruleFor(s.exports.rules[0..s.exports.rules_len], peer) orelse return result(w, .open, .access);
-                            return result(w, .open, .isdir);
-                        }
-                    } else |_| {}
-                }
+            if (s.exports.nestedChild(exp, start, name) catch |err| return result(w, .open, fsStatus(err))) |sub| {
+                _ = sub.ruleFor(s.exports.rules[0..s.exports.rules_len], peer) orelse return result(w, .open, .access);
+                return result(w, .open, .isdir);
             }
             break :blk exp.child(start, name) catch |err|
                 return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);

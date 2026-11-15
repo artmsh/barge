@@ -20,7 +20,9 @@ const lock_base = Server.lock_base;
 const opens = @import("opens.zig");
 const readStateid = opens.readStateid;
 const resolve = opens.resolve;
-const result = @import("compound.zig").result;
+const compound = @import("compound.zig");
+const result = compound.result;
+const fsStatus = compound.fsStatus;
 
 /// The end of a range of `length` bytes from `offset`, exclusive; all
 /// ones is "to the end of the file" (§18.10.3). Null for a range that
@@ -285,6 +287,8 @@ pub fn lockt(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, se
     _ = try r.hyper(); // lock_owner4.clientid
     const owner = try r.bytes();
     const fh = current orelse return result(w, .lockt, .nofilehandle);
+    const v = s.exports.viewFor(fh, seq.conn.peer) catch |err| return result(w, .lockt, fsStatus(err));
+    if (v.isPseudo()) return result(w, .lockt, .isdir);
     if (locktype < 1 or locktype > 4) return result(w, .lockt, .inval);
     const end = rangeEnd(offset, length) orelse return result(w, .lockt, .inval);
     const write = locktype == 2 or locktype == 4;

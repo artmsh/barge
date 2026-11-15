@@ -150,21 +150,8 @@ fn loadExports(
     key: [16]u8,
     groups: []const u32,
 ) !LoadedExports {
-    if (setting) |path| {
-        if (path.len > 0 and !std.mem.eql(u8, path, "0")) {
-            return .{
-                .table = try Exports.load(io, path, export_path, key, groups),
-                .file = path,
-            };
-        }
-    } else {
-        const default_path = "/etc/barge.exports";
-        if (Exports.load(io, default_path, export_path, key, groups)) |table| {
-            return .{ .table = table, .file = default_path };
-        } else |err| switch (err) {
-            error.FileNotFound => {},
-            else => return err,
-        }
+    if (try Exports.loadStartup(io, setting, Exports.default_path, export_path, key, groups)) |loaded| {
+        return .{ .table = loaded.table, .file = loaded.file };
     }
     const export_dir = try Io.Dir.cwd().openDir(io, export_path, .{ .iterate = true });
     errdefer export_dir.close(io);

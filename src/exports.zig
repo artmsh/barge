@@ -225,6 +225,48 @@ pub fn setSingleSquash(exports: *Exports, squash: ?Export.Ids) void {
     exports.rules[0].squash = squash;
 }
 
+pub const default_path = "/etc/barge.exports";
+
+pub const StartupSource = union(enum) {
+    file: []const u8,
+    default_if_present: []const u8,
+    single_dir,
+};
+
+/// Resolve startup exports source: unset or empty falls back to `default_file` if present, `"0"` forces single-dir mode.
+pub fn resolveStartupSource(setting: ?[]const u8, default_file: []const u8) StartupSource {
+    const s = setting orelse return .{ .default_if_present = default_file };
+    if (s.len == 0) return .{ .default_if_present = default_file };
+    if (std.mem.eql(u8, s, "0")) return .single_dir;
+    return .{ .file = s };
+}
+
+pub const StartupLoaded = struct {
+    table: Exports,
+    file: []const u8,
+};
+
+/// Load multi-export table from an explicit path or optional default file; returns null when single-dir fallback applies.
+pub fn loadStartup(
+    io: Io,
+    setting: ?[]const u8,
+    default_file: []const u8,
+    served_tree: []const u8,
+    key: [16]u8,
+    groups: []const u32,
+) !?StartupLoaded {
+    return switch (resolveStartupSource(setting, default_file)) {
+        .single_dir => null,
+        .file => |p| .{ .table = try load(io, p, served_tree, key, groups), .file = p },
+        .default_if_present => |p| if (load(io, p, served_tree, key, groups)) |t|
+            .{ .table = t, .file = p }
+        else |err| switch (err) {
+            error.FileNotFound => null,
+            else => err,
+        },
+    };
+}
+
 /// Load and parse `/etc/exports`-syntax configuration from `path` under `served_tree`.
 pub fn load(io: Io, path: []const u8, served_tree: []const u8, key: [16]u8, groups: []const u32) !Exports {
     var f = try Io.Dir.cwd().openFile(io, path, .{});
@@ -550,6 +592,7 @@ pub fn fromText(io: Io, content: []const u8, served_tree: []const u8, key: [16]u
         const nfs_slice = try table.intern(rel_raw);
 
         var exp = try Export.initAt(dir, table.buf[disk_slice.start..][0..disk_slice.len], key, idx);
+        exp.root.setLabel("/", table.buf[nfs_slice.start..][0..nfs_slice.len]);
         @memcpy(exp.groups[0..n_groups], groups[0..n_groups]);
         exp.groups_len = @intCast(n_groups);
         // Set default squash from rule 0 so helper tools / logs see representative ids.
@@ -916,6 +959,21 @@ pub fn nestedAt(exports: *const Exports, parent_idx: u8, st: Export.Stat) ?*cons
         if (entry.exp.root_dev == st.dev and entry.exp.root_ino == st.ino) return entry;
     }
     return null;
+}
+
+/// Look up a single name inside `dir` of `exp` and return the crossed nested sub-export, if any.
+pub fn nestedChild(exports: *const Exports, exp: *const Export, dir: Export.Fh, name: []const u8) !?*const Entry {
+    if (!exports.has_nested) return null;
+    if (name.len == 0 or name.len >= 256) return null;
+    if (std.mem.indexOfScalar(u8, name, '/') != null or std.mem.indexOfScalar(u8, name, 0) != null) return null;
+    if (std.mem.eql(u8, name, ".") or std.mem.eql(u8, name, "..")) return null;
+    var z: [256]u8 = undefined;
+    @memcpy(z[0..name.len], name);
+    z[name.len] = 0;
+    const dfd = try exp.resolve(&dir, .look);
+    defer Export.close(dfd);
+    const cst = Export.statAt(dfd, @ptrCast(&z)) catch return null;
+    return exports.nestedAt(exp.index, cst);
 }
 
 /// Resolve `..` when `fh` is the root handle of export `idx`. Returns `null` at server root `/`.

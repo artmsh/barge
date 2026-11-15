@@ -22,7 +22,7 @@ unset _conf
 : ${BARGE_CLIENTS:=0}
 : ${BARGE_EXPORTS:=}
 : ${BARGE_STATE:=/var/lib/barge}
-export BARGE_EXPORTS
+[ -n "$BARGE_EXPORTS" ] && export BARGE_EXPORTS
 command=/usr/local/bin/barge
 command_args="$BARGE_PORT $BARGE_DIR $BARGE_WORKERS $BARGE_SLOTS $BARGE_LEASE $BARGE_WRITABLE $BARGE_BUFFERS $BARGE_SQUASH $BARGE_LOG $BARGE_DELEGATIONS $BARGE_CLIENTS"
 command_background=yes

@@ -4327,3 +4327,130 @@ test "cross-export RENAME/LINK -> XDEV, cross-export COPY & CLONE enforce dual-e
         try std.testing.expectEqual(@backingInt(Nfs4.Status.rofs), (try c.run(server, &conn10)).status);
     }
 }
+
+test "BARGE_EXPORTS startup resolution: empty matches unset, 0 disables, explicit is strict (#27)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "a", .default_dir);
+
+    var base_buf: [1024]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base_buf);
+    const base = base_buf[0..base_len];
+
+    var def_buf: [1200]u8 = undefined;
+    const def_path = try std.fmt.bufPrint(&def_buf, "{s}/barge.exports", .{base});
+    var alt_buf: [1200]u8 = undefined;
+    const alt_path = try std.fmt.bufPrint(&alt_buf, "{s}/custom.exports", .{base});
+    var miss_buf: [1200]u8 = undefined;
+    const miss_path = try std.fmt.bufPrint(&miss_buf, "{s}/missing.exports", .{base});
+
+    // Missing default file falls back to single-dir mode for both null and ""
+    try std.testing.expect((try Exports.loadStartup(io, null, def_path, base, @splat(0x11), &.{})) == null);
+    try std.testing.expect((try Exports.loadStartup(io, "", def_path, base, @splat(0x11), &.{})) == null);
+
+    var cfg_buf: [1024]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf, "\"{s}/a\" *(ro)\n", .{base});
+    try tmp.dir.writeFile(io, .{ .sub_path = "barge.exports", .data = cfg });
+    try tmp.dir.writeFile(io, .{ .sub_path = "custom.exports", .data = cfg });
+
+    // Present default file loads for null and ""; "0" disables even when default exists
+    for ([_]?[]const u8{ null, "" }) |setting| {
+        var loaded = (try Exports.loadStartup(io, setting, def_path, base, @splat(0x11), &.{})).?;
+        defer loaded.table.deinit(io);
+        try std.testing.expectEqual(@as(u8, 1), loaded.table.count);
+        try std.testing.expectEqualStrings(def_path, loaded.file);
+    }
+    try std.testing.expect((try Exports.loadStartup(io, "0", def_path, base, @splat(0x11), &.{})) == null);
+
+    // Explicit path loads and missing explicit path fails strictly
+    var loaded_alt = (try Exports.loadStartup(io, alt_path, def_path, base, @splat(0x11), &.{})).?;
+    defer loaded_alt.table.deinit(io);
+    try std.testing.expectEqualStrings(alt_path, loaded_alt.file);
+    try std.testing.expectError(error.FileNotFound, Exports.loadStartup(io, miss_path, def_path, base, @splat(0x11), &.{}));
+}
+
+test "LOCKT enforces per-export host checks and rejects pseudo-root; SECINFO checks nested sub-export access (#27)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.createDir(io, "priv", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "priv/f", .data = "secret" });
+    try tmp.dir.createDir(io, "Media", .default_dir);
+    try tmp.dir.createDir(io, "Media/icloud", .default_dir);
+
+    var base_buf: [1024]u8 = undefined;
+    const base_len = try tmp.dir.realPath(io, &base_buf);
+    const base = base_buf[0..base_len];
+
+    var cfg_buf: [1024]u8 = undefined;
+    const cfg = try std.fmt.bufPrint(&cfg_buf,
+        \\"{s}/priv" 10.0.0.10(rw)
+        \\"{s}/Media" *(ro)
+        \\"{s}/Media/icloud" 10.0.0.10(ro)
+        \\
+    , .{ base, base, base });
+
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{
+        .boot = 7,
+        .io = io,
+        .state_dir = tmp.dir,
+        .exports = try Exports.fromText(io, cfg, base, @splat(0x88), &.{}),
+    };
+    defer server.exports.deinit(io);
+    testSession(server, @splat(0xab), 16);
+
+    var conn10 = connFrom(server, ip4Addr(10, 0, 0, 10));
+    var conn50 = connFrom(server, ip4Addr(10, 0, 0, 50));
+    var c: Comp = .{};
+
+    var priv_fh_buf: [Export.Fh.max_len]u8 = undefined;
+    var media_fh_buf: [Export.Fh.max_len]u8 = undefined;
+    const priv_file = try lookupWire(&c, server, &conn10, &.{ "priv", "f" }, &priv_fh_buf);
+    const media_dir = try lookupWire(&c, server, &conn10, &.{"Media"}, &media_fh_buf);
+
+    // Pseudo-root LOCKT -> ISDIR
+    {
+        const a = try c.begin(server, 2);
+        try a.word(@backingInt(Nfs4.Op.putrootfh));
+        try a.word(@backingInt(Nfs4.Op.lockt));
+        try a.word(1); // READ_LT
+        try a.hyper(0);
+        try a.hyper(10);
+        try a.hyper(1);
+        try a.bytes("o");
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.isdir), (try c.run(server, &conn10)).status);
+    }
+
+    // LOCKT on `priv/f`: allowed for 10.0.0.10, ACCESS for 10.0.0.50
+    for ([_]struct { cn: *Connection, expect: Nfs4.Status }{
+        .{ .cn = &conn10, .expect = .ok },
+        .{ .cn = &conn50, .expect = .access },
+    }) |tc| {
+        const a = try c.begin(server, 2);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(priv_file.fh);
+        try a.word(@backingInt(Nfs4.Op.lockt));
+        try a.word(1); // READ_LT
+        try a.hyper(0);
+        try a.hyper(10);
+        try a.hyper(1);
+        try a.bytes("o");
+        try std.testing.expectEqual(@backingInt(tc.expect), (try c.run(server, tc.cn)).status);
+    }
+
+    // SECINFO on `Media` for nested sub-export `icloud`: ok for 10.0.0.10, ACCESS for 10.0.0.50
+    for ([_]struct { cn: *Connection, expect: Nfs4.Status }{
+        .{ .cn = &conn10, .expect = .ok },
+        .{ .cn = &conn50, .expect = .access },
+    }) |tc| {
+        const a = try c.begin(server, 2);
+        try a.word(@backingInt(Nfs4.Op.putfh));
+        try a.bytes(media_dir.fh);
+        try a.word(@backingInt(Nfs4.Op.secinfo));
+        try a.bytes("icloud");
+        try std.testing.expectEqual(@backingInt(tc.expect), (try c.run(server, tc.cn)).status);
+    }
+}
