@@ -123,14 +123,14 @@ Features beyond the Part 13 tutorial (`fc32cfe` onward) are added here as each i
 
 ## Writing from the Mac and Linux
 
-- … create, write, rename, link and delete files, in order to use the NAS as the primary server and not a read cache. Writes require `WRITABLE` (`BARGE_WRITABLE`) in single-export mode, or an export rule with `rw` under `/etc/barge.exports` (`ro` rules refuse mutating operations with `NFS4ERR_ROFS`). Cross-export `RENAME` and `LINK` return `NFS4ERR_XDEV`; `COPY` and `CLONE` check read permissions on the source export and write/`rw` permissions on the destination export. Details:
+- … create, write, rename, link and delete files, in order to use the NAS as the primary server and not a read cache. Writes require `WRITABLE` (`BARGE_WRITABLE`) in single-export mode, or an `rw` rule in `/etc/barge.exports` / `BARGE_EXPORTS` (`ro` rules refuse mutating operations with `NFS4ERR_ROFS`). Cross-export `RENAME` and `LINK` return `NFS4ERR_XDEV`; `COPY` and `CLONE` check read permissions on the source export and write/`rw` permissions on the destination export. Details:
   - **WRITE and COMMIT.** WRITE asked to be stable fsyncs; on Linux an `UNSTABLE` WRITE starts asynchronous writeback for the written range (`sync_file_range` with `SYNC_FILE_RANGE_WRITE`, using ARM32 EABI `syscall6` argument packing on 32-bit ARM and `syscall4` on 64-bit) so disk flushing overlaps network transfer instead of waiting idle until `COMMIT`. `COMMIT` still fsyncs the whole file. (#30)
   - **A full disk or a quota.** WRITE, COPY and COMMIT answer NOSPC, DQUOT, FBIG or IO for ENOSPC, EDQUOT, EFBIG and EIO, so the client says "No space left on device" where it said "Input/output error" (Mac `dd`) or "Remote I/O error" (Linux `dd`, `cp`), measured on a 48 MiB loop-mounted ext4 from laptop-mbp and the Mac. A failed fsync is an error, never OK. Any failed write, copy or sync also moves the write verifier on (its boot half stays), as nfsd's `nfsd_reset_write_verifier` does, so a client resends UNSTABLE data that may not have reached the disk instead of trusting its COMMIT. (#15)
   - **OPEN create modes.** OPEN creates files under UNCHECKED, GUARDED, EXCLUSIVE4 and EXCLUSIVE4_1, keeping the 8-byte exclusive create verifier in `atime`/`mtime` so retries past the slot cache succeed, and checking grace before creating (#19). EXCLUSIVE4_1 is what `O_EXCL` sends at 4.1 and 4.2; without it, `cp` failed with error 524.
   - **umask 0.** barge clears its own umask because the client already applied its own to the mode it sends.
   - **CREATE** makes directories and symlinks.
 
-  (P13, #2 `fc32cfe`)
+  (P13, #2 `fc32cfe`, #27)
 - … truncate, chmod, `touch` and `cp -p`, in order to keep tools that set attributes working as they did on nfsd: 823 SETATTRs had come from the v3 clients since the NAS last booted. SETATTR sets size, mode, owner, group, and the access and modify times. Two details made it work in practice:
   - **barge advertises the two `*_set` time attributes.** The Linux client strips any attribute the server does not advertise, so `touch` silently changed nothing.
   - **barge accepts `hidden = false`.** The Mac sends barge's own answer back on every create, and refusing it failed every Mac create with EIO.
@@ -143,7 +143,7 @@ Features beyond the Part 13 tutorial (`fc32cfe` onward) are added here as each i
 
   During the single-export cutover (`#2`), `private` and `backups` were moved to group 1000 with `g+rwX` (old modes saved under `/root`) so `501:1000` could reach them; with `/etc/barge.exports`, `backups` (`1001`) and `private` (`1002`) can again use separate squash UIDs. (#2 → #3 → #27, `f935b0c`, `faea9a6`, `24af8b6`, `0e41337`)
 - … keep unpermitted hosts, and clients that skip ACCESS, out of shares and files they should not reach:
-  - **Host allowlists:** Single-export mode uses `BARGE_CLIENTS` (comma-separated IPv4/CIDR, or unset/`0` to accept all) at TCP accept. Multi-export mode uses per-export host rules (`IPv4`, `IPv4/CIDR`, or `*`, narrowest match wins); unlisted hosts get `NFS4ERR_ACCESS` on `PUTFH`/`LOOKUP` and omit the share from pseudo-root `READDIR`, while the union of all export hosts gates TCP accept (any `*` admits all peers to TCP while keeping restricted exports isolated).
+  - **Host allowlists:** Single-export mode uses `BARGE_CLIENTS` (comma-separated IPv4/CIDR, or unset/`0` to accept all) at TCP accept. Multi-export mode (#27) uses per-export host rules (`IPv4`, `IPv4/CIDR`, or `*`, narrowest match wins); unlisted hosts get `NFS4ERR_ACCESS` on `PUTFH`/`LOOKUP`, unpermitted shares and subtrees are omitted from pseudo-root `READDIR`, and the union of all export hosts gates TCP accept (any `*` admits all peers to TCP while keeping restricted exports isolated).
   - **The mode on every read path.** LOOKUP and LOOKUPP need search on the directory, READDIR read on it, and a file's named attributes are as readable as the file, by the matched rule's squash user's class of the mode, as nfsd_permission asks. READ, READ_PLUS, SEEK and the COPY and CLONE source need read on the file, ALLOCATE, DEALLOCATE and the CLONE target write, with any stateid; as nfsd asks these with `NFSD_MAY_OWNER_OVERRIDE`, the file's owner passes whatever the mode (a file created with mode 0, or chmod'ed to 0 after its OPEN, still reads and writes), and for anyone else execute is as good as read. GETATTR asks nothing, as with nfsd: handles are signed, so a client only holds handles a LOOKUP or READDIR gave it. From the Mac against laptop-mbp, with SQUASH 501:1000, tender read another user's 0600 file and listed a 0700 directory before; now both are NFS4ERR_ACCESS, and the group-1000 share still reads, writes and keeps named attributes from the Mac (`namedattr`) and Linux.
   - **Special stateids** (§8.2.3): READ, READ_PLUS, SEEK and the COPY source treat them as nfsd's `check_special_stateids` does. The anonymous stateid is refused by a deny-read open (SHARE_DENIED) and waits out a grace period that protects reclaimed deny reservations (GRACE); the bypass stateid reads past both.
   - **Session ids** are the clientid and eight random bytes. They were the clientid and a counter, and BIND_CONN_TO_SESSION and SEQUENCE trust the id alone (AUTH_SYS offers nothing to check it against), so any host could take another client's back channel.
@@ -261,7 +261,7 @@ Checked on 2026-11-10 against these sources:
 - the Claude Code, Codex and pi sessions that built barge and its clients;
 - the tutorial in `~/projects/lathe-tutorials/nas-nfs-server-zig/`.
 
-Brought up to `aa915ce` on 2026-11-11 against the 32 commits `faea9a6..aa915ce` (131 on `main` in all) and PRs #16–#29; updated per feature thereafter (#18, #23, #27, #30, #31).
+Brought up to `aa915ce` on 2026-11-11 against the 32 commits `faea9a6..aa915ce` (131 on `main` in all) and PRs #16–#29; updated per feature thereafter (#18–#21, #23, #27, #30, #31).
 
 Source by topic:
 
