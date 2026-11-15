@@ -369,9 +369,11 @@ pub fn classify(s: *Server, sid: Stateid, clientid: u64) Status {
         return seqidStatus(sid.seqid, o.seqid);
     }
     if (slot < lock_base) {
-        const d = s.delegs[slot - max_opens] orelse return .bad_stateid;
-        if (d.gen != gen or d.clientid != clientid) return .bad_stateid;
-        return .ok;
+        return switch (s.findDeleg(sid, null, clientid)) {
+            .active => .ok,
+            .revoked => .deleg_revoked,
+            .none => .bad_stateid,
+        };
     }
     if (slot < lock_base + max_locks) {
         const l = s.locks[slot - lock_base] orelse return .bad_stateid;
@@ -389,8 +391,12 @@ pub fn testStateid(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced) 
     for (sids[0..n]) |*sid| sid.* = try readStateid(r);
     _ = try result(w, .test_stateid, .ok);
     try w.word(n);
-    for (sids[0..n]) |sid| try w.word(@backingInt(s.classify(sid, seq.clientid)));
     log("  TEST_STATEID {d} stateid(s)", .{n});
+    for (sids[0..n]) |sid| {
+        const st = s.classify(sid, seq.clientid);
+        try w.word(@backingInt(st));
+        if (st != .ok) log("    stateid -> {t}", .{st});
+    }
     return .ok;
 }
 
@@ -407,5 +413,12 @@ pub fn freeStateid(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced) 
         log("  FREE_STATEID lock state {d}", .{i});
         return result(w, .free_stateid, .ok);
     }
-    return result(w, .free_stateid, .locks_held);
+    switch (s.findDeleg(sid, null, seq.clientid)) {
+        .revoked => |i| {
+            s.freeDeleg(i);
+            log("  FREE_STATEID revoked delegation {d}", .{i});
+            return result(w, .free_stateid, .ok);
+        },
+        .active, .none => return result(w, .free_stateid, .locks_held),
+    }
 }

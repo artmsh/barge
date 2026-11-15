@@ -40,7 +40,11 @@ fn validate(s: *Server, sid: Stateid, fh: Export.Fh, seq: *Sequenced, write: boo
         if (s.opens[held.slot].?.access & @as(u32, if (write) 2 else 1) == 0) return .openmode;
         return .ok;
     }
-    if (!write and s.lookupDeleg(sid, fh, seq.clientid) != null) return .ok;
+    if (!write) switch (s.findDeleg(sid, fh, seq.clientid)) {
+        .active => return .ok,
+        .revoked => return .deleg_revoked,
+        .none => {},
+    };
     return .bad_stateid;
 }
 

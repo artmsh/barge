@@ -14,6 +14,7 @@ pub const version = nfs4.version;
 pub const Proc = nfs4.Proc;
 pub const Op = nfs4.Op;
 pub const Status = nfs4.Status;
+pub const seq4_status_recallable_state_revoked = nfs4.seq4_status_recallable_state_revoked;
 /// The callback program's version, and the two callback operations barge sends (§20).
 pub const cb_version = nfs4.cb_version;
 pub const cb_recall: u32 = @backingInt(nfs4.CbOp.recall);

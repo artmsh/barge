@@ -2400,9 +2400,9 @@ test "a lost backchannel is CB_PATH_DOWN on SEQUENCE (not to apple.com), and BIN
     session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
     session.back = .{ .program = 0x40000000, .seq = 9 };
     try std.testing.expectEqual(Nfs4.nfs4.seq4_status_cb_path_down, try sequenceFlags(server, &conn));
-    server.clients[0].?.cb_path_down = false; // macOS: SEQSTATUSERR and full recovery
+    server.clients[0].?.seq_flags = false; // macOS: SEQSTATUSERR and full recovery
     try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
-    server.clients[0].?.cb_path_down = true;
+    server.clients[0].?.seq_flags = true;
 
     // §18.34.3: only op of its compound, with or without a SEQUENCE before it
     var res = try bindConnCompound(server, &conn, sid, @backingInt(Nfs4.nfs4.ChannelDirFromClient.fore_or_both), true, &out);
@@ -2467,10 +2467,13 @@ test "a recall that lost its connection waits for the rebind with the same CB_SE
     server.sendRecalls(1);
     try std.testing.expect(server.delegs[3] != null);
     try std.testing.expectEqual(.breaking, server.delegs[3].?.state);
-    // a client that cannot rebind has no way to be asked: revoked (§10.4.5)
-    server.clients[0].?.cb_path_down = false;
+    // a client that cannot rebind has no way to be asked: revoked (§10.4.5) and parked
+    server.clients[0].?.seq_flags = false;
     server.sendRecalls(1);
-    try std.testing.expectEqual(@as(?Nfs4.Server.Deleg, null), server.delegs[3]);
+    try std.testing.expectEqual(.revoked, server.delegs[3].?.state);
+    try std.testing.expectEqual(@as(?Io.File, null), server.delegs[3].?.file);
+    try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
+    server.freeDeleg(3);
     // a pending slot reused by another delegation is not touched
     session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 3, .pending_gen = 11 };
     server.delegs[3] = .{ .fh = server.export_dir.root, .gen = 12, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
@@ -3132,4 +3135,413 @@ test "UNSTABLE WRITE starts writeback without blocking on fsync and keeps COMMIT
     try std.testing.expectEqualSlices(u8, &cm2.verf, &w4.verf);
     try std.testing.expectEqual(4, Hooks.sync_calls);
     try std.testing.expectEqualStrings("HELLO WORLD!", try tmp.dir.readFile(io, "f", &buf));
+}
+
+fn delegStateid(srv: *const Nfs4.Server, slot: usize, gen: u32) Nfs4.Server.Stateid {
+    var other: [12]u8 = undefined;
+    std.mem.writeInt(u32, other[0..4], @truncate(srv.boot), .big);
+    std.mem.writeInt(u32, other[4..8], @intCast(Nfs4.Server.max_opens + slot), .big);
+    std.mem.writeInt(u32, other[8..12], gen, .big);
+    return .{ .seqid = 1, .other = other };
+}
+
+fn beginV42(c: *Comp, srv: *Nfs4.Server, nops: u32) !*Xdr.Writer {
+    c.a = .{ .buf = &c.args };
+    try c.a.bytes("t");
+    try c.a.word(2);
+    try c.a.word(nops + 1);
+    try c.a.word(@backingInt(Nfs4.Op.sequence));
+    try c.a.fixed(&srv.clients[0].?.session.?.id);
+    try c.a.word(nextSeq(srv));
+    for ([_]u32{ 0, 0, 0 }) |v| try c.a.word(v);
+    return &c.a;
+}
+
+fn writeSid(a: *Xdr.Writer, sid: Nfs4.Server.Stateid) !void {
+    try a.word(sid.seqid);
+    try a.fixed(&sid.other);
+}
+
+fn testStateidStatus(c: *Comp, srv: *Nfs4.Server, conn: *Connection, sid: Nfs4.Server.Stateid) !u32 {
+    const a = try c.begin(srv, 1);
+    try a.word(@backingInt(Nfs4.Op.test_stateid));
+    try a.word(1);
+    try writeSid(a, sid);
+    var res = try c.run(srv, conn);
+    try std.testing.expectEqual(0, res.status);
+    try expectOp(&res.r, .test_stateid, .ok);
+    try std.testing.expectEqual(1, try res.r.word());
+    return try res.r.word();
+}
+
+test "revoking a non-Apple delegation closes its fd, parks .revoked, announces 0x40, and frees on FREE_STATEID or DELEGRETURN (#18)" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir) };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const fh = try server.export_dir.child(server.export_dir.root, "f");
+
+    // Active delegation cannot be freed with FREE_STATEID -> LOCKS_HELD
+    server.delegs[0] = .{
+        .fh = fh,
+        .gen = 11,
+        .clientid = 1,
+        .file = try tmp.dir.openFile(server.io, "f", .{}),
+        .state = .recalled,
+        .since = server.millis() - (@as(i64, server.limits.lease) * 1000 + 50),
+        .why = "the kernel broke the lease",
+    };
+    const sid0 = delegStateid(server, 0, 11);
+    {
+        const a = try c.begin(server, 1);
+        try a.word(@backingInt(Nfs4.Op.free_stateid));
+        try writeSid(a, sid0);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.locks_held), (try c.run(server, &conn)).status);
+    }
+
+    // Sweep revokes after a lease: fd closes, slot stays .revoked, 0x40 is set
+    server.sweepDelegs();
+    try std.testing.expect(server.delegs[0] != null);
+    try std.testing.expectEqual(.revoked, server.delegs[0].?.state);
+    try std.testing.expectEqual(@as(?Io.File, null), server.delegs[0].?.file);
+    try std.testing.expectEqual(Nfs4.seq4_status_recallable_state_revoked, try sequenceFlags(server, &conn) & Nfs4.seq4_status_recallable_state_revoked);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.deleg_revoked), try testStateidStatus(&c, server, &conn, sid0));
+
+    // FREE_STATEID frees .revoked -> OK, clears 0x40, subsequent TEST_STATEID -> BAD_STATEID
+    {
+        const a = try c.begin(server, 1);
+        try a.word(@backingInt(Nfs4.Op.free_stateid));
+        try writeSid(a, sid0);
+        try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    }
+    try std.testing.expectEqual(@as(?Nfs4.Server.Deleg, null), server.delegs[0]);
+    try std.testing.expectEqual(0, try sequenceFlags(server, &conn) & Nfs4.seq4_status_recallable_state_revoked);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), try testStateidStatus(&c, server, &conn, sid0));
+
+    // DELEGRETURN also frees a .revoked record -> OK, clears 0x40, BAD_STATEID afterward
+    server.delegs[1] = .{ .fh = fh, .gen = 12, .clientid = 1, .state = .revoked, .revoked_at = server.millis(), .why = "the kernel broke the lease" };
+    const sid1 = delegStateid(server, 1, 12);
+    try std.testing.expectEqual(Nfs4.seq4_status_recallable_state_revoked, try sequenceFlags(server, &conn) & Nfs4.seq4_status_recallable_state_revoked);
+    try std.testing.expectEqual(0, try sidOp(&c, server, &conn, "f", .delegreturn, sid1));
+    try std.testing.expectEqual(@as(?Nfs4.Server.Deleg, null), server.delegs[1]);
+    try std.testing.expectEqual(0, try sequenceFlags(server, &conn) & Nfs4.seq4_status_recallable_state_revoked);
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), try testStateidStatus(&c, server, &conn, sid1));
+}
+
+test "a revoked delegation stateid answers DELEG_REVOKED on TEST_STATEID, READ, SEEK, READ_PLUS, COPY source, and OPEN claim 2 and 5 (#18)" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello world\n" });
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "dst", .data = "" });
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .writable = true };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const dst = try openAs(&c, server, &conn, "w", "dst", 2, null);
+    try std.testing.expectEqual(0, dst.status);
+    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    server.delegs[0] = .{ .fh = fh, .gen = 11, .clientid = 1, .state = .revoked, .revoked_at = server.millis() };
+    const sid = delegStateid(server, 0, 11);
+    const revoked_code = @backingInt(Nfs4.Status.deleg_revoked);
+
+    // TEST_STATEID
+    try std.testing.expectEqual(revoked_code, try testStateidStatus(&c, server, &conn, sid));
+
+    // READ
+    try std.testing.expectEqual(Nfs4.Status.deleg_revoked, try onPath(&c, server, &conn, &.{"f"}, .read, sid));
+
+    // SEEK (v4.2)
+    {
+        const a = try beginV42(&c, server, 3);
+        try lookupPath(a, &.{"f"});
+        try a.word(@backingInt(Nfs4.Op.seek));
+        try writeSid(a, sid);
+        try a.hyper(0);
+        try a.word(0);
+        try std.testing.expectEqual(revoked_code, (try c.run(server, &conn)).status);
+    }
+
+    // READ_PLUS (v4.2)
+    {
+        const a = try beginV42(&c, server, 3);
+        try lookupPath(a, &.{"f"});
+        try a.word(@backingInt(Nfs4.Op.read_plus));
+        try writeSid(a, sid);
+        try a.hyper(0);
+        try a.word(64);
+        try std.testing.expectEqual(revoked_code, (try c.run(server, &conn)).status);
+    }
+
+    // COPY source (v4.2)
+    {
+        const a = try beginV42(&c, server, 7);
+        try lookupPath(a, &.{"f"});
+        try a.word(@backingInt(Nfs4.Op.savefh));
+        try lookupPath(a, &.{"dst"});
+        try a.word(@backingInt(Nfs4.Op.copy));
+        try writeSid(a, sid);
+        try writeSid(a, dst.sid);
+        try a.hyper(0);
+        try a.hyper(0);
+        try a.hyper(5);
+        try a.word(1);
+        try a.word(1);
+        try a.word(0);
+        try std.testing.expectEqual(revoked_code, (try c.run(server, &conn)).status);
+    }
+
+    // OPEN claim 5 (CLAIM_DELEG_CUR_FH) and claim 2 (CLAIM_DELEGATE_CUR)
+    for ([_]u32{ 5, 2 }) |claim| {
+        const a = try c.begin(server, if (claim == 5) 3 else 2);
+        if (claim == 5) try lookupPath(a, &.{"f"}) else try a.word(@backingInt(Nfs4.Op.putrootfh));
+        try a.word(@backingInt(Nfs4.Op.open));
+        try a.word(0); // seqid
+        try a.word(1); // access read
+        try a.word(0); // deny
+        try a.hyper(1); // clientid
+        try a.bytes("o");
+        try a.word(0); // OPEN4_NOCREATE
+        try a.word(claim);
+        try writeSid(a, sid);
+        if (claim == 2) try a.bytes("f");
+        try std.testing.expectEqual(revoked_code, (try c.run(server, &conn)).status);
+    }
+}
+
+test "apple.com keeps a revoked delegation past courtesy_leases with SEQUENCE flags 0 until DELEGRETURN or client release (#18)" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    testSession(server, @splat(0xab), 16);
+    server.clients[0].?.seq_flags = false;
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const opened = try openAs(&c, server, &conn, "o", "f", 1, null);
+    try std.testing.expectEqual(0, opened.status);
+    const fh = try server.export_dir.child(server.export_dir.root, "f");
+
+    server.delegs[0] = .{
+        .fh = fh,
+        .gen = 11,
+        .clientid = 1,
+        .state = .revoked,
+        .since = server.millis(),
+        .revoked_at = server.millis() - (@as(i64, Nfs4.Server.courtesy_leases) + 2) * 3 * 1000,
+        .why = "it was revoked",
+    };
+    const sid = delegStateid(server, 0, 11);
+
+    // Past courtesy_leases: still parked for apple.com, SEQUENCE flags stay 0, stateid answers DELEG_REVOKED
+    server.sweepDelegs();
+    try std.testing.expect(server.delegs[0] != null);
+    try std.testing.expectEqual(.revoked, server.delegs[0].?.state);
+    try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.deleg_revoked), try testStateidStatus(&c, server, &conn, sid));
+    try std.testing.expectEqual(Nfs4.Status.deleg_revoked, try onPath(&c, server, &conn, &.{"f"}, .read, sid));
+
+    // Freed by DELEGRETURN
+    try std.testing.expectEqual(0, try sidOp(&c, server, &conn, "f", .delegreturn, sid));
+    try std.testing.expectEqual(@as(?Nfs4.Server.Deleg, null), server.delegs[0]);
+
+    // Also freed when the client record is released
+    server.delegs[0] = .{ .fh = fh, .gen = 12, .clientid = 1, .state = .revoked, .revoked_at = server.millis() };
+    server.releaseClient(0, "test", 0);
+    try std.testing.expectEqual(@as(?Nfs4.Server.Deleg, null), server.delegs[0]);
+}
+
+test "a parked revoked delegation does not block shareConflict or a new grant on the same file (#18)" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .delegations_enabled = true };
+    testSession(server, @splat(0xab), 16);
+    const fh = try server.export_dir.child(server.export_dir.root, "f");
+
+    server.delegs[0] = .{ .fh = fh, .gen = 11, .clientid = 1, .state = .revoked, .revoked_at = server.millis() };
+    try std.testing.expect(!server.shareConflict(fh, 0x1, Nfs4.Server.deny_read, 2));
+
+    if (Nfs4.delegations) {
+        const linux = std.os.linux;
+        const nfd = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+        try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(nfd));
+        server.notify = @intCast(nfd);
+        defer _ = linux.close(server.notify);
+        var conn2 = testConn(server);
+        const granted_attrs: Nfs4.ChannelAttrs = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = 16, .maxrequests = 64, .rdma_ird = null };
+        server.clients[1] = .{ .verifier = @splat(2), .owner = undefined, .owner_len = 0, .clientid = 2, .create_seq = 1, .renewed = server.now(), .session = .{
+            .id = @splat(0xbc),
+            .clientid = 2,
+            .minor = 1,
+            .granted = granted_attrs,
+            .csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan,
+            .back_attrs = granted_attrs,
+            .back = .{ .conn = &conn2, .program = 0x40000000, .seq = 0 },
+        } };
+        var seq2: Nfs4.Server.Sequenced = .{ .body_at = 0, .count_at = 0, .conn = &conn2, .clientid = 2, .slot = 0 };
+        const granted = server.grant(fh, 0, &seq2);
+        try std.testing.expect(granted != null);
+        try std.testing.expect(granted.? != 0);
+        try std.testing.expectEqual(.revoked, server.delegs[0].?.state);
+        try std.testing.expectEqual(.held, server.delegs[granted.?].?.state);
+        server.freeDeleg(granted.?);
+    }
+}
+
+test "CB_RECALL rejected with BADHANDLE or BAD_STATEID frees on revocation only if the granting OPEN slot moved on (#18)" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    const session = &server.clients[0].?.session.?;
+    const fh = try server.export_dir.child(server.export_dir.root, "f");
+    var buf: [128]u8 = undefined;
+
+    // Case 1: granting slot already moved on before BADHANDLE -> freed instead of parked
+    session.slots[0].seq = 2;
+    server.delegs[0] = .{ .fh = fh, .gen = 11, .clientid = 1, .state = .recalled, .since = server.millis(), .open_slot = 0, .open_seq = 1 };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 0, .pending_gen = 11 };
+    server.callbackReply(&conn, try callbackReplyRecord(&buf, .badhandle, .ok));
+    server.delegs[0].?.since -= 4000;
+    server.sweepDelegs();
+    try std.testing.expectEqual(@as(?Nfs4.Server.Deleg, null), server.delegs[0]);
+    try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
+
+    // Case 2: granting slot had NOT moved on when BADHANDLE arrived -> parked even if slot moves later
+    const seq_before = session.slots[0].seq;
+    server.delegs[0] = .{ .fh = fh, .gen = 12, .clientid = 1, .state = .recalled, .since = server.millis(), .open_slot = 0, .open_seq = seq_before };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 6, .busy = true, .pending = 0, .pending_gen = 12 };
+    server.callbackReply(&conn, try callbackReplyRecord(&buf, .badhandle, .ok));
+    _ = try sequenceFlags(server, &conn); // slot moves on after the reply
+    server.delegs[0].?.since -= 4000;
+    server.sweepDelegs();
+    try std.testing.expect(server.delegs[0] != null);
+    try std.testing.expectEqual(.revoked, server.delegs[0].?.state);
+    try std.testing.expectEqual(Nfs4.seq4_status_recallable_state_revoked, try sequenceFlags(server, &conn) & Nfs4.seq4_status_recallable_state_revoked);
+    server.freeDeleg(0);
+
+    // Case 3: BAD_STATEID after slot moved on -> also freed rather than parked
+    const open_seq = session.slots[0].seq;
+    _ = try sequenceFlags(server, &conn);
+    server.delegs[0] = .{ .fh = fh, .gen = 13, .clientid = 1, .state = .recalled, .since = server.millis(), .open_slot = 0, .open_seq = open_seq };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 7, .busy = true, .pending = 0, .pending_gen = 13 };
+    server.callbackReply(&conn, try callbackReplyRecord(&buf, .bad_stateid, .ok));
+    server.delegs[0].?.since -= 4000;
+    server.sweepDelegs();
+    try std.testing.expectEqual(@as(?Nfs4.Server.Deleg, null), server.delegs[0]);
+}
+
+test "a non-Apple parked revoked delegation is dropped after courtesy_leases leases and clears 0x40 (#18)" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    const fh = try server.export_dir.child(server.export_dir.root, "f");
+
+    server.delegs[0] = .{
+        .fh = fh,
+        .gen = 11,
+        .clientid = 1,
+        .state = .revoked,
+        .revoked_at = server.millis() - (@as(i64, Nfs4.Server.courtesy_leases) * 3 - 1) * 1000,
+    };
+    server.sweepDelegs();
+    try std.testing.expect(server.delegs[0] != null);
+    try std.testing.expectEqual(Nfs4.seq4_status_recallable_state_revoked, try sequenceFlags(server, &conn) & Nfs4.seq4_status_recallable_state_revoked);
+
+    server.delegs[0].?.revoked_at = server.millis() - (@as(i64, Nfs4.Server.courtesy_leases) * 3 + 1) * 1000;
+    server.sweepDelegs();
+    try std.testing.expectEqual(@as(?Nfs4.Server.Deleg, null), server.delegs[0]);
+    try std.testing.expectEqual(0, try sequenceFlags(server, &conn) & Nfs4.seq4_status_recallable_state_revoked);
+}
+
+test "revoking a courtesy client's delegation preserves courtesy state and exposes 0x40 and DELEG_REVOKED (unless apple.com) (#18)" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+    try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "o", "f", 1, null)).status);
+    const fh = try server.export_dir.child(server.export_dir.root, "f");
+
+    for ([_]bool{ true, false }) |seq_flags| {
+        server.clients[0].?.seq_flags = seq_flags;
+        server.delegs[0] = .{ .fh = fh, .gen = if (seq_flags) 11 else 12, .clientid = 1, .state = .recalled, .since = server.millis() };
+        const sid = delegStateid(server, 0, server.delegs[0].?.gen);
+        server.clients[0].?.renewed = server.now() - 4;
+        _ = server.expire();
+        try std.testing.expect(server.clients[0].?.courtesy);
+
+        server.delegs[0].?.since -= 4000;
+        server.sweepDelegs();
+        try std.testing.expectEqual(.revoked, server.delegs[0].?.state);
+        try std.testing.expectEqual(@as(u32, 0), server.expire());
+        try std.testing.expect(server.clients[0].?.courtesy);
+
+        const flags = try sequenceFlags(server, &conn);
+        try std.testing.expect(!server.clients[0].?.courtesy);
+        try std.testing.expectEqual(if (seq_flags) Nfs4.seq4_status_recallable_state_revoked else @as(u32, 0), flags & Nfs4.seq4_status_recallable_state_revoked);
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.deleg_revoked), try testStateidStatus(&c, server, &conn, sid));
+        server.freeDeleg(0);
+    }
+}
+
+test "CB_RECALL write failure calls loseBackchannel and leaves delegation breaking with CB_PATH_DOWN (#18)" {
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(std.testing.io, .{ .sub_path = "f", .data = "hello" });
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .export_dir = try testExport(tmp.dir), .limits = .{ .lease = 3 } };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    conn.writer.interface = .failing;
+    const session = &server.clients[0].?.session.?;
+    session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5 };
+    const fh = try server.export_dir.child(server.export_dir.root, "f");
+
+    server.delegs[0] = .{
+        .fh = fh,
+        .gen = 11,
+        .clientid = 1,
+        .file = try tmp.dir.openFile(server.io, "f", .{}),
+        .state = .breaking,
+        .since = server.millis(),
+    };
+    server.sendRecalls(1);
+    try std.testing.expectEqual(@as(?*Connection, null), session.back.conn);
+    try std.testing.expect(!session.back.busy);
+    try std.testing.expect(server.delegs[0] != null);
+    try std.testing.expectEqual(.breaking, server.delegs[0].?.state);
+    try std.testing.expectEqual(Nfs4.nfs4.seq4_status_cb_path_down, try sequenceFlags(server, &conn) & Nfs4.nfs4.seq4_status_cb_path_down);
+
+    server.delegs[0].?.since -= 4000;
+    server.sweepDelegs();
+    try std.testing.expectEqual(.revoked, server.delegs[0].?.state);
+    try std.testing.expectEqual(Nfs4.nfs4.seq4_status_cb_path_down | Nfs4.seq4_status_recallable_state_revoked, try sequenceFlags(server, &conn));
+    server.freeDeleg(0);
 }

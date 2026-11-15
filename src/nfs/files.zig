@@ -254,17 +254,24 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
     s.hold();
     const held = s.ioOpen(sid, fh, seq.clientid);
-    const known = held != null or s.lookupDeleg(sid, fh, seq.clientid) != null;
+    const deleg = if (held == null) s.findDeleg(sid, fh, seq.clientid) else .none;
     const generation: Status = if (held) |h| h.status else .ok;
     s.release();
     if (generation != .ok) {
         log("  READ \"{s}\" with seqid {d} of an open that has moved on -> {t}", .{ fh.label(), sid.seqid, generation });
         return result(w, .read, generation);
     }
-    if (!anonymous and !bypass and !known) {
-        log("  READ \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
-        return result(w, .read, .bad_stateid);
-    }
+    if (!anonymous and !bypass and held == null) switch (deleg) {
+        .active => {},
+        .revoked => {
+            log("  READ \"{s}\" with a revoked delegation -> deleg_revoked", .{fh.label()});
+            return result(w, .read, .deleg_revoked);
+        },
+        .none => {
+            log("  READ \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
+            return result(w, .read, .bad_stateid);
+        },
+    };
     if (extended.specialRead(s, sid, fh, seq.clientid)) |special| if (special != .ok) {
         log("  READ \"{s}\" with the anonymous stateid -> {t}", .{ fh.label(), special });
         return result(w, .read, special);
@@ -519,9 +526,14 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
         if (special != .ok) return result(w, .copy, special);
     } else {
         s.hold();
-        const known = s.ioOpen(ssid, src, seq.clientid) != null or s.lookupDeleg(ssid, src, seq.clientid) != null;
+        const open_ok = s.ioOpen(ssid, src, seq.clientid) != null;
+        const deleg = if (!open_ok) s.findDeleg(ssid, src, seq.clientid) else .none;
         s.release();
-        if (!known) return result(w, .copy, .bad_stateid);
+        if (!open_ok) switch (deleg) {
+            .active => {},
+            .revoked => return result(w, .copy, .deleg_revoked),
+            .none => return result(w, .copy, .bad_stateid),
+        };
     }
     var in = s.export_dir.openFile(s.io, src) catch |err| return result(w, .copy, switch (err) {
         error.Access => .access,
