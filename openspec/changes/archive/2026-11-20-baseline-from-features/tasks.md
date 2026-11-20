@@ -8,14 +8,14 @@
 
 ## 2. features.md becomes the narrative
 
-- [ ] 2.1 Rewrite docs/features.md:
+- [x] 2.1 Rewrite docs/features.md:
   - each section keeps its user story, reasons, measurements and origins, and links to `../openspec/specs/<capability>/spec.md`;
   - remove every sentence that only restates a requirement;
   - keep the *Known limits* heading so the `#known-limits` anchor survives;
   - add the spec baseline commit to *Evidence*.
 
   Verify: every capability is linked at least once (`rg -o 'openspec/specs/[a-z0-9-]+' docs/features.md | sort -u` lists all 15), and the file is shorter than 283 lines.
-- [ ] 2.2 Correct the features.md claims that verification found wrong. Verify each against the cited code:
+- [x] 2.2 Correct the features.md claims that verification found wrong. Verify each against the cited code:
   - "never lowers `maxread`": it is a fixed 1 MiB, the response limit minus 4 KiB;
   - COPY: barge caps each COPY at 4 MiB, and the client re-issues COPY for the remainder;
   - cutover.sh unmounts and remounts the Mac itself, and rollback lives in its comments;
@@ -29,22 +29,22 @@
   - handles survive restarts only while the export order in the exports table is unchanged;
   - the owner override covers data operations only, and WRITE does no mode check;
   - the squash defaults: binary none, OpenRC 501:1000.
-- [ ] 2.3 Move developer tooling (unit tests, `test-build`, probes, the `part-13` branch) from features.md's *Maintaining barge* to docs/GUIDE.md, since no spec covers it. Verify that GUIDE.md names `zig build test`, `zig build test-build` and `tools/README.md`.
+- [x] 2.3 Move developer tooling (unit tests, `test-build`, probes, the `part-13` branch) from features.md's *Maintaining barge* to docs/GUIDE.md, since no spec covers it. Verify that GUIDE.md names `zig build test`, `zig build test-build` and `tools/README.md`.
 
 ## 3. Workflow rule and links
 
-- [ ] 3.1 Rewrite AGENTS.md:
+- [x] 3.1 Rewrite AGENTS.md:
   - behaviour changes start as an OpenSpec change whose delta specs are the record;
   - update features.md only when a reason, measurement, origin or known limit changes;
   - keep features.md short and free of ambiguity, gaps, contradictions and duplication with the specs.
 
   Verify: AGENTS.md no longer says "ALWAYS update docs/features.md when adding new features".
-- [ ] 3.2 Fix the README links (`README.md:6`, `:68`, `:159`): "Features in depth" stays on features.md, add a "Specs" link to `openspec/specs/`, and point the line 159 known-limits link at the surviving anchor. Verify that each link target and anchor exists. A link check with `lychee --offline README.md docs/*.md`, or rg on the targets, is enough.
-- [ ] 3.3 Fix the `docs/GUIDE.md:4` and `:40` links: behaviour lives in `openspec/specs/`, and reasons and measurements stay in features.md. Verify the same way as 3.2.
+- [x] 3.2 Fix the README links (`README.md:6`, `:68`, `:159`): "Features in depth" stays on features.md, add a "Specs" link to `openspec/specs/`, and point the line 159 known-limits link at the surviving anchor. Verify that each link target and anchor exists. A link check with `lychee --offline README.md docs/*.md`, or rg on the targets, is enough.
+- [x] 3.3 Fix the `docs/GUIDE.md:4` and `:40` links: behaviour lives in `openspec/specs/`, and reasons and measurements stay in features.md. Verify the same way as 3.2.
 
 ## 4. OpenSpec configuration
 
-- [ ] 4.1 Fill `context` in `openspec/config.yaml` with:
+- [x] 4.1 Fill `context` in `openspec/config.yaml` with:
   - the NAS: WD EX2, one ARMv7 core, 512 MB, 32-bit, Alpine, kernel 6.12;
   - Zig 0.17.1;
   - CI runs unit tests on macOS, so the Linux-only paths are checked only by probes;
@@ -52,7 +52,7 @@
   - never restart the service unattended while #7 is open.
 
   Verify: `openspec instructions specs --change baseline-from-features --json` shows the context.
-- [ ] 4.2 Add `rules.specs`:
+- [x] 4.2 Add `rules.specs`:
   - measurements go only in features.md;
   - name observable interfaces, not Zig internals;
   - state platform scope (Linux build or macOS build) where behaviour differs;
@@ -62,7 +62,7 @@
 
 ## 5. Test coverage gaps
 
-- [ ] 5.1 File one Forgejo issue listing the requirements verification found untested. Verify the issue exists and links this change. The requirements:
+- [x] 5.1 File one Forgejo issue listing the requirements verification found untested. Verify the issue exists and links this change. The requirements:
   - **read-path:** grant sizes and maxread, zero-copy READ, 4 GiB round trip, shrink mid-send, default workers, TCP_NODELAY, REP_TOO_BIG cut.
   - **client-state:** aborted compound slot rollback, CLIENTID_BUSY, 1,024-open capacity, LOCKT conflict release, removed-while-open WRITE/OPEN_DOWNGRADE/LOCKU/DELEGRETURN.
   - **locking:** LOCK GRACE, lock stateid with COPY, locks not applied to the filesystem.
@@ -81,11 +81,12 @@
 
 ## 6. tv-port skill (agents-setup repository)
 
-- [ ] 6.1 In `~/projects/agents-setup/skills/tv-port/references/docs.md` and `SKILL.md` (description and step 1 of the docs phase): when `openspec list --json` reports a root, record behaviour as OpenSpec specs and keep `docs/features.md` as narrative; otherwise keep the current features.md format. Verify with `rg -n 'openspec' skills/tv-port`, and commit in agents-setup following its own flow.
+- [x] 6.1 In `~/projects/agents-setup/skills/tv-port/references/docs.md` and `SKILL.md` (description and step 1 of the docs phase): when `openspec list --json` reports a root, record behaviour as OpenSpec specs and keep `docs/features.md` as narrative; otherwise keep the current features.md format. Verify with `rg -n 'openspec' skills/tv-port`, and commit in agents-setup following its own flow.
 
 ## 7. Integration
 
-- [ ] 7.1 Run `openspec validate baseline-from-features --strict`, `zig build test` (unchanged code, as a sanity check) and the link checks from 3.2–3.3 together. All pass.
+- [x] 7.1 Run `openspec validate baseline-from-features --strict`, `zig build test` (unchanged code, as a sanity check) and the link checks from 3.2–3.3 together. All pass.
+  Result (2026-11-20): validate and link checks pass (links into `openspec/specs/` resolve to this change's specs until archive). `zig build test` failed once with no source change, and the same test binary with that seed (0xeda33e77) then passed in five reruns, as did two further `zig build test` runs. The flake predates this change and is not attributed to a test yet.
 
 ## Workflow follow-up
 

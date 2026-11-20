@@ -3,7 +3,7 @@
 <p align="center">
   <b>Stage:</b> beta · <b>Target:</b> personal, the code of a tutorial · <b>License:</b> <a href="LICENSE">Apache-2.0</a>
   <br>
-  <a href="#installation">Installation</a> · <a href="#usage">Usage</a> · <a href="#configuration">Configuration</a> · <a href="docs/features.md">Features in depth</a> · <a href="docs/GUIDE.md">Developer guide</a>
+  <a href="#installation">Installation</a> · <a href="#usage">Usage</a> · <a href="#configuration">Configuration</a> · <a href="openspec/specs/">Specs</a> · <a href="docs/features.md">Features in depth</a> · <a href="docs/GUIDE.md">Developer guide</a>
 </p>
 
 ```console
@@ -65,7 +65,7 @@ the NAS since 2026-11-09.
 - Stores the extended attributes a Mac writes through a `namedattr` mount as the file's
   `user.*` xattrs, instead of `._` AppleDouble files.
 
-Each feature, with its measurements and reasons, is in [docs/features.md](docs/features.md).
+What barge must do, requirement by requirement, is in [openspec/specs](openspec/specs/); why, with the measurements behind it, is in [docs/features.md](docs/features.md).
 
 ## Comparison
 
