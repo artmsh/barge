@@ -1,0 +1,116 @@
+## Purpose
+
+Read delegations let clients cache files without asking again. They are recalled promptly whenever the file changes on the NAS or through another client, and revoked safely when a client does not answer.
+
+## ADDED Requirements
+
+### Requirement: Read delegations for read opens
+barge SHALL grant read delegations only for opens without write access, and only to a client whose session has a back channel. A write open SHALL NOT receive a delegation. Delegations SHALL be switchable off (`BARGE_DELEGATIONS=0` in `/etc/conf.d/barge`). Delegations exist only in Linux builds.
+
+#### Scenario: Repeated open/read/close
+- **WHEN** a client with a back channel opens a file read-only
+- **THEN** OPEN returns a read delegation
+
+#### Scenario: Write open
+- **WHEN** a client opens a file for writing
+- **THEN** OPEN returns no delegation
+
+#### Scenario: Delegations disabled
+- **GIVEN** `BARGE_DELEGATIONS=0`
+- **WHEN** any client opens a file
+- **THEN** no delegation is granted
+
+### Requirement: Local writes recall delegations
+Each delegated file SHALL be guarded so that any open for writing on the NAS (shell, rsync, torrent client) triggers a CB_RECALL to the holder before the writer proceeds.
+
+#### Scenario: NAS-side append
+- **WHEN** a process on the NAS opens a delegated file for writing
+- **THEN** barge sends CB_RECALL to the holder, and releases its kernel lease when the delegation is returned or revoked
+
+### Requirement: Rename and unlink recall delegations
+A rename onto, a rename of, an unlink of, or an attribute change to a delegated file on the NAS SHALL trigger a recall as soon as the inode's change notification arrives. A periodic sweep SHALL catch lost notifications by checking the kernel lease and the ctime, every `min(10, max(1, lease/3))` seconds.
+
+#### Scenario: Write-then-rename
+- **WHEN** rsync on the NAS renames a new file over a delegated file
+- **THEN** barge recalls the delegation, and the client then reads the new file
+
+#### Scenario: Lost notification
+- **WHEN** the change notification for a delegated file is lost
+- **THEN** the periodic sweep detects the change and recalls within the sweep interval
+
+### Requirement: Watching costs scale with delegations, not directory size
+Change detection SHALL watch delegated inodes, not directories, so that activity in a large directory wakes barge only for delegated files.
+
+#### Scenario: Folder of 4,000 files
+- **WHEN** one file of a 4,000-file folder is delegated and other files in the folder change
+- **THEN** barge does no recall work for those changes
+
+### Requirement: Callback security and versioning
+CB_COMPOUND SHALL carry AUTH_SYS credentials and the session's own minor version.
+
+#### Scenario: Linux 4.2 callback
+- **WHEN** barge recalls a delegation from a Linux 4.2 client
+- **THEN** the callback uses AUTH_SYS and minor version 2, and the client accepts it
+
+### Requirement: Revocation after an unanswered lease
+A recall not answered within one lease SHALL be revoked at the next sweep. Revocation SHALL release the local guard so that a blocked writer proceeds, and SHALL keep the delegation as revoked without blocking new grants.
+
+#### Scenario: Holder never returns
+- **WHEN** a client does not return a recalled delegation within one lease
+- **THEN** the NAS-side writer proceeds and the delegation becomes revoked
+
+### Requirement: Revoked delegations are reported
+While a revoked delegation is kept, SEQUENCE SHALL set `SEQ4_STATUS_RECALLABLE_STATE_REVOKED` (`0x40`) for its client. The delegation stateid SHALL answer NFS4ERR_DELEG_REVOKED on TEST_STATEID, READ, READ_PLUS, SEEK, as a COPY/CLONE source, and on OPEN `CLAIM_DELEGATE_CUR` / `CLAIM_DELEG_CUR_FH`. FREE_STATEID or DELEGRETURN SHALL free it. Otherwise it SHALL be dropped after 10 leases.
+
+#### Scenario: Client purges after revocation
+- **WHEN** a client with a revoked delegation sends SEQUENCE, then TEST_STATEID, then FREE_STATEID
+- **THEN** SEQUENCE carries `0x40`, TEST_STATEID reports DELEG_REVOKED, and after FREE_STATEID the flag clears
+
+### Requirement: Stale-session recall rejections free immediately
+A CB_RECALL rejected with BADHANDLE or BAD_STATEID after the granting OPEN's session slot has moved on SHALL be freed, not kept as revoked, when it is revoked a lease later. A BADHANDLE for an inode with no links left SHALL free it at once.
+
+#### Scenario: Client already forgot the delegation
+- **WHEN** the client answers CB_RECALL with BAD_STATEID after a later request on the OPEN's slot
+- **THEN** a lease later the delegation is freed rather than parked, and no `0x40` is announced for it
+
+### Requirement: Revocation keeps courtesy state
+Revoking a delegation SHALL NOT release the client's other courtesy state.
+
+#### Scenario: Paused client
+- **WHEN** a courtesy client's delegation is revoked
+- **THEN** its opens and session remain and revive on its next SEQUENCE
+
+### Requirement: Back channel follows the connection
+When the back-channel connection closes, or a CB_RECALL write on it fails, barge SHALL mark the back channel down and send no further recalls on it. While it is down, SEQUENCE SHALL carry `SEQ4_STATUS_CB_PATH_DOWN` for a session that asked for a back channel at CREATE_SESSION, unless the client is a Mac.
+
+#### Scenario: Connection reset
+- **WHEN** a Linux client's TCP connection is killed and the client reconnects
+- **THEN** its SEQUENCE replies carry CB_PATH_DOWN until it binds a back channel
+
+### Requirement: Pending recalls resume after BIND_CONN_TO_SESSION
+A recall waiting for a back channel SHALL be sent over the connection the client binds with BIND_CONN_TO_SESSION, starting 20 ms after the bind. A recall still unanswered one lease after it began SHALL be revoked.
+
+#### Scenario: Recall after rebind
+- **WHEN** a recall is pending and the client binds a new back channel
+- **THEN** the recall is sent on it about 20 ms later, and the client returns the delegation
+
+### Requirement: Callback DELAY is retried
+A callback answered NFS4ERR_DELAY SHALL be retried after 100 ms, doubling up to 2 s. The retry SHALL reuse the CB_SEQUENCE sequence id when CB_SEQUENCE did not run or failed with an error other than RETRY_UNCACHED_REP or SEQ_FALSE_RETRY. A recall whose connection closed before its reply SHALL also reuse it.
+
+#### Scenario: Client busy
+- **WHEN** the client answers CB_SEQUENCE with NFS4ERR_DELAY
+- **THEN** barge resends the callback with the same sequence id after 100 ms, then 200 ms, and so on up to 2 s
+
+### Requirement: Macs never get back-channel status flags
+A client whose EXCHANGE_ID implementation domain is `apple.com` SHALL never be sent `CB_PATH_DOWN` or `RECALLABLE_STATE_REVOKED` in SEQUENCE. Its revoked delegations SHALL be kept beyond 10 leases until DELEGRETURN, FREE_STATEID or client release.
+
+#### Scenario: Mac loses its connection
+- **WHEN** a Mac's back channel goes down and one of its delegations is recalled
+- **THEN** the recall is revoked at once, SEQUENCE carries neither CB_PATH_DOWN nor `0x40`, and its stateid answers DELEG_REVOKED until DELEGRETURN
+
+### Requirement: Single back channel per session
+The back channel SHALL be the connection most recently bound for it. When that connection closes, barge SHALL NOT fall back to an older connection.
+
+#### Scenario: nconnect
+- **WHEN** a Linux client mounts with `nconnect` and offers only its first connection for callbacks
+- **THEN** recalls go over that connection
