@@ -5,3 +5,6 @@ __pycache__/
 
 .zig-cache/
 zig-pkg/
+.claude
+.agents
+skills-lock.json
