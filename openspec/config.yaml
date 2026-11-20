@@ -1,32 +1,25 @@
 schema: spec-driven
 
-# Project context (optional)
-# Add only constraints that should guide OpenSpec artifacts and workflows.
-# Include constraints an agent cannot infer by reading the code.
-# Keep general project documentation and discoverable codebase facts out.
-# Example:
-#   context: |
-#     Designs and tasks must cover Windows, macOS, and Linux
-#     Write all artifacts in Spanish
+context: |
+  barge serves one NAS: a WD EX2 with one ARMv7 core, 512 MB RAM and a 32-bit
+  address space, running Alpine on a self-built Linux 6.12 kernel, as root on
+  port 2049 under OpenRC. Toolchain: Zig 0.17.1, cross-built for
+  arm-linux-musleabi with CPU generic+v7a.
+  Clients: macOS 27 at NFSv4.1 (namedattr mounts), Linux 6.17/6.18 at NFSv4.2,
+  and the owner's own NFSv4.2 clients built on tender.
+  CI runs `zig build test` on macOS, so Linux-only paths (delegations, kernel
+  handles, squash, xattrs, allocation, CLONE, copy_file_range) are verified
+  only by probes on Linux hosts or the NAS; plan those probes explicitly.
+  The service must never be restarted unattended while issue #7 (macOS
+  restart recovery loop) is open; CI installs but never restarts.
+  docs/features.md holds the reasons, measurements and origins behind the
+  specs; openspec/specs holds the behaviour.
 
-# Per-artifact rules (optional)
-# Add custom rules for specific artifacts.
-# Example:
-#   rules:
-#     proposal:
-#       - Keep proposals under 500 words
-#       - Always state what is out of scope
-#     tasks:
-#       - Break tasks into chunks of max 2 hours
-
-# Per-operation guidance (optional)
-# Add advisory guidance for how apply and archive work should be conducted.
-# This is separate from artifact rules above.
-# Example:
-#   operations:
-#     apply:
-#       guidance:
-#         - Keep test summaries concise
-#     archive:
-#       guidance:
-#         - Summarize the archive outcome before finishing
+rules:
+  specs:
+    - Measurements (MB/s, ms, compound counts) go in docs/features.md, never in a requirement
+    - Name observable interfaces (wire codes, attributes, files, BARGE_* settings), not Zig functions or types
+    - State the platform scope (Linux build or macOS build) when behaviour differs between them
+    - Put Mac- or Linux-client quirks in scenarios, not in the requirement statement
+  tasks:
+    - When a change alters a reason, a measurement, an origin or a known limit, include a task to update docs/features.md and link the affected spec

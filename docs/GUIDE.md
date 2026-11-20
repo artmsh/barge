@@ -1,7 +1,9 @@
 # barge developer guide
 
-Moved from the README on 2026-11-11. What barge does and why, with known limits, is in
-[features.md](features.md); the NAS service is in [nas/openrc](../nas/openrc/README.md).
+Moved from the README on 2026-11-11. What barge must do is in [openspec/specs](../openspec/specs/),
+one spec per capability; why, with measurements and known limits, is in [features.md](features.md); the
+NAS service is in [nas/openrc](../nas/openrc/README.md). A behaviour change starts as an OpenSpec
+change (`openspec new change <name>`), whose delta specs are archived into `openspec/specs/`.
 
 ## Layout
 
@@ -37,7 +39,17 @@ The [tools guide](../tools/README.md) lists experiment groups and invocation exa
 Branch `part-13` holds the clean per-part trees of the tutorial (Parts 6 to 13); `main`
 is Part 13 with every exercise merged in, plus the production work the tutorial does not
 cover (issues #1-#9: squash, SETATTR, locks, named attributes, NFSv4.2 extras, CI).
-[features.md](features.md) says what barge does and why, with known limits.
+
+## Tests and probes
+
+`zig build test` drives `compound()` against a temporary directory and runs in CI on macOS, so
+delegations, kernel handles, squash, xattrs, allocation, CLONE and `copy_file_range` are covered only by
+the probes, on Linux or the NAS. `zig build test-build -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a`
+builds the same tests to run on the NAS, the back-channel ones included. The probes and benchmarks that
+reproduce each measurement in [features.md](features.md) are grouped by topic in the
+[tools guide](../tools/README.md); the `tools/protocol/*acceptance.py` probes need a disposable export.
+Branch `part-13` holds the tutorial's own tree for each of Parts 6–13, so a regression can be bisected
+against the tutorial before the exercises and production work on `main`.
 
 ## Clients
 
