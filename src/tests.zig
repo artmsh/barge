@@ -2295,6 +2295,22 @@ test "WRITE and SETATTR of size with the bypass or anonymous stateid after the l
 
     // the mode: the squashed group may only read "ro"
     try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"ro"}, .write, bypass));
+    // and only read its named attributes: a WRITE of one with either special value is refused too (dk 1931)
+    try server.rootExport().xattrSetAs(null, try server.rootExport().child(server.rootExport().root, "ro"), "com.test", "v", .any);
+    for ([_]Nfs4.Server.Stateid{ anonymous, bypass }) |special| {
+        const a = try c.begin(server, 5);
+        try lookupPath(a, &.{"ro"});
+        try a.word(@backingInt(Nfs4.Op.openattr));
+        try a.word(0);
+        try a.word(@backingInt(Nfs4.Op.lookup));
+        try a.bytes("com.test");
+        try a.word(@backingInt(Nfs4.Op.write));
+        try writeSid(a, special);
+        try a.hyper(0);
+        try a.word(2);
+        try a.bytes("XY");
+        try std.testing.expectEqual(@backingInt(Nfs4.Status.access), (try c.run(server, &conn)).status);
+    }
 
     // another owner's deny-write open refuses both values
     {
@@ -3776,9 +3792,9 @@ test "the holder's own WRITE, SETATTR and RENAME keep its delegation; a writer l
     try std.testing.expectEqual(.held, server.delegs[i].?.state);
 
     // another client changes the file while the holder's change runs: DELAY, and a recall
-    const mine = try server.changeBegin(fh, 1);
+    const mine = try server.changeBegin(fh, 1, .data);
     try std.testing.expect(server.delegs[i].?.unleased);
-    try std.testing.expectError(error.WouldBlock, server.changeBegin(fh, 2));
+    try std.testing.expectError(error.WouldBlock, server.changeBegin(fh, 2, .data));
     try std.testing.expect(server.delegs[i].?.state != .held);
     server.changeEnd(mine);
     server.freeDeleg(i);
@@ -3790,7 +3806,7 @@ test "the holder's own WRITE, SETATTR and RENAME keep its delegation; a writer l
     try std.testing.expectEqual(1, again.deleg);
     const fh2 = try server.rootExport().child(server.rootExport().root, "n");
     const j = heldDeleg(server, fh2).?;
-    const change = try server.changeBegin(fh2, 1);
+    const change = try server.changeBegin(fh2, 1, .data);
     const nas = try tmp.dir.openFile(std.testing.io, "n", .{ .mode = .write_only });
     server.changeEnd(change);
     nas.close(std.testing.io);
@@ -3804,18 +3820,18 @@ test "the holder's own WRITE, SETATTR and RENAME keep its delegation; a writer l
     server.recalled_files = @splat(null);
 
     // another client's change that began first: no grant while it runs
-    const theirs = try server.changeBegin(fh2, 2);
+    const theirs = try server.changeBegin(fh2, 2, .data);
     try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "mac3", "n", 1, null)).deleg);
     server.changeEnd(theirs);
     try std.testing.expectEqual(1, (try openAs(&c, server, &conn, "mac4", "n", 1, null)).deleg);
     const k = heldDeleg(server, fh2).?;
-    const after = try server.changeBegin(fh2, 1);
+    const after = try server.changeBegin(fh2, 1, .data);
     try std.testing.expect(server.delegs[k].?.unleased);
     server.changeEnd(after);
     try std.testing.expect(!server.delegs[k].?.unleased);
     // another client's change while the lease is in place (a RENAME or a
     // chmod breaks none): DELAY, and the delegation is recalled first
-    try std.testing.expectError(error.WouldBlock, server.changeBegin(fh2, 2));
+    try std.testing.expectError(error.WouldBlock, server.changeBegin(fh2, 2, .meta));
     try std.testing.expect(server.delegs[k].?.state != .held);
     for (server.changing) |entry| try std.testing.expect(entry == null);
     server.freeDeleg(k);
@@ -3823,8 +3839,256 @@ test "the holder's own WRITE, SETATTR and RENAME keep its delegation; a writer l
     // other client's retry goes through instead of waiting on the next one
     server.clients[0].?.session.?.back = .{ .conn = &conn, .program = 0x40000000, .seq = 0 };
     try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "mac6", "n", 1, null)).deleg);
-    const retry = try server.changeBegin(fh2, 2);
+    const retry = try server.changeBegin(fh2, 2, .meta);
     server.changeEnd(retry);
+}
+
+test "COMMIT syncs a regular file even one its owner may only read, and refuses a directory without opening it (dk 1931)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "ro", .data = "hello" });
+    try tmp.dir.setFilePermissions(io, "ro", .fromMode(0o444), .{});
+    try tmp.dir.createDir(io, "d", .default_dir);
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+    for ([_]struct { []const u8, Nfs4.Status }{ .{ "ro", .ok }, .{ "d", .isdir } }) |case| {
+        const a = try c.begin(server, 3);
+        try lookupPath(a, &.{case[0]});
+        try a.word(@backingInt(Nfs4.Op.commit));
+        try a.hyper(0);
+        try a.word(0);
+        try std.testing.expectEqual(@backingInt(case[1]), (try c.run(server, &conn)).status);
+    }
+}
+
+fn sizeZeroAttrs(a: *Xdr.Writer) !void {
+    try a.word(1);
+    try a.word(1 << 4); // bit 4: size
+    try a.bytes(&@as([8]u8, @splat(0)));
+}
+
+/// Another client's (clientid 2) held read delegation on `fh`, with a
+/// descriptor and lease of its own, as grant leaves one.
+fn otherDeleg(server: *Nfs4.Server, fh: Export.Fh) !usize {
+    const file = try server.rootExport().openFile(server.io, fh);
+    try std.testing.expect(Nfs4.Server.lease(file));
+    const watch = server.watchInode(file).?;
+    for (&server.delegs, 0..) |*entry, i| if (entry.* == null) {
+        entry.* = .{ .fh = fh, .gen = server.next_gen, .clientid = 2, .file = file, .watch = watch, .seen = Nfs4.Server.seenOf(file).? };
+        server.next_gen += 1;
+        return i;
+    };
+    return error.NoSpace;
+}
+
+/// WRITE "x" at `offset` of root's `name` with `sid`, FILE_SYNC4; the compound's status.
+fn writeAt(c: *Comp, server: *Nfs4.Server, conn: *Connection, name: []const u8, sid: Nfs4.Server.Stateid, offset: u64) !u32 {
+    const a = try c.begin(server, 3);
+    try lookupPath(a, &.{name});
+    try a.word(@backingInt(Nfs4.Op.write));
+    try writeSid(a, sid);
+    try a.hyper(offset);
+    try a.word(2);
+    try a.bytes("x");
+    return (try c.run(server, conn)).status;
+}
+
+fn expectLeased(server: *const Nfs4.Server, i: usize) !void {
+    const linux = std.os.linux;
+    const d = server.delegs[i].?;
+    try std.testing.expectEqual(.held, d.state);
+    try std.testing.expect(!d.unleased);
+    try std.testing.expectEqual(@as(usize, linux.F.RDLCK), linux.fcntl(d.file.?.handle, linux.F.GETLEASE, 0));
+}
+
+test "the holder's COMMIT, truncating OPEN, failed WRITE and LINK keep its delegation and lease; an event from before the grant is ignored, a chmod from outside after the holder's change is not; the holder's REMOVE of the last name recalls it (dk 1931)" {
+    if (!Nfs4.delegations) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const io = std.testing.io;
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "a", "b", "x", "y" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "hello" });
+    var conn: Connection = undefined;
+    try delegServer(server, tmp.dir, &conn);
+    defer _ = linux.close(server.notify);
+    var c: Comp = .{};
+    const exp = server.rootExport();
+
+    // a chmod before the grant whose inotify event is read after it: the inode is as the grant recorded it
+    try tmp.dir.setFilePermissions(io, "a", .fromMode(0o640), .{});
+    try std.testing.expectEqual(1, (try openAs(&c, server, &conn, "mac", "a", 1, null)).deleg);
+    const fa = try exp.child(exp.root, "a");
+    const i = heldDeleg(server, fa).?;
+    server.fileChanged(server.delegs[i].?.watch, "had its links, mode or times changed");
+    try expectLeased(server, i);
+
+    // COMMIT fsyncs a read-only descriptor: no change, and the lease never moves
+    var a = try c.begin(server, 3);
+    try lookupPath(a, &.{"a"});
+    try a.word(@backingInt(Nfs4.Op.commit));
+    try a.hyper(0);
+    try a.word(0);
+    try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    try expectLeased(server, i);
+
+    // OPEN with size 0 truncates under a lifted lease and takes it back
+    const rw = try openAs(&c, server, &conn, "mac", "a", 3, sizeZeroAttrs);
+    try std.testing.expectEqual(0, rw.status);
+    try std.testing.expectEqual(0, (try Export.statAt(tmp.dir.handle, "a")).size);
+    try expectLeased(server, i);
+
+    // a WRITE that fails once the lease is lifted (past the largest file) still takes it back
+    try std.testing.expect(try writeAt(&c, server, &conn, "a", rw.sid, 1 << 62) != 0);
+    try expectLeased(server, i);
+    try std.testing.expectEqual(0, try writeAt(&c, server, &conn, "a", rw.sid, 0));
+    try expectLeased(server, i);
+
+    // LINK by the holder moves the link count: its event is the holder's own
+    a = try c.begin(server, 5);
+    try lookupPath(a, &.{"a"});
+    try a.word(@backingInt(Nfs4.Op.savefh));
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.link));
+    try a.bytes("a2");
+    try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    server.fileChanged(server.delegs[i].?.watch, "had its links, mode or times changed");
+    server.sweepDelegs();
+    try expectLeased(server, i);
+    // a change that breaks no lease (RENAME, LINK, chmod, a named attribute) keeps it in place while it runs
+    const meta = try server.changeBegin(fa, 1, .meta);
+    try expectLeased(server, i);
+    server.changeEnd(meta);
+    try expectLeased(server, i);
+
+    // a chmod on the NAS after it moves the mode the holder's change left: not the holder's
+    try tmp.dir.setFilePermissions(io, "a", .fromMode(0o600), .{});
+    server.fileChanged(server.delegs[i].?.watch, "had its links, mode or times changed");
+    try std.testing.expect(server.delegs[i].?.state != .held);
+    server.freeDeleg(i);
+    server.recalled_files = @splat(null);
+    server.clients[0].?.session.?.back = .{ .conn = &conn, .program = 0x40000000, .seq = 0 };
+
+    // REMOVE of the file's last name by the holder: recalled, so the inode is freed, but no hold-off on new grants
+    try std.testing.expectEqual(1, (try openAs(&c, server, &conn, "mac", "b", 1, null)).deleg);
+    const fb = try exp.child(exp.root, "b");
+    const j = heldDeleg(server, fb).?;
+    a = try c.begin(server, 2);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.remove));
+    try a.bytes("b");
+    try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    try std.testing.expect(server.delegs[j].?.state != .held);
+    try std.testing.expectEqualStrings("its holder removed the file", server.delegs[j].?.why);
+    for (server.recalled_files) |entry| try std.testing.expect(entry == null);
+    server.freeDeleg(j);
+    server.clients[0].?.session.?.back = .{ .conn = &conn, .program = 0x40000000, .seq = 0 };
+
+    // RENAME of another file over the holder's: its last name gone, recalled too
+    try std.testing.expectEqual(1, (try openAs(&c, server, &conn, "mac", "x", 1, null)).deleg);
+    const fx = try exp.child(exp.root, "x");
+    const x = heldDeleg(server, fx).?;
+    a = try c.begin(server, 4);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.savefh));
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.rename));
+    try a.bytes("y");
+    try a.bytes("x");
+    try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    try std.testing.expect(server.delegs[x].?.state != .held);
+    try std.testing.expectEqualStrings("its holder removed the file", server.delegs[x].?.why);
+    server.freeDeleg(x);
+    for (server.changing) |entry| try std.testing.expect(entry == null);
+}
+
+test "a second holder is recalled before the holder's WRITE, which then goes ahead with the delegation kept; the holder writes back during its own recall; a full table of changes and a directory's mode refuse before any recall (dk 1931)" {
+    if (!Nfs4.delegations) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const io = std.testing.io;
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    try tmp.dir.writeFile(io, .{ .sub_path = "c", .data = "hello" });
+    try tmp.dir.createDir(io, "locked", .default_dir);
+    try tmp.dir.writeFile(io, .{ .sub_path = "locked/f", .data = "hello" });
+    var conn: Connection = undefined;
+    try delegServer(server, tmp.dir, &conn);
+    defer _ = linux.close(server.notify);
+    var c: Comp = .{};
+    const exp = server.rootExport();
+    const delay = @backingInt(Nfs4.Status.delay);
+
+    try std.testing.expectEqual(1, (try openAs(&c, server, &conn, "mac", "c", 1, null)).deleg);
+    const rw = try openAs(&c, server, &conn, "mac", "c", 3, null);
+    try std.testing.expectEqual(0, rw.status);
+    const fc = try exp.child(exp.root, "c");
+    const k = heldDeleg(server, fc).?;
+    const o = try otherDeleg(server, fc);
+
+    // COMMIT changes nothing: the other client's delegation stays
+    var a = try c.begin(server, 3);
+    try lookupPath(a, &.{"c"});
+    try a.word(@backingInt(Nfs4.Op.commit));
+    try a.hyper(0);
+    try a.word(0);
+    try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    try std.testing.expectEqual(.held, server.delegs[o].?.state);
+
+    // the other holder is recalled first and the WRITE waits; the holder's delegation stays
+    try std.testing.expectEqual(delay, try writeAt(&c, server, &conn, "c", rw.sid, 0));
+    try std.testing.expect(server.delegs[o].?.state != .held);
+    try expectLeased(server, k);
+    // it returns its delegation; the retry writes and the holder keeps its own
+    server.freeDeleg(o);
+    try std.testing.expectEqual(0, try writeAt(&c, server, &conn, "c", rw.sid, 0));
+    try expectLeased(server, k);
+
+    // a recall of the holder's own delegation: its cached writes still go ahead, the lease let go
+    try std.testing.expectError(error.WouldBlock, server.changeBegin(fc, 2, .meta));
+    try std.testing.expect(server.delegs[k].?.state != .held);
+    try std.testing.expectEqual(0, try writeAt(&c, server, &conn, "c", rw.sid, 1));
+    try std.testing.expect(server.delegs[k].?.unleased);
+    try std.testing.expectEqual(@as(usize, linux.F.UNLCK), linux.fcntl(server.delegs[k].?.file.?.handle, linux.F.GETLEASE, 0));
+    try std.testing.expectEqual(0, try writeAt(&c, server, &conn, "c", rw.sid, 2));
+    server.freeDeleg(k);
+    server.recalled_files = @splat(null);
+    server.clients[0].?.session.?.back = .{ .conn = &conn, .program = 0x40000000, .seq = 0 };
+
+    // every entry of the changes table taken: DELAY
+    const ff = try exp.child(try exp.child(exp.root, "locked"), "f");
+    server.changing = @splat(.{ .fh = ff, .clientid = 9, .n = 1 });
+    try std.testing.expectEqual(delay, try writeAt(&c, server, &conn, "c", rw.sid, 0));
+    server.changing = @splat(null);
+
+    // another client's REMOVE in a directory whose mode refuses it: ACCESS, and nothing recalled
+    const st = try Export.statAt(tmp.dir.handle, "locked");
+    try tmp.dir.setFilePermissions(io, "locked", .fromMode(0o750), .{});
+    try tmp.dir.setFilePermissions(io, "locked/f", .fromMode(0o640), .{});
+    const p = try otherDeleg(server, ff);
+    server.setSquash(.{ .uid = st.uid +% 4242, .gid = st.gid });
+    a = try c.begin(server, 3);
+    try lookupPath(a, &.{"locked"});
+    try a.word(@backingInt(Nfs4.Op.remove));
+    try a.bytes("f");
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.access), (try c.run(server, &conn)).status);
+    try std.testing.expectEqual(.held, server.delegs[p].?.state);
+    // a REMOVE with the delegated file itself as the directory: NOTDIR, and nothing recalled
+    a = try c.begin(server, 4);
+    try lookupPath(a, &.{ "locked", "f" });
+    try a.word(@backingInt(Nfs4.Op.remove));
+    try a.bytes("x");
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.notdir), (try c.run(server, &conn)).status);
+    try std.testing.expectEqual(.held, server.delegs[p].?.state);
+    server.freeDeleg(p);
+    for (server.changing) |entry| try std.testing.expect(entry == null);
 }
 
 fn ip4Addr(a: u8, b: u8, c: u8, d: u8) Io.net.IpAddress {

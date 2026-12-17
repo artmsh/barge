@@ -220,27 +220,56 @@ pub const Deleg = struct {
     open_seq: u32 = 0,
     recall_rejected: bool = false,
     /// The inotify watch on the file's inode, shared with every other
-    /// delegation on the same inode, and the inode's change time when
-    /// the delegation was granted.
+    /// delegation on the same inode, and the inode as barge last knew
+    /// it: at the grant, then after each of the holder's changes.
     watch: i32 = -1,
-    ctime: Export.Stat.Time = .{ .sec = 0, .nsec = 0 },
+    seen: Seen = .{},
     /// What started the recall, for the DELEGRETURN log line.
     why: []const u8 = "",
     /// The holder's own changes through barge in flight (WRITE, SETATTR,
-    /// RENAME...). While any runs the kernel lease is lifted (`unleased`),
-    /// so that the holder's write does not recall its own delegation, as
-    /// nfsd's lm_breaker_owns_lease arranges (dk 1879).
+    /// RENAME...). While one that writes or truncates the file runs, the
+    /// kernel lease is lifted (`unleased`), so that the holder's write
+    /// does not recall its own delegation, as nfsd's lm_breaker_owns_lease
+    /// arranges (dk 1879); a RENAME, LINK, REMOVE or attribute change
+    /// breaks no lease and keeps it (dk 1931).
     own: u16 = 0,
     unleased: bool = false,
-    /// The file's change time after the holder's last change: an inotify
-    /// event or a sweep that finds it unmoved is the holder's own change.
-    own_ctime: ?Export.Stat.Time = null,
+};
+
+/// What barge knows of a delegated file's inode. An inotify event or a
+/// sweep that finds the inode as recorded saw a change barge had already
+/// counted: one from before the grant, or the holder's own. More than
+/// the change time, whose ticks on the NAS are coarse: a rename over the
+/// file moves the link count, a chmod the mode (dk 1931).
+pub const Seen = struct {
+    ctime: Export.Stat.Time = .{ .sec = 0, .nsec = 0 },
+    mtime: Export.Stat.Time = .{ .sec = 0, .nsec = 0 },
+    nlink: u32 = 0,
+    mode: u32 = 0,
+    uid: u32 = 0,
+    gid: u32 = 0,
+
+    pub fn of(st: Export.Stat) Seen {
+        return .{ .ctime = st.ctime, .mtime = st.mtime, .nlink = st.nlink, .mode = st.mode, .uid = st.uid, .gid = st.gid };
+    }
+
+    pub fn eql(a: Seen, b: Seen) bool {
+        return std.meta.eql(a, b);
+    }
 };
 pub const max_delegs = 64;
 
 /// One client's changes in flight on one file, from changeBegin to changeEnd.
 pub const Changing = struct { fh: Export.Fh, clientid: u64, n: u16 };
-pub const max_changing = 64;
+/// An entry is per file and client, held only while the operation runs
+/// (RENAME holds two), so the table fills only when more than this many
+/// files are being changed at once; a change past that is NFS4ERR_DELAY.
+/// 64 entries could fill under one client's parallel WRITEs (dk 1931).
+pub const max_changing = 256;
+/// What a change does to the file: `data` opens it for writing or
+/// truncates it, which breaks a kernel lease; `meta` (RENAME, LINK,
+/// REMOVE, mode, owner, times, named attributes) breaks none.
+pub const ChangeKind = enum { data, meta };
 
 /// A file whose delegation was recalled for another's change, and when
 /// new delegations on it may be granted again (milliseconds).
@@ -387,7 +416,7 @@ pub const recallsDue = delegations_ops.recallsDue;
 pub const grant = delegations_ops.grant;
 pub const lease = delegations_ops.lease;
 pub const watchInode = delegations_ops.watchInode;
-pub const inodeOf = delegations_ops.inodeOf;
+pub const seenOf = delegations_ops.seenOf;
 pub const freeDeleg = delegations_ops.freeDeleg;
 pub const revokeDeleg = delegations_ops.revokeDeleg;
 pub const dropDelegs = delegations_ops.dropDelegs;
@@ -401,7 +430,6 @@ pub const callbackReply = delegations_ops.callbackReply;
 pub const releaseNameless = delegations_ops.releaseNameless;
 pub const sweepDelegs = delegations_ops.sweepDelegs;
 pub const Change = delegations_ops.Change;
-pub const delegated = delegations_ops.delegated;
 pub const hasDelegs = delegations_ops.hasDelegs;
 pub const changingNow = delegations_ops.changingNow;
 pub const changeBegin = delegations_ops.changeBegin;

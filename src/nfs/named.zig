@@ -266,7 +266,7 @@ fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequen
         if (@import("files.zig").refusesView(v, .write, base, st, 2)) return result(w, .write, .access);
     }
     // the holder of a delegation on the file keeps it (dk 1879)
-    const change = s.changeBegin(base, seq.clientid) catch return result(w, .write, .delay);
+    const change = s.changeBegin(base, seq.clientid, .meta) catch return result(w, .write, .delay);
     defer s.changeEnd(change);
     var buf: [Export.xattr_max]u8 = undefined;
     const old = v.xattrGet(base, fh.attrName(), &buf) catch |err| switch (err) {
@@ -311,7 +311,7 @@ fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequ
         const old = v.xattrGet(base, fh.attrName(), &buf) catch |err| return setattrDone(w, attrStatus(err), done);
         const n: usize = @intCast(size);
         if (n > old) @memset(buf[old..n], 0);
-        const change = s.changeBegin(base, seq.clientid) catch return setattrDone(w, .delay, done);
+        const change = s.changeBegin(base, seq.clientid, .meta) catch return setattrDone(w, .delay, done);
         defer s.changeEnd(change);
         v.xattrSet(base, fh.attrName(), buf[0..n], .replace) catch |err| return setattrDone(w, attrStatus(err), done);
         done.set(Attrs.A.size);
@@ -344,7 +344,7 @@ fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh, seq: *Sequ
     const exp = v.exp orelse return result(w, .remove, .rofs);
     if (!v.writable) return result(w, .remove, .rofs);
     const before = baseChange(s, exp, dir);
-    const change = s.changeBegin(exp.baseOf(dir), seq.clientid) catch return result(w, .remove, .delay);
+    const change = s.changeBegin(exp.baseOf(dir), seq.clientid, .meta) catch return result(w, .remove, .delay);
     defer s.changeEnd(change);
     v.xattrRemove(exp.baseOf(dir), name) catch |err| {
         log("  REMOVE named \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), attrStatus(err) });
@@ -369,7 +369,7 @@ fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dst: Export.Fh, saved: ?Ex
     _ = exp.attrFile(dst, new) catch |err| return result(w, .rename, fsStatus(err));
     const base = exp.baseOf(dst);
     const before = baseChange(s, exp, dst);
-    const change = s.changeBegin(base, seq.clientid) catch return result(w, .rename, .delay);
+    const change = s.changeBegin(base, seq.clientid, .meta) catch return result(w, .rename, .delay);
     defer s.changeEnd(change);
     var buf: [Export.xattr_max]u8 = undefined;
     const len = v.xattrGet(base, old, &buf) catch |err| return result(w, .rename, attrStatus(err));
