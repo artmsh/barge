@@ -958,7 +958,7 @@ test "CREATE makes directories and symlinks, LINK and RENAME move names, REMOVE 
 /// OPEN in the root by `owner`, with `access`; create (UNCHECKED) with
 /// `attrs` when given. Returns the status, the stateid and the attrset's
 /// first two words.
-fn openAs(c: *Comp, srv: *Nfs4.Server, conn: *Connection, owner: []const u8, name: []const u8, access: u32, create: ?*const fn (*Xdr.Writer) anyerror!void) !struct { status: u32, sid: Nfs4.Server.Stateid, rflags: u32, attrset: [2]u32 } {
+fn openAs(c: *Comp, srv: *Nfs4.Server, conn: *Connection, owner: []const u8, name: []const u8, access: u32, create: ?*const fn (*Xdr.Writer) anyerror!void) !struct { status: u32, sid: Nfs4.Server.Stateid, rflags: u32, attrset: [2]u32, deleg: u32 } {
     var a = try c.begin(srv, 2);
     try a.word(@backingInt(Nfs4.Op.putrootfh));
     try a.word(@backingInt(Nfs4.Op.open));
@@ -975,7 +975,7 @@ fn openAs(c: *Comp, srv: *Nfs4.Server, conn: *Connection, owner: []const u8, nam
     try a.word(0); // CLAIM_NULL
     try a.bytes(name);
     var res = try c.run(srv, conn);
-    if (res.status != 0) return .{ .status = res.status, .sid = undefined, .rflags = 0, .attrset = .{ 0, 0 } };
+    if (res.status != 0) return .{ .status = res.status, .sid = undefined, .rflags = 0, .attrset = .{ 0, 0 }, .deleg = 0 };
     try expectOp(&res.r, .putrootfh, .ok);
     try expectOp(&res.r, .open, .ok);
     const sid = try Nfs4.Server.readStateid(&res.r);
@@ -987,7 +987,7 @@ fn openAs(c: *Comp, srv: *Nfs4.Server, conn: *Connection, owner: []const u8, nam
         const x = try res.r.word();
         if (i < 2) set[i] = x;
     }
-    return .{ .status = 0, .sid = sid, .rflags = rflags, .attrset = set };
+    return .{ .status = 0, .sid = sid, .rflags = rflags, .attrset = set, .deleg = try res.r.word() };
 }
 
 test "OPEN with create applies the mode and a size of 0, says so in attrset, and offers POSIX locks" {
@@ -1494,7 +1494,7 @@ test "named attributes: OPENATTR, OPEN with create, WRITE, READ, READDIR and REM
     try std.testing.expectError(error.NoAttr, server.rootExport().xattrGet(fh, "com.test", &buf));
 }
 
-test "named attributes: WRITE takes the open's stateid, the anonymous and bypass ones only READ, and the one CLOSE leaves is bad" {
+test "named attributes: WRITE takes the open's stateid or the anonymous and bypass ones, READ these too, and the one CLOSE leaves is bad" {
     const io = std.testing.io;
     var tmp = std.testing.tmpDir(.{ .iterate = true });
     defer tmp.cleanup();
@@ -1555,7 +1555,7 @@ test "named attributes: WRITE takes the open's stateid, the anonymous and bypass
     _ = try Nfs4.Server.readStateid(&res.r);
     try expectOp(&res.r, .read, .bad_stateid);
 
-    // WRITE with either special stateid: refused, the value unchanged
+    // WRITE with either special stateid: written, as a WRITE of the file is (§8.2.3; dk 1879)
     for ([_][4]u32{ anonymous, bypass }) |special| {
         a = try c.begin(server, 5);
         try lookupPath(a, &.{"f"});
@@ -1569,12 +1569,12 @@ test "named attributes: WRITE takes the open's stateid, the anonymous and bypass
         try a.word(2);
         try a.bytes("HELLO");
         res = try c.run(server, &conn);
-        try std.testing.expectEqual(@backingInt(Nfs4.Status.bad_stateid), res.status);
+        try std.testing.expectEqual(0, res.status);
         try expectOp(&res.r, .putrootfh, .ok);
         try expectOp(&res.r, .lookup, .ok);
         try expectOp(&res.r, .openattr, .ok);
         try expectOp(&res.r, .lookup, .ok);
-        try expectOp(&res.r, .write, .bad_stateid);
+        try expectOp(&res.r, .write, .ok);
     }
 
     // READ with either: allowed (the macOS client reads named attributes this way)
@@ -1599,7 +1599,7 @@ test "named attributes: WRITE takes the open's stateid, the anonymous and bypass
     for (0..2) |_| {
         try expectOp(&res.r, .read, .ok);
         try std.testing.expectEqual(1, try res.r.word()); // eof
-        try std.testing.expectEqualStrings("hello", try res.r.bytes());
+        try std.testing.expectEqualStrings("HELLO", try res.r.bytes());
     }
 }
 
@@ -2131,6 +2131,13 @@ fn onPath(c: *Comp, srv: *Nfs4.Server, conn: *Connection, path: []const []const 
                 try a.word(4096);
                 try a.word(0); // no attributes
             },
+            .write => {
+                try a.word(sid.seqid);
+                try a.fixed(&sid.other);
+                try a.hyper(0);
+                try a.word(2); // FILE_SYNC4
+                try a.bytes("XY");
+            },
             .lookupp => {},
             else => unreachable,
         }
@@ -2252,6 +2259,91 @@ test "with SQUASH, LOOKUP, LOOKUPP, READDIR, READ, the COPY source and named att
     server.setSquash(.{ .uid = st.uid +% 4242, .gid = st.gid });
     try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"shared"}, .read, anonymous));
     try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"private"}, .read, anonymous));
+}
+
+test "WRITE and SETATTR of size with the bypass or anonymous stateid after the last CLOSE write, as the macOS client's write-back needs; grace, a deny-write open and the mode refuse them (dk 1879)" {
+    const io = std.testing.io;
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "f", "denied", "ro" }) |name| try tmp.dir.writeFile(io, .{ .sub_path = name, .data = "hello" });
+    try tmp.dir.setFilePermissions(io, "f", .fromMode(0o660), .{});
+    try tmp.dir.setFilePermissions(io, "denied", .fromMode(0o660), .{});
+    try tmp.dir.setFilePermissions(io, "ro", .fromMode(0o640), .{});
+    const st = try Export.statAt(tmp.dir.handle, "f");
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    server.* = .{ .boot = 7, .io = io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), true) };
+    // squashed to another uid in the files' own group: the group bits decide
+    server.setSquash(.{ .uid = st.uid +% 4242, .gid = st.gid });
+    testSession(server, @splat(0xab), 16);
+    var conn = testConn(server);
+    var c: Comp = .{};
+    const anonymous: Nfs4.Server.Stateid = .{ .seqid = 0, .other = @splat(0) };
+    const bypass: Nfs4.Server.Stateid = .{ .seqid = 0xffff_ffff, .other = @splat(0xff) };
+
+    // the Mac's sequence: open, write, CLOSE, then the cached bytes go out with the bypass value
+    const opened = try openAs(&c, server, &conn, "mac", "f", 3, null);
+    try std.testing.expectEqual(0, opened.status);
+    try std.testing.expectEqual(Nfs4.Status.ok, @as(Nfs4.Status, @fromBackingInt(try sidOp(&c, server, &conn, "f", .close, opened.sid))));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"f"}, .write, bypass));
+    var buf: [8]u8 = undefined;
+    try std.testing.expectEqualStrings("XYllo", try tmp.dir.readFile(io, "f", &buf));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"f"}, .write, anonymous));
+
+    // a closed open's own stateid stays refused
+    try std.testing.expectEqual(Nfs4.Status.bad_stateid, try onPath(&c, server, &conn, &.{"f"}, .write, opened.sid));
+
+    // the mode: the squashed group may only read "ro"
+    try std.testing.expectEqual(Nfs4.Status.access, try onPath(&c, server, &conn, &.{"ro"}, .write, bypass));
+
+    // another owner's deny-write open refuses both values
+    {
+        var a = try c.begin(server, 2);
+        try a.word(@backingInt(Nfs4.Op.putrootfh));
+        try a.word(@backingInt(Nfs4.Op.open));
+        try a.word(0);
+        try a.word(1); // OPEN4_SHARE_ACCESS_READ
+        try a.word(2); // OPEN4_SHARE_DENY_WRITE
+        try a.hyper(1);
+        try a.bytes("denier");
+        try a.word(0); // no create
+        try a.word(0); // CLAIM_NULL
+        try a.bytes("denied");
+        try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    }
+    try std.testing.expectEqual(Nfs4.Status.share_denied, try onPath(&c, server, &conn, &.{"denied"}, .write, anonymous));
+    try std.testing.expectEqual(Nfs4.Status.share_denied, try onPath(&c, server, &conn, &.{"denied"}, .write, bypass));
+    try std.testing.expectEqualStrings("hello", try tmp.dir.readFile(io, "denied", &buf));
+
+    // SETATTR of size takes the same values, with the same checks
+    const Size = struct {
+        fn to(cc: *Comp, srv: *Nfs4.Server, cn: *Connection, name: []const u8, sid: Nfs4.Server.Stateid, size: u64) !u32 {
+            var a = try cc.begin(srv, 3);
+            try lookupPath(a, &.{name});
+            try a.word(@backingInt(Nfs4.Op.setattr));
+            try a.word(sid.seqid);
+            try a.fixed(&sid.other);
+            try a.word(1);
+            try a.word(1 << 4); // size
+            try a.word(8);
+            try a.hyper(size);
+            return (try cc.run(srv, cn)).status;
+        }
+    };
+    try std.testing.expectEqual(0, try Size.to(&c, server, &conn, "f", bypass, 3));
+    try std.testing.expectEqualStrings("XYl", try tmp.dir.readFile(io, "f", &buf));
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.share_denied), try Size.to(&c, server, &conn, "denied", anonymous, 1));
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.share_denied), try Size.to(&c, server, &conn, "denied", bypass, 1));
+    try std.testing.expectEqualStrings("hello", try tmp.dir.readFile(io, "denied", &buf));
+
+    // a grace period that protects reclaimed deny reservations holds both off; the bypass value reads past it
+    server.deny_grace = true;
+    server.grace_end = server.now() + 60;
+    try std.testing.expectEqual(Nfs4.Status.grace, try onPath(&c, server, &conn, &.{"f"}, .write, bypass));
+    try std.testing.expectEqual(Nfs4.Status.grace, try onPath(&c, server, &conn, &.{"f"}, .write, anonymous));
+    try std.testing.expectEqual(@backingInt(Nfs4.Status.grace), try Size.to(&c, server, &conn, "f", bypass, 1));
+    try std.testing.expectEqual(Nfs4.Status.ok, try onPath(&c, server, &conn, &.{"f"}, .read, bypass));
+    server.deny_grace = false;
 }
 
 test "CLIENTS: hosts and CIDR networks are let in, the rest are not; empty lets every host in (#14)" {
@@ -3546,6 +3638,193 @@ test "CB_RECALL write failure calls loseBackchannel and leaves delegation breaki
     try std.testing.expectEqual(.revoked, server.delegs[0].?.state);
     try std.testing.expectEqual(Nfs4.nfs4.seq4_status_cb_path_down | Nfs4.seq4_status_recallable_state_revoked, try sequenceFlags(server, &conn));
     server.freeDeleg(0);
+}
+
+/// A server with delegations on, an inotify descriptor and a test
+/// session with a back channel whose writes fail, as the dk 1879 tests
+/// need. Linux builds only.
+fn delegServer(server: *Nfs4.Server, dir: Io.Dir, conn: *Connection) !void {
+    server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = dir, .exports = Exports.single(try testExport(dir), true), .delegations_enabled = true };
+    testSession(server, @splat(0xab), 16);
+    conn.* = testConn(server);
+    conn.writer.interface = .failing;
+    const linux = std.os.linux;
+    const nfd = linux.inotify_init1(linux.IN.CLOEXEC | linux.IN.NONBLOCK);
+    try std.testing.expectEqual(linux.E.SUCCESS, linux.errno(nfd));
+    server.notify = @intCast(nfd);
+    const session = &server.clients[0].?.session.?;
+    session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
+    session.back = .{ .conn = conn, .program = 0x40000000, .seq = 0 };
+}
+
+fn heldDeleg(server: *const Nfs4.Server, fh: Export.Fh) ?usize {
+    for (&server.delegs, 0..) |entry, i| if (entry) |d| if (d.fh.eql(&fh)) return i;
+    return null;
+}
+
+test "no read delegation beside a write open: the open an OPEN upgrades, or another owner's (dk 1879)" {
+    if (!Nfs4.delegations) return error.SkipZigTest;
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "plain", "up", "other" }) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "hello" });
+    var conn: Connection = undefined;
+    try delegServer(server, tmp.dir, &conn);
+    defer _ = std.os.linux.close(server.notify);
+    var c: Comp = .{};
+
+    // a read open with no writer anywhere gets one
+    const plain = try openAs(&c, server, &conn, "r", "plain", 1, null);
+    try std.testing.expectEqual(0, plain.status);
+    try std.testing.expectEqual(1, plain.deleg); // OPEN_DELEGATE_READ
+
+    // the Mac's case: one owner, a writer first, then a reader; the OPEN upgrades the write open
+    try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "mac", "up", 3, null)).deleg);
+    const up = try openAs(&c, server, &conn, "mac", "up", 1, null);
+    try std.testing.expectEqual(0, up.status);
+    try std.testing.expectEqual(0, up.deleg);
+
+    // another owner's write open, which barge holds no descriptor for
+    try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "w", "other", 2, null)).deleg);
+    try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "r", "other", 1, null)).deleg);
+
+    for (&server.delegs, 0..) |entry, i| if (entry != null) server.freeDeleg(i);
+}
+
+test "the holder's own WRITE, SETATTR and RENAME keep its delegation; a writer left open at the end, or another client's change, recalls it (dk 1879)" {
+    if (!Nfs4.delegations) return error.SkipZigTest;
+    const linux = std.os.linux;
+    const server = try std.testing.allocator.create(Nfs4.Server);
+    defer std.testing.allocator.destroy(server);
+    var tmp = std.testing.tmpDir(.{ .iterate = true });
+    defer tmp.cleanup();
+    for ([_][]const u8{ "h", "n" }) |name| try tmp.dir.writeFile(std.testing.io, .{ .sub_path = name, .data = "hello" });
+    var conn: Connection = undefined;
+    try delegServer(server, tmp.dir, &conn);
+    defer _ = linux.close(server.notify);
+    var c: Comp = .{};
+
+    const read = try openAs(&c, server, &conn, "mac", "h", 1, null);
+    try std.testing.expectEqual(1, read.deleg);
+    const fh = try server.rootExport().child(server.rootExport().root, "h");
+    const i = heldDeleg(server, fh).?;
+    // the same owner opens it for writing: the delegation stays
+    const rw = try openAs(&c, server, &conn, "mac", "h", 3, null);
+    try std.testing.expectEqual(0, rw.status);
+
+    // WRITE: without the fix the kernel breaks barge's lease and this process gets the lease signal
+    var a = try c.begin(server, 3);
+    try lookupPath(a, &.{"h"});
+    try a.word(@backingInt(Nfs4.Op.write));
+    try writeSid(a, rw.sid);
+    try a.hyper(5);
+    try a.word(2); // FILE_SYNC4
+    try a.bytes(" world");
+    try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    try std.testing.expectEqual(.held, server.delegs[i].?.state);
+    try std.testing.expect(!server.delegs[i].?.unleased);
+    try std.testing.expectEqual(@as(usize, linux.F.RDLCK), linux.fcntl(server.delegs[i].?.file.?.handle, linux.F.GETLEASE, 0));
+
+    // SETATTR of the mode moves ctime and fires IN_ATTRIB; the event is the holder's own
+    a = try c.begin(server, 3);
+    try lookupPath(a, &.{"h"});
+    try a.word(@backingInt(Nfs4.Op.setattr));
+    try writeSid(a, rw.sid);
+    try modeAttrs(a, 0o600);
+    try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    server.fileChanged(server.delegs[i].?.watch, "had its links, mode or times changed");
+    server.sweepDelegs();
+    try std.testing.expectEqual(.held, server.delegs[i].?.state);
+
+    // RENAME by the holder fires IN_MOVE_SELF
+    a = try c.begin(server, 4);
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.savefh));
+    try a.word(@backingInt(Nfs4.Op.putrootfh));
+    try a.word(@backingInt(Nfs4.Op.rename));
+    try a.bytes("h");
+    try a.bytes("h2");
+    try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    server.fileChanged(server.delegs[i].?.watch, "was renamed");
+    try std.testing.expectEqual(.held, server.delegs[i].?.state);
+
+    // a named attribute made and written by the holder (xattr -w on a namedattr mount) moves the file's ctime
+    a = try c.begin(server, 5);
+    try lookupPath(a, &.{"h2"});
+    try a.word(@backingInt(Nfs4.Op.openattr));
+    try a.word(1); // createdir
+    try a.word(@backingInt(Nfs4.Op.open));
+    try a.word(0);
+    try a.word(3);
+    try a.word(0);
+    try a.hyper(1);
+    try a.bytes("mac");
+    try a.word(1); // OPEN4_CREATE
+    try a.word(0); // UNCHECKED4
+    try emptyAttrs(a);
+    try a.word(0); // CLAIM_NULL
+    try a.bytes("com.example.h");
+    try a.word(@backingInt(Nfs4.Op.write));
+    for ([_]u32{ 1, 0, 0, 0 }) |v| try a.word(v); // the current stateid
+    try a.hyper(0);
+    try a.word(2);
+    try a.bytes("1234");
+    try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
+    server.fileChanged(server.delegs[i].?.watch, "had its links, mode or times changed");
+    server.sweepDelegs();
+    try std.testing.expectEqual(.held, server.delegs[i].?.state);
+
+    // another client changes the file while the holder's change runs: DELAY, and a recall
+    const mine = try server.changeBegin(fh, 1);
+    try std.testing.expect(server.delegs[i].?.unleased);
+    try std.testing.expectError(error.WouldBlock, server.changeBegin(fh, 2));
+    try std.testing.expect(server.delegs[i].?.state != .held);
+    server.changeEnd(mine);
+    server.freeDeleg(i);
+
+    // a writer on the NAS that still has the file open when the holder's
+    // change ends; the failed CB_RECALL above took the back channel down
+    server.clients[0].?.session.?.back = .{ .conn = &conn, .program = 0x40000000, .seq = 0 };
+    const again = try openAs(&c, server, &conn, "mac2", "n", 1, null);
+    try std.testing.expectEqual(1, again.deleg);
+    const fh2 = try server.rootExport().child(server.rootExport().root, "n");
+    const j = heldDeleg(server, fh2).?;
+    const change = try server.changeBegin(fh2, 1);
+    const nas = try tmp.dir.openFile(std.testing.io, "n", .{ .mode = .write_only });
+    server.changeEnd(change);
+    nas.close(std.testing.io);
+    try std.testing.expect(server.delegs[j].?.state != .held);
+    server.freeDeleg(j);
+
+    // a recall for someone else's change (that NAS writer) holds off new
+    // delegations on the file for a while, as nfsd's block_delegations does
+    server.clients[0].?.session.?.back = .{ .conn = &conn, .program = 0x40000000, .seq = 0 };
+    try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "mac5", "n", 1, null)).deleg);
+    server.recalled_files = @splat(null);
+
+    // another client's change that began first: no grant while it runs
+    const theirs = try server.changeBegin(fh2, 2);
+    try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "mac3", "n", 1, null)).deleg);
+    server.changeEnd(theirs);
+    try std.testing.expectEqual(1, (try openAs(&c, server, &conn, "mac4", "n", 1, null)).deleg);
+    const k = heldDeleg(server, fh2).?;
+    const after = try server.changeBegin(fh2, 1);
+    try std.testing.expect(server.delegs[k].?.unleased);
+    server.changeEnd(after);
+    try std.testing.expect(!server.delegs[k].?.unleased);
+    // another client's change while the lease is in place (a RENAME or a
+    // chmod breaks none): DELAY, and the delegation is recalled first
+    try std.testing.expectError(error.WouldBlock, server.changeBegin(fh2, 2));
+    try std.testing.expect(server.delegs[k].?.state != .held);
+    for (server.changing) |entry| try std.testing.expect(entry == null);
+    server.freeDeleg(k);
+    // the holder returned it; reopening gets no new delegation, so the
+    // other client's retry goes through instead of waiting on the next one
+    server.clients[0].?.session.?.back = .{ .conn = &conn, .program = 0x40000000, .seq = 0 };
+    try std.testing.expectEqual(0, (try openAs(&c, server, &conn, "mac6", "n", 1, null)).deleg);
+    const retry = try server.changeBegin(fh2, 2);
+    server.changeEnd(retry);
 }
 
 fn ip4Addr(a: u8, b: u8, c: u8, d: u8) Io.net.IpAddress {

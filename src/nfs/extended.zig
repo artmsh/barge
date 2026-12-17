@@ -20,14 +20,33 @@ const fsStatus = compound.fsStatus;
 /// the bypass value (all ones) reads past both. Null for any other stateid.
 /// READ, READ_PLUS, SEEK and the COPY source all ask here (#14).
 pub fn specialRead(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?Status {
-    const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
-    const bypass = sid.seqid == 0xffffffff and std.mem.allEqual(u8, &sid.other, 0xff);
-    if (bypass) return .ok;
-    if (!anonymous) return null;
+    return specialIo(s, sid, fh, clientid, false);
+}
+
+/// A write with a special stateid: WRITE, a SETATTR of size, a WRITE of a
+/// named attribute. §8.2.3 treats the bypass value there as the anonymous
+/// one, as nfsd's check_special_stateids does: a grace period that
+/// protects reclaimed deny reservations holds it off, and a deny-write
+/// open refuses it. The macOS client writes back what it still has
+/// cached after its last CLOSE of a file with the bypass value (dk 1879).
+/// No open checked the caller's access, so the caller asks the mode as
+/// well. Null for any other stateid.
+pub fn specialWrite(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?Status {
+    return specialIo(s, sid, fh, clientid, true);
+}
+
+pub fn isSpecial(sid: Stateid) bool {
+    return (sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0)) or
+        (sid.seqid == 0xffffffff and std.mem.allEqual(u8, &sid.other, 0xff));
+}
+
+fn specialIo(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64, write: bool) ?Status {
+    if (!isSpecial(sid)) return null;
+    if (sid.seqid == 0xffffffff and !write) return .ok;
     s.hold();
     defer s.release();
     if (s.inGrace() and s.deny_grace) return .grace;
-    if (s.shareConflict(fh, 1, 0, clientid)) return .share_denied;
+    if (s.shareConflict(fh, if (write) 2 else 1, 0, clientid)) return .share_denied;
     return .ok;
 }
 
@@ -131,6 +150,8 @@ pub fn allocate(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Ex
     if (valid != .ok) return result(w, op, valid);
     const v = regular(s, op, fh, true, seq.conn.peer) catch |err| return result(w, op, status(err));
     if (builtin.os.tag != .linux) return result(w, op, .notsupp);
+    const change = s.changeBegin(fh, seq.clientid) catch return result(w, op, .delay);
+    defer s.changeEnd(change);
     var file = v.exp.?.openWrite(s.io, fh) catch |err| return result(w, op, status(err));
     defer file.close(s.io);
     const linux = std.os.linux;
@@ -216,6 +237,8 @@ pub fn clone(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sa
     if (builtin.os.tag != .linux) return result(w, .clone, .notsupp);
     var input = src_exp.openFile(s.io, source) catch |err| return result(w, .clone, status(err));
     defer input.close(s.io);
+    const change = s.changeBegin(target, seq.clientid) catch return result(w, .clone, .delay);
+    defer s.changeEnd(change);
     var output = dst_exp.openWrite(s.io, target) catch |err| return result(w, .clone, status(err));
     defer output.close(s.io);
     const Range = extern struct { src_fd: i64, src_offset: u64, src_length: u64, dest_offset: u64 };
