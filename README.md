@@ -52,7 +52,8 @@ the NAS since 2026-11-09.
   to three wired Linux hosts reached 110.8 MB/s, the gigabit wire.
 - Grants read delegations backed by kernel read leases and inotify, and recalls them over the
   back channel when the file changes on the NAS, also after a Linux client's connection
-  drops. Delegations need a Linux server.
+  drops. The client holding one keeps it through its own writes, renames and attribute
+  changes. Delegations need a Linux server.
 - Keeps handles valid across restarts and folder renames: a handle is the kernel's file handle
   plus a SipHash tag keyed by `barge.key`. After a restart, the clients recorded in
   `barge.clients/` reclaim their opens and delegations in a grace period that ends when the
