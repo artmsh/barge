@@ -156,14 +156,14 @@ pub fn grant(s: *Server, fh: Export.Fh, want: u32, seq: *Sequenced) ?usize {
         file.close(s.io);
         return null;
     }
-    const inode = inodeOf(file);
+    const inode = seenOf(file);
     const watch = s.watchInode(file);
     if (inode == null or watch == null) {
         log("  OPEN \"{s}\": no inotify watch on the file -> no delegation", .{fh.label()});
         file.close(s.io);
         return null;
     }
-    s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .open_slot = seq.slot, .open_seq = open_seq, .watch = watch.?, .ctime = inode.?.ctime };
+    s.delegs[i] = .{ .fh = fh, .gen = s.next_gen, .clientid = seq.clientid, .file = file, .open_slot = seq.slot, .open_seq = open_seq, .watch = watch.?, .seen = inode.? };
     s.next_gen += 1;
     log("  OPEN \"{s}\": read delegation {d} for clientid {x}", .{ fh.label(), i, seq.clientid });
     return i;
@@ -192,11 +192,11 @@ pub fn watchInode(s: *Server, file: Io.File) ?i32 {
     return @intCast(rc);
 }
 
-/// The number and change time of the inode `file` holds: fstatat64
-/// with AT_EMPTY_PATH, the same syscall and record as Export.stat.
-pub fn inodeOf(file: Io.File) ?struct { ino: u64, ctime: Export.Stat.Time } {
+/// The inode `file` holds as Seen records it: fstatat64 with
+/// AT_EMPTY_PATH, the same syscall and record as Export.stat.
+pub fn seenOf(file: Io.File) ?Server.Seen {
     const st = Export.statAt(file.handle, "") catch return null;
-    return .{ .ino = st.ino, .ctime = st.ctime };
+    return .of(st);
 }
 
 fn releaseFile(s: *Server, i: usize) void {
@@ -300,14 +300,16 @@ pub fn leaseBroken(s: *Server, fd: i32) void {
 /// The inode behind watch `wd` changed in a way no lease sees: it was
 /// renamed, or its link count, mode or times moved, which is also how
 /// a rename over it and an unlink of it look from the old inode.
-/// Every delegation on that inode is recalled, unless the change is its
-/// holder's own: one in flight, or the file's change time is still the
-/// one recorded after the holder's last change. Called under the lock.
+/// Every delegation on that inode is recalled, unless the change is one
+/// barge already counted: its holder's, in flight, or an inode still as
+/// recorded at the grant or after the holder's last change, which an
+/// event queued before the grant also finds (dk 1931). Called under the
+/// lock.
 pub fn fileChanged(s: *Server, wd: i32, what: []const u8) void {
     for (&s.delegs, 0..) |*entry, i| {
         const d = &(entry.* orelse continue);
         if (d.watch != wd or d.state != .held) continue;
-        if (ownChange(d)) {
+        if (counted(d)) {
             log("\"{s}\" {s} by the holder of delegation {d}; kept", .{ d.fh.label(), what, i });
             continue;
         }
@@ -320,17 +322,17 @@ pub fn fileChanged(s: *Server, wd: i32, what: []const u8) void {
     }
 }
 
-/// Whether a change seen on delegation `d`'s file is its holder's own.
-fn ownChange(d: *const Deleg) bool {
+/// Whether a change seen on delegation `d`'s file is one barge already
+/// counted: the holder's own in flight, or none since `d.seen`.
+fn counted(d: *const Deleg) bool {
     if (d.own > 0) return true;
-    const t = d.own_ctime orelse return false;
     const file = d.file orelse return false;
-    const now = inodeOf(file) orelse return false;
-    return now.ctime.sec == t.sec and now.ctime.nsec == t.nsec;
+    const now = seenOf(file) orelse return false;
+    return now.eql(d.seen);
 }
 
 /// A change a client makes to a file through barge, from changeBegin to
-/// changeEnd: the holder's own delegation it lifted the lease of, if any.
+/// changeEnd: the holder's own delegation it counts as the holder's, if any.
 /// `t` is the entry in `changing` that counts it.
 pub const Change = struct { i: ?usize = null, gen: u32 = 0, t: ?usize = null };
 
@@ -400,16 +402,7 @@ fn track(s: *Server, fh: Export.Fh, clientid: u64) error{WouldBlock}!usize {
     return t;
 }
 
-/// Whether any delegation is live, so that RENAME, REMOVE and LINK look
-/// up the files they touch only when one might be delegated.
-pub fn delegated(s: *Server) bool {
-    if (!delegations) return false;
-    s.hold();
-    defer s.release();
-    return hasDelegs(s);
-}
-
-/// delegated, for a caller that holds the lock.
+/// Whether any delegation is live. Called under the lock.
 pub fn hasDelegs(s: *const Server) bool {
     if (!delegations) return false;
     for (&s.delegs) |entry| if (entry) |d| if (d.state != .revoked) return true;
@@ -417,26 +410,29 @@ pub fn hasDelegs(s: *const Server) bool {
 }
 
 /// Client `clientid` is about to change `fh` through barge (WRITE,
-/// SETATTR, RENAME...). A held delegation of its own on the file has its
-/// kernel lease lifted until changeEnd, so that barge's open for writing
-/// does not break it and recall the delegation from the client making
-/// the change. Another client's delegation on the file is recalled here
-/// and the change waits (error.WouldBlock, NFS4ERR_DELAY), as nfsd breaks
-/// delegations in notify_change, vfs_rename, vfs_link and vfs_unlink: a
-/// RENAME, LINK or SETATTR of mode breaks no lease, and its inotify event
-/// could otherwise land inside the holder's next change and be taken for
-/// the holder's. The holder's own change waits the same way while another
-/// client's change to the file is in flight, one that began before the
-/// delegation existed. Called under the lock.
-pub fn changeBeginLocked(s: *Server, fh: Export.Fh, clientid: u64) error{WouldBlock}!Change {
+/// SETATTR, RENAME...). Another client's delegation on the file is
+/// recalled here and the change waits (error.WouldBlock, NFS4ERR_DELAY),
+/// as nfsd breaks delegations in notify_change, vfs_rename, vfs_link and
+/// vfs_unlink: a RENAME, LINK or SETATTR of mode breaks no lease, and its
+/// inotify event could otherwise land inside the holder's next change and
+/// be taken for the holder's. The holder's own held delegation counts the
+/// change as its own (`own`); a `data` change also lifts its kernel lease
+/// until changeEnd, so that barge's open for writing does not break it.
+/// The holder's change waits while another client's change to the file
+/// is in flight, one that began before the delegation existed. A holder
+/// whose delegation is already being recalled writes its cached data
+/// back: barge lets go of that lease for good, as nfsd lets the holder's
+/// writes past its own pending lease break (dk 1931). Called under the lock.
+pub fn changeBeginLocked(s: *Server, fh: Export.Fh, clientid: u64, kind: Server.ChangeKind) error{WouldBlock}!Change {
     if (!delegations or !s.delegations_enabled) return .{};
     var mine: ?usize = null;
+    var recalling: ?usize = null;
     var others = false;
     for (&s.delegs, 0..) |*entry, i| {
         const d = &(entry.* orelse continue);
         if (d.state == .revoked or !d.fh.eql(&fh)) continue;
         if (d.clientid == clientid) {
-            if (d.state == .held) mine = i;
+            if (d.state == .held) mine = i else recalling = i;
             continue;
         }
         others = true;
@@ -454,22 +450,33 @@ pub fn changeBeginLocked(s: *Server, fh: Export.Fh, clientid: u64) error{WouldBl
     }
     if (mine != null and othersChanging(s, fh, clientid)) return error.WouldBlock;
     const t = try track(s, fh, clientid);
+    if (recalling) |r| if (kind == .data and !s.delegs[r].?.unleased) {
+        unlease(&s.delegs[r].?);
+        log("  delegation {d} on \"{s}\" is being recalled and its holder writes the file back; lease let go", .{ r, fh.label() });
+    };
     const i = mine orelse return .{ .t = t };
     const d = &s.delegs[i].?;
-    if (!d.unleased) {
-        if (d.file) |file| _ = std.os.linux.fcntl(file.handle, std.os.linux.F.SETLEASE, std.os.linux.F.UNLCK);
-        d.unleased = true;
-        log("  delegation {d} on \"{s}\": its holder changes the file; lease lifted", .{ i, d.fh.label() });
+    if (kind == .data and !d.unleased) {
+        unlease(d);
+        log("  delegation {d} on \"{s}\": its holder writes the file; lease lifted", .{ i, d.fh.label() });
     }
     d.own += 1;
     return .{ .i = i, .gen = d.gen, .t = t };
 }
 
-/// The change changeBeginLocked began is over. The file's change time
-/// is recorded as the holder's, and once no change of the holder's is
-/// in flight the lease is taken again. The kernel refuses it while
-/// someone else has the file open for writing: that writer is the
-/// conflict, and the delegation is recalled. Called under the lock.
+fn unlease(d: *Deleg) void {
+    if (d.file) |file| _ = std.os.linux.fcntl(file.handle, std.os.linux.F.SETLEASE, std.os.linux.F.UNLCK);
+    d.unleased = true;
+}
+
+/// The change changeBeginLocked began is over. The inode as it is now is
+/// recorded as counted, and once no change of the holder's is in flight
+/// a lifted lease is taken again. The kernel refuses it while someone
+/// else has the file open for writing: that writer is the conflict, and
+/// the delegation is recalled. A holder that removed the file's last
+/// name holds a delegation on an inode only barge's descriptor keeps:
+/// it is recalled, without holding off new grants, so that the client
+/// returns it and the space is freed (dk 1931). Called under the lock.
 pub fn changeEndLocked(s: *Server, c: Change) void {
     if (!delegations) return;
     if (c.t) |t| if (s.changing[t]) |*entry| {
@@ -481,11 +488,17 @@ pub fn changeEndLocked(s: *Server, c: Change) void {
     if (d.gen != c.gen or d.own == 0) return;
     d.own -= 1;
     const file = d.file orelse return;
-    if (inodeOf(file)) |now| {
-        d.own_ctime = now.ctime;
-        d.ctime = now.ctime;
+    if (seenOf(file)) |now| d.seen = now;
+    if (d.state != .held) return;
+    if (d.seen.nlink == 0) {
+        d.state = .breaking;
+        d.since = s.millis();
+        d.why = "its holder removed the file";
+        log("\"{s}\" has no name left after its holder's change; recalling delegation {d}", .{ d.fh.label(), i });
+        s.sendRecalls(d.clientid);
+        return;
     }
-    if (d.own != 0 or d.state != .held or !d.unleased) return;
+    if (d.own != 0 or !d.unleased) return;
     if (lease(file)) {
         d.unleased = false;
         return;
@@ -499,11 +512,11 @@ pub fn changeEndLocked(s: *Server, c: Change) void {
 }
 
 /// changeBeginLocked for an operation that runs outside the lock.
-pub fn changeBegin(s: *Server, fh: Export.Fh, clientid: u64) error{WouldBlock}!Change {
+pub fn changeBegin(s: *Server, fh: Export.Fh, clientid: u64, kind: Server.ChangeKind) error{WouldBlock}!Change {
     if (!delegations) return .{};
     s.hold();
     defer s.release();
-    return changeBeginLocked(s, fh, clientid);
+    return changeBeginLocked(s, fh, clientid, kind);
 }
 
 /// changeEndLocked for an operation that runs outside the lock.
@@ -721,8 +734,8 @@ pub fn sweepDelegs(s: *Server) void {
                 if (d.unleased) continue;
                 if (linux.fcntl(file.handle, linux.F.GETLEASE, 0) == linux.F.UNLCK) {
                     s.leaseBroken(file.handle);
-                } else if (inodeOf(file)) |current| {
-                    if (current.ctime.sec != d.ctime.sec or current.ctime.nsec != d.ctime.nsec) s.fileChanged(d.watch, "changed, seen by the sweep");
+                } else if (seenOf(file)) |current| {
+                    if (!current.eql(d.seen)) s.fileChanged(d.watch, "changed, seen by the sweep");
                 }
             }
             continue;

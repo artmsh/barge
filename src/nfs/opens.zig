@@ -278,7 +278,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 dir_before = (named.statFh(s, start, peer) catch return result(w, .open, .noent)).change();
                 if (creating and !sv.writable) return result(w, .open, .rofs);
                 // a new or emptied attribute is a change to its file by this client (dk 1879)
-                const change = if (creating and s.hasDelegs()) s.changeBeginLocked(exp.baseOf(start), seq.clientid) catch return result(w, .open, .delay) else Server.Change{};
+                const change = if (creating and s.hasDelegs()) s.changeBeginLocked(exp.baseOf(start), seq.clientid, .meta) catch return result(w, .open, .delay) else Server.Change{};
                 defer s.changeEndLocked(change);
                 const got = named.openChild(sv, start, name, creating, exclusive, attrs.size != null) catch |err| {
                     log("  OPEN named \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
@@ -297,7 +297,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             if (creating) {
                 // a truncating OPEN of an existing file is a change by this client (dk 1879)
                 const truncated: ?Export.Fh = if (attrs.size != null and s.hasDelegs()) exp.child(start, name) catch null else null;
-                const change = if (truncated) |f| s.changeBeginLocked(f, seq.clientid) catch return result(w, .open, .delay) else Server.Change{};
+                const change = if (truncated) |f| s.changeBeginLocked(f, seq.clientid, .data) catch return result(w, .open, .delay) else Server.Change{};
                 defer s.changeEndLocked(change);
                 const made = sv.createChild(start, name, exclusive, verifier, attrs.mode orelse 0o644, attrs.size != null) catch |err| {
                     log("  OPEN create \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
@@ -413,7 +413,9 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     if (upgraded != null) log("  OPEN \"{s}\": this owner had it open; slot {d} upgraded to seqid {d}", .{ fh.label(), slot, s.opens[slot].?.seqid });
     current.* = fh;
     const deleg = if (fh.named() != .plain) null else switch (claim) {
-        1 => if (reclaim_deleg == 1) s.grantRecalled(fh, seq) else null,
+        // a reclaimed delegation is granted recalled, but not beside a
+        // writer either: its client would trust the cache meanwhile (dk 1931)
+        1 => if (reclaim_deleg == 1 and !s.writeOpened(fh) and !s.changingNow(fh)) s.grantRecalled(fh, seq) else null,
         2, 5 => null,
         // no read delegation beside a write open, this one, the open it
         // upgraded, or any other client's: barge holds no write descriptor

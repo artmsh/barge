@@ -591,7 +591,7 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
 }
 
 fn writeData(s: *Server, w: *Xdr.Writer, exp: *const Export, fh: Export.Fh, seq: *Sequenced, offset: u64, stable: u32, data: []const u8) !Status {
-    const change = s.changeBegin(fh, seq.clientid) catch return result(w, .write, .delay);
+    const change = s.changeBegin(fh, seq.clientid, .data) catch return result(w, .write, .delay);
     defer s.changeEnd(change);
     var file = exp.openWrite(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
     defer file.close(s.io);
@@ -617,7 +617,9 @@ fn writeData(s: *Server, w: *Xdr.Writer, exp: *const Export, fh: Export.Fh, seq:
 /// Linux client puts a COMMIT in the same compound as every sync COPY
 /// (nfs4_xdr_enc_copy). It compares the returned verifier with the one
 /// the writes gave to tell a server restart from a quiet success. An
-/// offset and count of 0 mean "the whole file".
+/// offset and count of 0 mean "the whole file". It changes no data and
+/// fsyncs a read-only descriptor, which breaks no kernel lease, so it is
+/// no change to a delegated file (dk 1931).
 pub fn commitOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
     const peer = seq.conn.peer;
     _ = try r.hyper(); // offset
@@ -625,9 +627,15 @@ pub fn commitOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh,
     const fh = current orelse return result(w, .commit, .nofilehandle);
     const view = s.exports.viewFor(fh, peer) catch |err| return result(w, .commit, fsStatus(err));
     if (!view.writable or view.isPseudo()) return result(w, .commit, .rofs);
-    const change = s.changeBegin(fh, seq.clientid) catch return result(w, .commit, .delay);
-    defer s.changeEnd(change);
-    var file = view.exp.?.openWrite(s.io, fh) catch |err| return result(w, .commit, fsStatus(err));
+    // a regular file only: opening a FIFO for reading would wait for a writer (§18.3.4)
+    const st = view.exp.?.stat(s.io, fh) catch |err| return result(w, .commit, fsStatus(err));
+    switch (st.kind) {
+        .file => {},
+        .directory => return result(w, .commit, .isdir),
+        .symlink => return result(w, .commit, .symlink),
+        else => return result(w, .commit, .wrong_type),
+    }
+    var file = view.exp.?.openFile(s.io, fh) catch |err| return result(w, .commit, fsStatus(err));
     defer file.close(s.io);
     // A writeback error the kernel met before this descriptor was opened
     // still reaches this fsync, once (errseq: an error no descriptor has
@@ -703,7 +711,7 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     const src_st = Export.statAt(in.handle, "") catch |err| return result(w, .copy, fsStatus(err));
     if (refusesDataView(src_v, .copy, src, src_st, 4)) return result(w, .copy, .access);
     // WouldBlock (DELAY): a delegation is being recalled on the destination
-    const change = s.changeBegin(dst, seq.clientid) catch return result(w, .copy, .delay);
+    const change = s.changeBegin(dst, seq.clientid, .data) catch return result(w, .copy, .delay);
     defer s.changeEnd(change);
     var out = dst_exp.openWrite(s.io, dst) catch |err| return result(w, .copy, fsStatus(err));
     defer out.close(s.io);
@@ -841,7 +849,11 @@ pub fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     const dir = current orelse return result(w, .remove, .nofilehandle);
     const view = s.exports.viewFor(dir, seq.conn.peer) catch |err| return result(w, .remove, fsStatus(err));
     if (!view.writable or view.isPseudo()) return result(w, .remove, .rofs);
-    const change = s.changeBegin(childIfDelegated(s, view.exp.?, dir, name) orelse dir, seq.clientid) catch return result(w, .remove, .delay);
+    if (entriesRefused(s, view, dir)) |refused| {
+        log("  REMOVE \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), refused });
+        return result(w, .remove, refused);
+    }
+    const change = s.changeBegin(childOf(s, view.exp.?, dir, name) orelse dir, seq.clientid, .meta) catch return result(w, .remove, .delay);
     defer s.changeEnd(change);
     const before = dirChangeView(s, view, dir);
     view.removeChild(dir, name) catch |err| {
@@ -869,10 +881,14 @@ pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
         return result(w, .rename, .xdev);
     }
     if (!dst_v.writable or dst_v.isPseudo()) return result(w, .rename, .rofs);
+    if (entriesRefused(s, src_v, src) orelse entriesRefused(s, dst_v, dst)) |refused| {
+        log("  RENAME \"{s}\" in \"{s}\" to \"{s}\" in \"{s}\" -> {t}", .{ old, src.label(), new, dst.label(), refused });
+        return result(w, .rename, refused);
+    }
     // the file renamed and the one it replaces, each a change by this client (dk 1879)
-    const moved = s.changeBegin(childIfDelegated(s, src_v.exp.?, src, old) orelse src, seq.clientid) catch return result(w, .rename, .delay);
+    const moved = s.changeBegin(childOf(s, src_v.exp.?, src, old) orelse src, seq.clientid, .meta) catch return result(w, .rename, .delay);
     defer s.changeEnd(moved);
-    const replaced = s.changeBegin(childIfDelegated(s, dst_v.exp.?, dst, new) orelse dst, seq.clientid) catch return result(w, .rename, .delay);
+    const replaced = s.changeBegin(childOf(s, dst_v.exp.?, dst, new) orelse dst, seq.clientid, .meta) catch return result(w, .rename, .delay);
     defer s.changeEnd(replaced);
     const src_before = dirChangeView(s, src_v, src);
     const dst_before = dirChangeView(s, dst_v, dst);
@@ -904,7 +920,11 @@ pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sav
     const exp = dir_v.exp.?;
     const st = exp.stat(s.io, file) catch return result(w, .link, .stale);
     if (st.kind == .directory) return result(w, .link, .isdir);
-    const change = s.changeBegin(file, seq.clientid) catch return result(w, .link, .delay);
+    if (entriesRefused(s, dir_v, dir)) |refused| {
+        log("  LINK \"{s}\" as \"{s}\" in \"{s}\" -> {t}", .{ file.label(), name, dir.label(), refused });
+        return result(w, .link, refused);
+    }
+    const change = s.changeBegin(file, seq.clientid, .meta) catch return result(w, .link, .delay);
     defer s.changeEnd(change);
     const before = dirChangeView(s, dir_v, dir);
     _ = dir_v.linkChild(file, dir, name) catch |err| {
@@ -917,11 +937,28 @@ pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sav
     return .ok;
 }
 
-/// The handle of `name` in `dir`, looked up only while some delegation
-/// is live: the file a RENAME or REMOVE changes may be delegated.
-fn childIfDelegated(s: *Server, exp: *const Export, dir: Export.Fh, name: []const u8) ?Export.Fh {
-    if (!s.delegated()) return null;
+/// The handle of `name` in `dir`, the file a RENAME or REMOVE changes,
+/// so that the change is counted on that file and not on the directory.
+/// Looked up whether or not a delegation is live: a delegation granted
+/// between that check and changeBegin would not see the change in
+/// flight (dk 1931). Only with delegations on.
+fn childOf(s: *Server, exp: *const Export, dir: Export.Fh, name: []const u8) ?Export.Fh {
+    if (!protocol.delegations or !s.delegations_enabled) return null;
     return exp.child(dir, name) catch null;
+}
+
+/// Whether the mode of directory `dir` gives this client write and
+/// search, which REMOVE, RENAME and LINK need. Asked before changeBegin,
+/// so that a client the kernel is going to refuse cannot recall another
+/// client's delegation (dk 1931); the kernel still decides the rest
+/// (the sticky bit, ACLs). A handle that is no directory is NOTDIR here,
+/// as nfsd's fh_verify(S_IFDIR) answers, for the same reason; one that
+/// cannot be stat'ed is left to the operation to report.
+fn entriesRefused(s: *Server, view: Exports.View, dir: Export.Fh) ?Status {
+    const exp = view.exp orelse return null;
+    const st = exp.stat(s.io, dir) catch return null;
+    if (st.kind != .directory) return .notdir;
+    return if (view.rights(st) & 3 == 3) null else .access;
 }
 
 /// What a SETATTR asks for, before anything is tried.
@@ -982,7 +1019,7 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     }
     const st = exp.stat(s.io, fh) catch |err| return setattrResult(w, fsStatus(err), done);
     if (attrs.size != null and st.kind != .file) return setattrResult(w, if (st.kind == .directory) .isdir else .inval, done);
-    const change = s.changeBegin(fh, seq.clientid) catch return setattrResult(w, .delay, done);
+    const change = s.changeBegin(fh, seq.clientid, if (attrs.size != null) .data else .meta) catch return setattrResult(w, .delay, done);
     defer s.changeEnd(change);
     var setter = view.setter(fh) catch |err| return setattrResult(w, fsStatus(err), done);
     defer setter.deinit();
