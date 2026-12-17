@@ -150,7 +150,7 @@ pub fn allocate(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Ex
     if (valid != .ok) return result(w, op, valid);
     const v = regular(s, op, fh, true, seq.conn.peer) catch |err| return result(w, op, status(err));
     if (builtin.os.tag != .linux) return result(w, op, .notsupp);
-    const change = s.changeBegin(fh, seq.clientid) catch return result(w, op, .delay);
+    const change = s.changeBegin(fh, seq.clientid, .data) catch return result(w, op, .delay);
     defer s.changeEnd(change);
     var file = v.exp.?.openWrite(s.io, fh) catch |err| return result(w, op, status(err));
     defer file.close(s.io);
@@ -237,7 +237,7 @@ pub fn clone(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sa
     if (builtin.os.tag != .linux) return result(w, .clone, .notsupp);
     var input = src_exp.openFile(s.io, source) catch |err| return result(w, .clone, status(err));
     defer input.close(s.io);
-    const change = s.changeBegin(target, seq.clientid) catch return result(w, .clone, .delay);
+    const change = s.changeBegin(target, seq.clientid, .data) catch return result(w, .clone, .delay);
     defer s.changeEnd(change);
     var output = dst_exp.openWrite(s.io, target) catch |err| return result(w, .clone, status(err));
     defer output.close(s.io);

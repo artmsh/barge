@@ -92,10 +92,7 @@ On a squashed export, the data checks (READ, READ_PLUS, SEEK, the COPY/CLONE sou
 - **THEN** barge answers NFS4ERR_ACCESS and the file is unchanged
 
 ### Requirement: Special stateids
-For READ, READ_PLUS, SEEK and the COPY and CLONE sources:
-- the anonymous stateid SHALL be refused with NFS4ERR_SHARE_DENIED by a deny-read open;
-- the anonymous stateid SHALL get NFS4ERR_GRACE during a grace period started with `barge.deny` present;
-- the bypass stateid SHALL read past both.
+READ, READ_PLUS, SEEK, the COPY and CLONE sources, WRITE, SETATTR of size and a named attribute's WRITE SHALL accept the anonymous and the bypass stateid (RFC 8881 §8.2.3), with the file's mode deciding. A conflicting deny open SHALL refuse them (NFS4ERR_SHARE_DENIED), as SHALL a grace period started with `barge.deny` present (NFS4ERR_GRACE); a read with the bypass one passes both. A write with any other stateid that is no open's or lock's SHALL get NFS4ERR_BAD_STATEID.
 
 #### Scenario: Anonymous read against deny-read
 - **WHEN** a file is open with deny READ and another client READs it with the anonymous stateid
@@ -104,9 +101,6 @@ For READ, READ_PLUS, SEEK and the COPY and CLONE sources:
 #### Scenario: Bypass stateid
 - **WHEN** the same READ uses the all-ones bypass stateid
 - **THEN** it succeeds
-
-### Requirement: Special stateids on writes
-WRITE and SETATTR of size SHALL accept the anonymous and the bypass stateid and treat them alike (RFC 8881 §8.2.3). A deny-write open of the file SHALL refuse them with NFS4ERR_SHARE_DENIED, and a grace period started with `barge.deny` present SHALL answer NFS4ERR_GRACE. Any other stateid that is not an open's or a lock's, the one CLOSE leaves included, SHALL stay NFS4ERR_BAD_STATEID.
 
 #### Scenario: macOS writes back after its last CLOSE
 - **GIVEN** a Mac opened a file, wrote it and closed it, and still holds cached data for it
@@ -120,6 +114,11 @@ WRITE and SETATTR of size SHALL accept the anonymous and the bypass stateid and 
 #### Scenario: Special-stateid WRITE in grace
 - **WHEN** a grace period started with `barge.deny` present runs and a client WRITEs with the bypass stateid
 - **THEN** barge answers NFS4ERR_GRACE
+
+#### Scenario: Named attribute the mode keeps read-only
+- **GIVEN** a share squashed to an id whose mode bits on a file allow reading only
+- **WHEN** a client WRITEs one of the file's named attributes with the anonymous or the bypass stateid
+- **THEN** barge answers NFS4ERR_ACCESS
 
 #### Scenario: A closed open's stateid
 - **WHEN** a client WRITEs with the stateid of an open it has closed
