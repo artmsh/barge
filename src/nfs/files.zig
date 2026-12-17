@@ -392,7 +392,11 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
             return result(w, .read, .deleg_revoked);
         },
         .none => {
-            log("  READ \"{s}\" with a stateid that is not ours, or not this client's -> bad_stateid", .{fh.label()});
+            var what_buf: [160]u8 = undefined;
+            s.hold();
+            const what = s.stateidWhat(sid, &what_buf);
+            s.release();
+            log("  READ \"{s}\" with a stateid that is not ours, or not this client's ({s}) -> bad_stateid", .{ fh.label(), what });
             return result(w, .read, .bad_stateid);
         },
     };
@@ -552,12 +556,26 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     }
     const exp = view.exp.?;
     const sid = resolve(given, seq) orelse return result(w, .write, .bad_stateid);
+    if (extended.specialWrite(s, sid, fh, seq.clientid)) |special| {
+        if (special != .ok) {
+            log("  WRITE \"{s}\" with a special stateid -> {t}", .{ fh.label(), special });
+            return result(w, .write, special);
+        }
+        // no open asked for write access: the data check ALLOCATE makes
+        const st = exp.stat(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
+        if (st.kind == .directory) return result(w, .write, .isdir);
+        if (st.kind != .file) return result(w, .write, .inval);
+        if (refusesDataView(view, .write, fh, st, 2)) return result(w, .write, .access);
+        return writeData(s, w, exp, fh, seq, offset, stable, data);
+    }
+    var what_buf: [160]u8 = undefined;
     s.hold();
     const held = s.ioOpen(sid, fh, seq.clientid);
     const may_write = if (held) |h| (s.opens[h.slot].?.access & 0x2 != 0) else false;
+    const what = if (held == null) s.stateidWhat(sid, &what_buf) else "";
     s.release();
     const h = held orelse {
-        log("  WRITE \"{s}\" with a stateid that is not an open or lock of this client's -> bad_stateid", .{fh.label()});
+        log("  WRITE \"{s}\" with a stateid that is not an open or lock of this client's ({s}) -> bad_stateid", .{ fh.label(), what });
         return result(w, .write, .bad_stateid);
     };
     if (h.status != .ok) {
@@ -569,6 +587,12 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
         log("  WRITE \"{s}\" with a stateid not open for write -> openmode", .{fh.label()});
         return result(w, .write, .openmode);
     }
+    return writeData(s, w, exp, fh, seq, offset, stable, data);
+}
+
+fn writeData(s: *Server, w: *Xdr.Writer, exp: *const Export, fh: Export.Fh, seq: *Sequenced, offset: u64, stable: u32, data: []const u8) !Status {
+    const change = s.changeBegin(fh, seq.clientid) catch return result(w, .write, .delay);
+    defer s.changeEnd(change);
     var file = exp.openWrite(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
     defer file.close(s.io);
     file.writePositionalAll(s.io, data, offset) catch |err| return result(w, .write, dataFailed(s, .write, fh, err));
@@ -594,12 +618,15 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
 /// (nfs4_xdr_enc_copy). It compares the returned verifier with the one
 /// the writes gave to tell a server restart from a quiet success. An
 /// offset and count of 0 mean "the whole file".
-pub fn commitOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
+pub fn commitOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
+    const peer = seq.conn.peer;
     _ = try r.hyper(); // offset
     _ = try r.word(); // count: 0 means to the end of the file
     const fh = current orelse return result(w, .commit, .nofilehandle);
     const view = s.exports.viewFor(fh, peer) catch |err| return result(w, .commit, fsStatus(err));
     if (!view.writable or view.isPseudo()) return result(w, .commit, .rofs);
+    const change = s.changeBegin(fh, seq.clientid) catch return result(w, .commit, .delay);
+    defer s.changeEnd(change);
     var file = view.exp.?.openWrite(s.io, fh) catch |err| return result(w, .commit, fsStatus(err));
     defer file.close(s.io);
     // A writeback error the kernel met before this descriptor was opened
@@ -676,6 +703,8 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     const src_st = Export.statAt(in.handle, "") catch |err| return result(w, .copy, fsStatus(err));
     if (refusesDataView(src_v, .copy, src, src_st, 4)) return result(w, .copy, .access);
     // WouldBlock (DELAY): a delegation is being recalled on the destination
+    const change = s.changeBegin(dst, seq.clientid) catch return result(w, .copy, .delay);
+    defer s.changeEnd(change);
     var out = dst_exp.openWrite(s.io, dst) catch |err| return result(w, .copy, fsStatus(err));
     defer out.close(s.io);
     const n = s.copyRange(in, out, src_off, dst_off, count) catch |err| return result(w, .copy, dataFailed(s, .copy, dst, err));
@@ -807,11 +836,13 @@ pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, 
 
 /// REMOVE (§18.25): a name in the current directory, file or empty
 /// directory alike.
-pub fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
+pub fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq: *Sequenced) !Status {
     const name = try r.bytes();
     const dir = current orelse return result(w, .remove, .nofilehandle);
-    const view = s.exports.viewFor(dir, peer) catch |err| return result(w, .remove, fsStatus(err));
+    const view = s.exports.viewFor(dir, seq.conn.peer) catch |err| return result(w, .remove, fsStatus(err));
     if (!view.writable or view.isPseudo()) return result(w, .remove, .rofs);
+    const change = s.changeBegin(childIfDelegated(s, view.exp.?, dir, name) orelse dir, seq.clientid) catch return result(w, .remove, .delay);
+    defer s.changeEnd(change);
     const before = dirChangeView(s, view, dir);
     view.removeChild(dir, name) catch |err| {
         log("  REMOVE \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), err });
@@ -825,7 +856,8 @@ pub fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, p
 }
 
 /// RENAME (§18.26): SAVED_FH's `old` becomes CURRENT_FH's `new`.
-pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
+pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh, seq: *Sequenced) !Status {
+    const peer = seq.conn.peer;
     const old = try r.bytes();
     const new = try r.bytes();
     const dst = current orelse return result(w, .rename, .nofilehandle);
@@ -837,6 +869,11 @@ pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
         return result(w, .rename, .xdev);
     }
     if (!dst_v.writable or dst_v.isPseudo()) return result(w, .rename, .rofs);
+    // the file renamed and the one it replaces, each a change by this client (dk 1879)
+    const moved = s.changeBegin(childIfDelegated(s, src_v.exp.?, src, old) orelse src, seq.clientid) catch return result(w, .rename, .delay);
+    defer s.changeEnd(moved);
+    const replaced = s.changeBegin(childIfDelegated(s, dst_v.exp.?, dst, new) orelse dst, seq.clientid) catch return result(w, .rename, .delay);
+    defer s.changeEnd(replaced);
     const src_before = dirChangeView(s, src_v, src);
     const dst_before = dirChangeView(s, dst_v, dst);
     dst_v.renameChild(src, old, dst, new) catch |err| {
@@ -852,7 +889,8 @@ pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
 
 /// LINK (§18.9): a new name `new` in CURRENT_FH for the file SAVED_FH
 /// names. The current filehandle stays the directory.
-pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
+pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, saved: ?Export.Fh, seq: *Sequenced) !Status {
+    const peer = seq.conn.peer;
     const name = try r.bytes();
     const dir = current orelse return result(w, .link, .nofilehandle);
     const file = saved orelse return result(w, .link, .nofilehandle);
@@ -866,6 +904,8 @@ pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sav
     const exp = dir_v.exp.?;
     const st = exp.stat(s.io, file) catch return result(w, .link, .stale);
     if (st.kind == .directory) return result(w, .link, .isdir);
+    const change = s.changeBegin(file, seq.clientid) catch return result(w, .link, .delay);
+    defer s.changeEnd(change);
     const before = dirChangeView(s, dir_v, dir);
     _ = dir_v.linkChild(file, dir, name) catch |err| {
         log("  LINK \"{s}\" as \"{s}\" in \"{s}\" -> {t}", .{ file.label(), name, dir.label(), err });
@@ -875,6 +915,13 @@ pub fn link(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sav
     _ = try result(w, .link, .ok);
     try writeCinfo(w, before, dirChangeView(s, dir_v, dir));
     return .ok;
+}
+
+/// The handle of `name` in `dir`, looked up only while some delegation
+/// is live: the file a RENAME or REMOVE changes may be delegated.
+fn childIfDelegated(s: *Server, exp: *const Export, dir: Export.Fh, name: []const u8) ?Export.Fh {
+    if (!s.delegated()) return null;
+    return exp.child(dir, name) catch null;
 }
 
 /// What a SETATTR asks for, before anything is tried.
@@ -915,8 +962,12 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     const exp = view.exp.?;
     if (attrs.size != null) {
         const sid = resolve(given, seq) orelse return setattrResult(w, .bad_stateid, done);
-        const special = std.mem.allEqual(u8, &sid.other, 0) or std.mem.allEqual(u8, &sid.other, 0xff);
-        if (!special) {
+        if (extended.specialWrite(s, sid, fh, seq.clientid)) |special| {
+            if (special != .ok) {
+                log("  SETATTR \"{s}\" size with a special stateid -> {t}", .{ fh.label(), special });
+                return setattrResult(w, special, done);
+            }
+        } else {
             s.hold();
             const held = s.ioOpen(sid, fh, seq.clientid);
             const may_write = if (held) |h| (s.opens[h.slot].?.access & 0x2 != 0) else false;
@@ -931,6 +982,8 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     }
     const st = exp.stat(s.io, fh) catch |err| return setattrResult(w, fsStatus(err), done);
     if (attrs.size != null and st.kind != .file) return setattrResult(w, if (st.kind == .directory) .isdir else .inval, done);
+    const change = s.changeBegin(fh, seq.clientid) catch return setattrResult(w, .delay, done);
+    defer s.changeEnd(change);
     var setter = view.setter(fh) catch |err| return setattrResult(w, fsStatus(err), done);
     defer setter.deinit();
     const failed: ?anyerror = blk: {
