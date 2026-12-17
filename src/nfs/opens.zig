@@ -58,6 +58,15 @@ pub fn shareConflict(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid
     return false;
 }
 
+/// Whether any open of `fh`, from any client, has write access.
+pub fn writeOpened(s: *const Server, fh: Export.Fh) bool {
+    for (&s.opens) |*entry| {
+        const o = entry.* orelse continue;
+        if (o.access & 0x2 != 0 and o.fh.eql(&fh)) return true;
+    }
+    return false;
+}
+
 pub fn readStateid(r: *Xdr.Reader) !Stateid {
     const seqid = try r.word();
     var sid: Stateid = .{ .seqid = seqid, .other = undefined };
@@ -127,6 +136,35 @@ pub fn lookupOpen(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?usize
     if (o.gen != gen or !o.fh.eql(&fh)) return null;
     if (o.clientid != clientid) return null;
     return slot;
+}
+
+/// What a stateid that names no state of the caller's points at, for the
+/// log: its seqid, table index and generation, and what that index
+/// holds now. The caller holds the lock.
+pub fn stateidWhat(s: *const Server, sid: Stateid, buf: []u8) []const u8 {
+    const boot = std.mem.readInt(u32, sid.other[0..4], .big);
+    const slot = std.mem.readInt(u32, sid.other[4..8], .big);
+    const gen = std.mem.readInt(u32, sid.other[8..12], .big);
+    const head = std.fmt.bufPrint(buf, "seqid {d} index {d} gen {d}", .{ sid.seqid, slot, gen }) catch return "";
+    const rest = buf[head.len..];
+    const tail = if (boot != @as(u32, @truncate(s.boot)))
+        std.fmt.bufPrint(rest, ", another boot", .{})
+    else if (slot < max_opens) if (s.opens[slot]) |o|
+        std.fmt.bufPrint(rest, ", now an open of \"{s}\" gen {d} seqid {d} access 0x{x} of clientid {x}", .{ o.fh.label(), o.gen, o.seqid, o.access, o.clientid })
+    else
+        std.fmt.bufPrint(rest, ", a free open slot", .{})
+    else if (slot < max_opens + Server.max_delegs) if (s.delegs[slot - max_opens]) |d|
+        std.fmt.bufPrint(rest, ", a delegation on \"{s}\" gen {d} {t}", .{ d.fh.label(), d.gen, d.state })
+    else
+        std.fmt.bufPrint(rest, ", a free delegation slot", .{})
+    else if (slot >= Server.lock_base and slot < Server.lock_base + Server.max_locks) if (s.locks[slot - Server.lock_base]) |l|
+        std.fmt.bufPrint(rest, ", a lock state gen {d} seqid {d} under open {d}", .{ l.gen, l.seqid, l.open })
+    else
+        std.fmt.bufPrint(rest, ", a free lock slot", .{})
+    else
+        std.fmt.bufPrint(rest, ", out of range", .{});
+    const n = if (tail) |t| t.len else |_| 0;
+    return buf[0 .. head.len + n];
 }
 
 /// The open an I/O stateid stands for (READ, WRITE, COPY): an open
@@ -239,6 +277,9 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             if (start.named() == .dir) { // a named attribute (OPENATTR)
                 dir_before = (named.statFh(s, start, peer) catch return result(w, .open, .noent)).change();
                 if (creating and !sv.writable) return result(w, .open, .rofs);
+                // a new or emptied attribute is a change to its file by this client (dk 1879)
+                const change = if (creating and s.hasDelegs()) s.changeBeginLocked(exp.baseOf(start), seq.clientid) catch return result(w, .open, .delay) else Server.Change{};
+                defer s.changeEndLocked(change);
                 const got = named.openChild(sv, start, name, creating, exclusive, attrs.size != null) catch |err| {
                     log("  OPEN named \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
                     return result(w, .open, switch (err) {
@@ -254,6 +295,10 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             if (pst.kind != .directory) return result(w, .open, .notdir); // nfsd: fh_verify(..., S_IFDIR, ...)
             dir_before = pst.change();
             if (creating) {
+                // a truncating OPEN of an existing file is a change by this client (dk 1879)
+                const truncated: ?Export.Fh = if (attrs.size != null and s.hasDelegs()) exp.child(start, name) catch null else null;
+                const change = if (truncated) |f| s.changeBeginLocked(f, seq.clientid) catch return result(w, .open, .delay) else Server.Change{};
+                defer s.changeEndLocked(change);
                 const made = sv.createChild(start, name, exclusive, verifier, attrs.mode orelse 0o644, attrs.size != null) catch |err| {
                     log("  OPEN create \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
                     return result(w, .open, if (err == error.WouldBlock) .delay else fsStatus(err));
@@ -370,9 +415,11 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     const deleg = if (fh.named() != .plain) null else switch (claim) {
         1 => if (reclaim_deleg == 1) s.grantRecalled(fh, seq) else null,
         2, 5 => null,
-        // a client that opened for write gets no read delegation: it would
-        // only have to be recalled by that same client's first WRITE or COPY
-        else => if (share_access & 0x2 != 0) null else s.grant(fh, want, seq),
+        // no read delegation beside a write open, this one, the open it
+        // upgraded, or any other client's: barge holds no write descriptor
+        // between WRITEs, so the kernel's lease check cannot see them; nor
+        // while a change to the file runs, which began before the lease (dk 1879)
+        else => if (s.writeOpened(fh) or s.changingNow(fh)) null else s.grant(fh, want, seq),
     };
     _ = try result(w, .open, .ok);
     try s.writeStateid(w, slot);

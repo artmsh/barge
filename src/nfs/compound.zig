@@ -148,7 +148,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
     switch (op) {
         .openattr => return @import("named.zig").openattr(s, r, w, current, seq.conn.peer),
         .write => return s.writeOp(r, w, current.*, seq),
-        .commit => return s.commitOp(r, w, current.*, seq.conn.peer),
+        .commit => return s.commitOp(r, w, current.*, seq),
         .seek => return @import("extended.zig").seek(s, r, w, current.*, seq),
         .allocate, .deallocate => return @import("extended.zig").allocate(s, op, r, w, current.*, seq),
         .read_plus => return @import("extended.zig").readPlus(s, r, w, current.*, seq),
@@ -179,9 +179,9 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         .test_stateid => return s.testStateid(r, w, seq),
         .free_stateid => return s.freeStateid(r, w, seq),
         .create => return s.create(r, w, current, seq.conn.peer),
-        .remove => return s.remove(r, w, current.*, seq.conn.peer),
-        .rename => return s.rename(r, w, current.*, saved.*, seq.conn.peer),
-        .link => return s.link(r, w, current.*, saved.*, seq.conn.peer),
+        .remove => return s.remove(r, w, current.*, seq),
+        .rename => return s.rename(r, w, current.*, saved.*, seq),
+        .link => return s.link(r, w, current.*, saved.*, seq),
         .setattr => return s.setattr(r, w, current.*, seq),
         .secinfo => {
             // §18.29: the flavors for a name in the current directory;

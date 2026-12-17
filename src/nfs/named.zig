@@ -112,9 +112,9 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             try w.fixed(&s.writeVerf());
             break :blk .ok;
         },
-        .setattr => try setattr(s, r, w, fh, peer),
-        .remove => try remove(s, r, w, fh, peer),
-        .rename => try rename(s, r, w, fh, saved.*, peer),
+        .setattr => try setattr(s, r, w, fh, seq),
+        .remove => try remove(s, r, w, fh, seq),
+        .rename => try rename(s, r, w, fh, saved.*, seq),
         .openattr => blk: {
             _ = try r.boolean();
             break :blk try result(w, .openattr, .wrong_type);
@@ -206,15 +206,15 @@ fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh, peer: ?st
 }
 
 /// A stateid READ or WRITE may use on a named attribute: an open of it
-/// (or a lock under one), or the anonymous and bypass values for a read.
-/// WRITE takes the open's stateid (§5.3), as writeOp does: the macOS
-/// client sends it on every named WRITE and the specials only on READ.
-/// Every other all-zeros or all-ones value, the one CLOSE leaves as the
-/// current stateid included, is no open's and so BAD_STATEID (§8.2.3).
+/// (or a lock under one), or the anonymous and bypass values. A WRITE
+/// with either of those is the one writeOp takes (§8.2.3; dk 1879): grace
+/// and a deny-write open refuse it, and write treats it as no open's and
+/// asks the file's mode. Every other all-zeros or all-ones value, the one
+/// CLOSE leaves as the current stateid included, is no open's and so
+/// BAD_STATEID.
 fn ioCheck(s: *Server, sid: Server.Stateid, fh: Export.Fh, clientid: u64, writing: bool) Status {
-    const anonymous = sid.seqid == 0 and std.mem.allEqual(u8, &sid.other, 0);
-    const bypass = sid.seqid == 0xffff_ffff and std.mem.allEqual(u8, &sid.other, 0xff);
-    if (anonymous or bypass) return if (writing) .bad_stateid else .ok;
+    if (@import("extended.zig").isSpecial(sid))
+        return if (writing) @import("extended.zig").specialWrite(s, sid, fh, clientid).? else .ok;
     s.hold();
     defer s.release();
     const held = s.ioOpen(sid, fh, clientid) orelse return .bad_stateid;
@@ -260,6 +260,14 @@ fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequen
     if (check != .ok) return result(w, .write, check);
     if (offset + data.len > Export.xattr_max) return result(w, .write, .fbig);
     const base = exp.baseOf(fh);
+    if (@import("extended.zig").isSpecial(sid)) {
+        // no open asked for write access: the file's mode decides, as for its other named checks
+        const st = exp.stat(s.io, base) catch |err| return result(w, .write, fsStatus(err));
+        if (@import("files.zig").refusesView(v, .write, base, st, 2)) return result(w, .write, .access);
+    }
+    // the holder of a delegation on the file keeps it (dk 1879)
+    const change = s.changeBegin(base, seq.clientid) catch return result(w, .write, .delay);
+    defer s.changeEnd(change);
     var buf: [Export.xattr_max]u8 = undefined;
     const old = v.xattrGet(base, fh.attrName(), &buf) catch |err| switch (err) {
         error.NoAttr => 0,
@@ -283,7 +291,8 @@ fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequen
 
 /// SETATTR on a named handle: a named attribute's size, cut or padded
 /// with zeros; the rest is the file's, and not set here.
-fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, peer: ?std.Io.net.IpAddress) !Status {
+fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenced) !Status {
+    const peer = seq.conn.peer;
     _ = try readStateid(r);
     const v_opt = s.exports.viewFor(fh, peer) catch null;
     const attrs = Attrs.readSettable(r, if (v_opt) |v| v.squash else null) catch |err| switch (err) {
@@ -302,6 +311,8 @@ fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, peer: ?std
         const old = v.xattrGet(base, fh.attrName(), &buf) catch |err| return setattrDone(w, attrStatus(err), done);
         const n: usize = @intCast(size);
         if (n > old) @memset(buf[old..n], 0);
+        const change = s.changeBegin(base, seq.clientid) catch return setattrDone(w, .delay, done);
+        defer s.changeEnd(change);
         v.xattrSet(base, fh.attrName(), buf[0..n], .replace) catch |err| return setattrDone(w, attrStatus(err), done);
         done.set(Attrs.A.size);
     }
@@ -325,13 +336,16 @@ fn cinfo(w: *Xdr.Writer, before: u64, after: u64) !void {
     try w.hyper(after);
 }
 
-fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh, peer: ?std.Io.net.IpAddress) !Status {
+fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh, seq: *Sequenced) !Status {
+    const peer = seq.conn.peer;
     const name = try r.bytes();
     if (dir.named() != .dir) return result(w, .remove, .notdir);
     const v = s.exports.viewFor(dir, peer) catch |err| return result(w, .remove, fsStatus(err));
     const exp = v.exp orelse return result(w, .remove, .rofs);
     if (!v.writable) return result(w, .remove, .rofs);
     const before = baseChange(s, exp, dir);
+    const change = s.changeBegin(exp.baseOf(dir), seq.clientid) catch return result(w, .remove, .delay);
+    defer s.changeEnd(change);
     v.xattrRemove(exp.baseOf(dir), name) catch |err| {
         log("  REMOVE named \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), attrStatus(err) });
         return result(w, .remove, attrStatus(err));
@@ -343,7 +357,8 @@ fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh, peer: ?std
 }
 
 /// RENAME between the names of one file's attribute directory.
-fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dst: Export.Fh, saved: ?Export.Fh, peer: ?std.Io.net.IpAddress) !Status {
+fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dst: Export.Fh, saved: ?Export.Fh, seq: *Sequenced) !Status {
+    const peer = seq.conn.peer;
     const old = try r.bytes();
     const new = try r.bytes();
     const src = saved orelse return result(w, .rename, .nofilehandle);
@@ -354,6 +369,8 @@ fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dst: Export.Fh, saved: ?Ex
     _ = exp.attrFile(dst, new) catch |err| return result(w, .rename, fsStatus(err));
     const base = exp.baseOf(dst);
     const before = baseChange(s, exp, dst);
+    const change = s.changeBegin(base, seq.clientid) catch return result(w, .rename, .delay);
+    defer s.changeEnd(change);
     var buf: [Export.xattr_max]u8 = undefined;
     const len = v.xattrGet(base, old, &buf) catch |err| return result(w, .rename, attrStatus(err));
     v.xattrSet(base, new, buf[0..len], .any) catch |err| return result(w, .rename, attrStatus(err));

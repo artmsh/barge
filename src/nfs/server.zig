@@ -24,6 +24,15 @@ clients: [max_clients]?Client = @splat(null),
 opens: [max_opens]?Open = @splat(null),
 inodes: [max_opens]?HeldInode = @splat(null),
 delegs: [max_delegs]?Deleg = @splat(null),
+/// The changes clients are making through barge, per file and client
+/// (dk 1879): while another client's change runs, a holder's own change
+/// waits, and no delegation is granted on the file.
+changing: [max_changing]?Changing = @splat(null),
+/// Files recalled because someone other than the holder changed them:
+/// no new delegation on one until `until` (dk 1879), as nfsd's
+/// block_delegations holds them off.
+recalled_files: [max_recalled_files]?RecalledFile = @splat(null),
+next_recalled_file: usize = 0,
 locks: [max_locks]?LockState = @splat(null),
 ranges: [max_ranges]?Range = @splat(null),
 next_gen: u32 = 1,
@@ -217,8 +226,32 @@ pub const Deleg = struct {
     ctime: Export.Stat.Time = .{ .sec = 0, .nsec = 0 },
     /// What started the recall, for the DELEGRETURN log line.
     why: []const u8 = "",
+    /// The holder's own changes through barge in flight (WRITE, SETATTR,
+    /// RENAME...). While any runs the kernel lease is lifted (`unleased`),
+    /// so that the holder's write does not recall its own delegation, as
+    /// nfsd's lm_breaker_owns_lease arranges (dk 1879).
+    own: u16 = 0,
+    unleased: bool = false,
+    /// The file's change time after the holder's last change: an inotify
+    /// event or a sweep that finds it unmoved is the holder's own change.
+    own_ctime: ?Export.Stat.Time = null,
 };
 pub const max_delegs = 64;
+
+/// One client's changes in flight on one file, from changeBegin to changeEnd.
+pub const Changing = struct { fh: Export.Fh, clientid: u64, n: u16 };
+pub const max_changing = 64;
+
+/// A file whose delegation was recalled for another's change, and when
+/// new delegations on it may be granted again (milliseconds).
+pub const RecalledFile = struct { fh: Export.Fh, until: i64 };
+pub const max_recalled_files = 32;
+/// How long a recall for another's change holds off new delegations:
+/// nfsd's block_delegations keeps a handle in its filter for 30 to 60 s.
+/// Longer than the macOS client's longest wait between NFS4ERR_DELAY
+/// retries (30 s, from its fourth), so that its retry always lands
+/// inside the hold-off a retry before it renewed.
+pub const recalled_hold_ms = 60_000;
 
 /// One lock-owner's locks on one file (§9.1.4): the lock stateid, made
 /// by the first LOCK under an open, with its own seqid. The ranges it
@@ -343,6 +376,8 @@ pub const close = opens_ops.close;
 pub const retainInode = opens_ops.retainInode;
 pub const dropInode = opens_ops.dropInode;
 pub const holdsHandle = opens_ops.holdsHandle;
+pub const writeOpened = opens_ops.writeOpened;
+pub const stateidWhat = opens_ops.stateidWhat;
 const delegations_ops = @import("delegations.zig");
 pub const grantRecalled = delegations_ops.grantRecalled;
 pub const forget = delegations_ops.forget;
@@ -365,6 +400,14 @@ pub const sendRecalls = delegations_ops.sendRecalls;
 pub const callbackReply = delegations_ops.callbackReply;
 pub const releaseNameless = delegations_ops.releaseNameless;
 pub const sweepDelegs = delegations_ops.sweepDelegs;
+pub const Change = delegations_ops.Change;
+pub const delegated = delegations_ops.delegated;
+pub const hasDelegs = delegations_ops.hasDelegs;
+pub const changingNow = delegations_ops.changingNow;
+pub const changeBegin = delegations_ops.changeBegin;
+pub const changeEnd = delegations_ops.changeEnd;
+pub const changeBeginLocked = delegations_ops.changeBeginLocked;
+pub const changeEndLocked = delegations_ops.changeEndLocked;
 const locks_ops = @import("locks.zig");
 pub const lock = locks_ops.lock;
 pub const lockt = locks_ops.lockt;
