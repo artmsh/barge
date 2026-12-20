@@ -103,7 +103,7 @@ install -m 755 zig-out/bin/barge ~/.local/bin/
 
 For the NAS, `zig build -Doptimize=ReleaseSafe -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a --prefix nas`
 cross-builds a static ARM binary, and [nas/openrc](nas/openrc/README.md) installs it as an
-OpenRC service. CI installs every passing commit on `main` but never restarts the service.
+OpenRC service. A git hook on this Mac installs every commit of `main` that passes `tools/ci/check.sh` but never restarts the service.
 
 ## Usage
 
@@ -170,3 +170,5 @@ zig build test-build -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a
 `zig build test` runs 43 tests against a temporary directory; `test-build` builds them for the
 NAS, the back-channel ones included. Probes and benchmarks are in [tools](tools/README.md);
 source layout and the [tender](https://github.com/artmsh/tender) client are in [docs/GUIDE.md](docs/GUIDE.md).
+
+CI runs on this Mac whenever `main` moves (a commit, merge, rebase, reset or pull): the `hooks/reference-transaction` git hook starts `hooks/ci-main`, which runs `tools/ci/check.sh` (the pinned Zig, formatting, the tests, the `tools/ci` unit tests and the NAS artifact) and, when it passes, `tools/ci/install.sh`, which installs that artifact on the NAS with `tools/ci/deploy.py` and never restarts the service on the newest commit of `main` in a clone of its own (`~/.local/state/barge-ci/src`), one run at a time; `hook.log` there has a line per run, `ci.log` the last run's output, and a failure leaves its tail in `FAILED` and shows a macOS notification. A push runs nothing: the Forgejo `mac` runner that ran this on push was removed on 2026-12-19. The hook is armed by `git config core.hooksPath hooks`, which a fresh clone sets again with `~/projects/agents-setup/skills/local-ci-hook/ensure --apply`. The Forgejo workflow keeps only the installer integration test with Linux tools, on the `laptop-mbp` runner.

@@ -185,4 +185,4 @@ Source by topic:
 - [named attributes](../src/nfs/named.zig)
 - [recovery](../src/nfs/recovery.zig)
 - [NAS service](../nas/openrc/README.md)
-- CI: `.forgejo/workflows/ci.yml`, removed when the repository moved to GitHub
+- [CI](../tools/ci/check.sh) and [install](../tools/ci/install.sh), run by [the main-branch hook](../hooks/ci.conf)

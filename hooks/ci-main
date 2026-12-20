@@ -1,0 +1,142 @@
+#!/bin/sh
+# local-ci-hook template v1
+# CI of $BRANCH on this machine, in place of a forge runner: CMD, then DEPLOY when CMD passed, on the
+# newest commit of $BRANCH, in a clone of its own ($state/src, fetched from the local repository, with
+# history, sharing its objects), never in a working tree. Config: hooks/ci.conf. Started by hooks/reference-transaction.
+#   GIT_REPO=$(git rev-parse --path-format=absolute --git-common-dir) hooks/ci-main   a run by hand
+#   ... hooks/ci-main --status   post the result for the commit at refs/remotes/$REMOTE/$BRANCH
+# CMD and DEPLOY run with sh in the clone, with REV (the full commit) and LOCAL_CI_STATE exported.
+# State, ~/.local/state/$NAME: hook.log (a line per step), ci.log (the last run), results ("<commit>
+# passed|failed", one line per run), FAILED (the tail of a failed run, removed by the next pass that
+# passes). A failure also shows a macOS notification. With STATUS_CONTEXT, the result is posted to
+# the forge as a commit status of repository SLUG (through `tea api`) once the commit is there, so a
+# forge job (a deploy on another runner) can wait for it.
+# Lock and queue as in the release-install-hook skill (template v3): lock/pid names the holder (pid and
+# start time), a gone holder's lock is taken over, and a run that finds a live holder leaves
+# $state/again, so the holder runs one more pass and the newest commit gets its run.
+set -eu
+export PATH=/opt/homebrew/bin:$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:$HOME/.pixi/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/ci.conf"
+BRANCH=${BRANCH:-main}
+REMOTE=${REMOTE:-origin}
+git="git --git-dir=${GIT_REPO:?}"
+state=${LOCAL_CI_STATE:-$HOME/.local/state/$NAME}
+src=$state/src
+mkdir -p "$state"
+lock=$state/lock
+again=$state/again
+ts() { date '+%Y-%m-%d %H:%M:%S'; }
+tea=${LOCAL_CI_TEA:-tea}
+
+# The commit status STATUS_CONTEXT for commit $1 with result $2; quiet when the forge does not have the
+# commit yet (the push posts it then).
+post() {
+  [ -n "${STATUS_CONTEXT:-}" ] || return 0
+  case $2 in passed) s=success ;; *) s=failure ;; esac
+  out=$($tea api -X POST "repos/${SLUG:?}/statuses/$1" -f state=$s -f context="$STATUS_CONTEXT" \
+    -f description="$2 on $(hostname -s)" 2>&1) || true
+  case $out in *'"context"'*) echo "$(ts) $(printf %.7s "$1"): status $STATUS_CONTEXT=$s posted" ;; esac
+}
+
+if [ "${1:-}" = --status ]; then
+  rev=$($git rev-parse -q --verify "refs/remotes/$REMOTE/$BRANCH") || exit 0
+  r=$(awk -v r="$rev" '$1 == r { x = $2 } END { print x }' "$state/results" 2>/dev/null || true)
+  [ -z "$r" ] || post "$rev" "$r"   # no result yet: the run posts when it ends
+  exit 0
+fi
+
+if [ "${1:-}" = --pass ]; then
+  # One pass, as its own process so set -e holds. Exit 0: passed or nothing new; 1: failed.
+  while :; do
+    rev=$($git rev-parse --verify "refs/heads/$BRANCH")
+    short=$(printf %.7s "$rev")
+    if [ "$(cat "$state/done" 2>/dev/null)" = "$rev" ]; then
+      echo "$(ts) $short already run, skip"; exit 0
+    fi
+    # --shared: objects come from the repository itself, so a large history is not copied
+    [ -d "$src/.git" ] || git clone -q --shared --no-checkout "$GIT_REPO" "$src"
+    git -C "$src" fetch -q "$GIT_REPO" "$BRANCH"
+    git -C "$src" checkout -q --force --detach "$rev"
+    git -C "$src" clean -qfd   # untracked files only: ignored build output stays and is reused
+    echo "$(ts) $short: started"
+    REV=$rev LOCAL_CI_STATE=$state
+    export REV LOCAL_CI_STATE
+    rc=0 step=CMD
+    (cd "$src" && eval "$CMD") >"$state/ci.log" 2>&1 || rc=$?
+    if [ $rc = 0 ] && [ -n "${DEPLOY:-}" ]; then
+      step=DEPLOY
+      echo "$(ts) $short: CMD passed, deploying"
+      (cd "$src" && eval "$DEPLOY") >>"$state/ci.log" 2>&1 || rc=$?
+    fi
+    echo "$rev" >"$state/done"
+    if [ $rc = 0 ]; then
+      echo "$rev passed" >>"$state/results"
+      rm -f "$state/FAILED"
+      echo "$(ts) $short: passed${DEPLOY:+ and deployed}"
+      post "$rev" passed
+    else
+      echo "$rev failed" >>"$state/results"
+      { echo "$(ts) $BRANCH@$rev: $step exit $rc"; tail -30 "$state/ci.log"; } >"$state/FAILED"
+      echo "$(ts) $short: $step FAILED, exit $rc (see $state/ci.log)"
+      post "$rev" failed
+      [ -n "${LOCAL_CI_QUIET:-}" ] || osascript -e 'on run a' \
+        -e 'display notification (item 1 of a) with title (item 2 of a) sound name "Basso"' -e 'end run' \
+        "$BRANCH $short: $step failed (exit $rc); see $state/FAILED" "$NAME CI" >/dev/null 2>&1 || true
+      exit 1
+    fi
+    # $BRANCH may have moved during the run: the loop runs the newest commit, or stops when it is done
+  done
+fi
+
+# --- lock (release-install-hook template v3) ---
+started() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/  */ /g;s/^ //;s/ $//'; }
+me="$$ $(started $$)"
+holder() { cat "$lock/pid" 2>/dev/null || true; }
+alive() {
+  p=${1%% *}
+  case $p in ''|*[!0-9]*) return 1;; esac
+  [ "$(started "$p")" = "${1#* }" ]
+}
+take() {
+  mkdir "$lock" 2>/dev/null || return 1
+  echo "$me" >"$lock/pid.$$" && mv -f "$lock/pid.$$" "$lock/pid"
+}
+acquire() {
+  take && return 0
+  h=$(holder)
+  if [ -z "$h" ]; then
+    [ -d "$lock" ] && [ -z "$(find "$lock" -maxdepth 0 -mmin +15 2>/dev/null)" ] && return 1
+  elif alive "$h"; then
+    return 1
+  fi
+  aside=$lock.stale.$$
+  mv "$lock" "$aside" 2>/dev/null || return 1
+  got=$(cat "$aside/pid" 2>/dev/null || true)
+  if [ "$got" != "$h" ]; then
+    mv "$aside" "$lock" 2>/dev/null || true
+    return 1
+  fi
+  rm -rf "$aside"
+  echo "$(ts) stale lock taken over (holder ${h:-unknown, no pid file} is gone)"
+  take
+}
+release() { [ "$(holder)" = "$me" ] && rm -rf "$lock"; return 0; }
+
+touch "$again"
+if ! acquire; then
+  echo "$(ts) busy (holder $(holder | cut -d' ' -f1)), queued"
+  exit 0
+fi
+trap release EXIT
+trap 'exit 129' HUP; trap 'exit 143' TERM; trap 'exit 130' INT
+
+while :; do
+  rm -f "$again"
+  rc=0
+  "$here/ci-main" --pass || rc=$?
+  release
+  [ -e "$again" ] || exit $rc
+  acquire || exit $rc
+  echo "$(ts) newer $BRANCH queued, another pass"
+done

@@ -1,0 +1,34 @@
+#!/bin/sh
+# local-ci-hook template v1
+# Fires on every ref update (commit, merge, rebase, reset, pull, push). When $BRANCH moved, start
+# hooks/ci-main in the background in its own session: the caller's process group is often killed right
+# after a merge, and nohup alone only survives SIGHUP. With STATUS_CONTEXT set, a move of
+# refs/remotes/$REMOTE/$BRANCH (a push or a fetch) starts `ci-main --status`, which posts the local
+# result for that commit to the forge. Config: hooks/ci.conf.
+[ "$1" = committed ] || exit 0
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/ci.conf"
+BRANCH=${BRANCH:-main}
+REMOTE=${REMOTE:-origin}
+run= status=
+while read -r old new ref; do
+  [ "$old" = "$new" ] && continue
+  [ "$ref" = "refs/heads/$BRANCH" ] && run=1
+  [ -n "${STATUS_CONTEXT:-}" ] && [ "$ref" = "refs/remotes/$REMOTE/$BRANCH" ] && status=1
+done
+[ -n "$run$status" ] || exit 0
+repo=$(git rev-parse --path-format=absolute --git-common-dir)
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_PREFIX GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES
+state=${LOCAL_CI_STATE:-$HOME/.local/state/$NAME}
+mkdir -p "$state"
+start() {
+  if [ -x /usr/bin/perl ]; then
+    GIT_REPO="$repo" /usr/bin/perl -MPOSIX -e 'fork and exit; POSIX::setsid(); exec @ARGV or die "exec: $!"' \
+      nohup "$here/ci-main" "$@" >>"$state/hook.log" 2>&1 </dev/null
+  else
+    GIT_REPO="$repo" nohup "$here/ci-main" "$@" >>"$state/hook.log" 2>&1 </dev/null &
+  fi
+}
+[ -z "$run" ] || start
+[ -z "$status" ] || start --status
+exit 0
