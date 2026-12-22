@@ -169,8 +169,8 @@ class Smoke(unittest.TestCase):
             # an attribute directory, and the current stateid
             c.at(f.fh, OPENATTR(True), OPEN('attr', SHARE_BOTH, create=UNCHECKED), WRITE(b'value', CURRENT), CLOSE()).ok()
             self.assertEqual(c.at(f.fh, OPENATTR(), LOOKUP('attr'), READ()).ok().value.data, b'value')
-            self.assertEqual(c.at(f.fh, OPENATTR(), READDIR(attrs=['type', 'size'])).ok().value.entries[0].attrs,
-                             {'type': Ftype.NAMEDATTR, 'size': 5})
+            listed = {e.name: e.attrs for e in c.at(f.fh, OPENATTR(), READDIR(attrs=['type', 'size'])).ok().value.entries}  # macOS adds its own
+            self.assertEqual(listed['attr'], {'type': Ftype.NAMEDATTR, 'size': 5})
             down = c.at(f.fh, OPEN_DOWNGRADE(f.stateid, SHARE_READ)).ok().value
             self.assertEqual(c.at(f.fh, WRITE(b'', down)).status, Status.OPENMODE)
 
