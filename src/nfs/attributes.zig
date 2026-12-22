@@ -115,6 +115,8 @@ pub fn readSettable(r: *Xdr.Reader, squash: ?Export.Ids) !Settable {
             },
         }
     }
+    // to chown(2) that id means "leave it as it is"
+    if (out.uid == std.math.maxInt(u32) or out.gid == std.math.maxInt(u32)) return error.BadOwner;
     return out;
 }
 

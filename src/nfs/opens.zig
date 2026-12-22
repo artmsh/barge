@@ -236,7 +236,8 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             return result(w, .open, .attrnotsupp);
         };
     }
-    if (share_deny > 3) return result(w, .open, .inval); // §18.16.3
+    const access_bits = share_access & 0xff; // without OPEN4_SHARE_ACCESS_WANT_*
+    if (share_deny > 3 or access_bits == 0 or access_bits > 3) return result(w, .open, .inval); // §18.16.3
     const client = s.findClient(seq.clientid) orelse return result(w, .open, .stale_clientid);
     const claim = try r.word();
     const sv = s.exports.viewFor(start, peer) catch |err| return result(w, .open, fsStatus(err));
