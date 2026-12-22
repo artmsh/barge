@@ -417,42 +417,45 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
         };
         return result(w, .read, st);
     };
-    const st = Export.statAt(file.handle, "") catch {
-        file.close(s.io);
-        return result(w, .read, .noent);
-    };
-    if (st.kind != .file) {
-        file.close(s.io);
-        return result(w, .read, if (st.kind == .directory) .isdir else .wrong_type);
-    }
+    defer if (seq.trailer == null) file.close(s.io); // else the connection closes it, once sent
+    const st = Export.statAt(file.handle, "") catch return result(w, .read, .noent);
+    if (st.kind != .file) return result(w, .read, if (st.kind == .directory) .isdir else .wrong_type);
     // for an open stateid too, as nfsd's nfs4_check_file asks on every
     // READ: the owner passes even if the mode changed since the OPEN
-    if (refusesDataView(view, .read, fh, st, 4)) {
-        file.close(s.io);
-        return result(w, .read, .access);
-    }
+    if (refusesDataView(view, .read, fh, st, 4)) return result(w, .read, .access);
     const count: u32 = @min(asked, s.limits.max_response - 4096);
+    const left = st.size -| offset; // 0 at or past the end, however far: OK, no data and eof (§18.22.3)
     if (seq.last_op and !seq.cachethis) {
         // The reply ends with this operation and nobody will ask for it
         // again, so the bytes need not pass through the buffer at all.
-        const have: u32 = @intCast(@min(count, st.size -| offset));
-        const eof = offset + have >= st.size;
+        // No more of them than the session's reply has room for: a short
+        // READ, and the client asks for the rest.
+        const room = (w.room().len -| 16) & ~@as(usize, 3); // behind operation, status, eof and length
+        const have: u32 = @intCast(@min(count, left, room));
+        if (have == 0 and @min(count, left) > 0) return error.NoSpace;
+        const eof = have == left;
         _ = try result(w, .read, .ok);
         try w.word(@intFromBool(eof));
         try w.word(have);
-        seq.trailer = .{ .file = file, .offset = offset, .count = have, .slot = seq.slot, .session = seq.sessionid };
+        // nothing to send is no trailer: Darwin's sendfile takes a length of 0 for the rest of the file
+        if (have > 0) seq.trailer = .{ .file = file, .offset = offset, .count = have, .slot = seq.slot, .session = seq.sessionid };
         log("  READ \"{s}\" offset {d} count {d} -> {d} bytes from the file, eof={}", .{ fh.label(), offset, asked, have, eof });
         return .ok;
     }
-    defer file.close(s.io);
+    const start = w.pos;
     _ = try result(w, .read, .ok);
     const eof_at = try w.hole();
     const len_at = try w.hole();
     const room = w.room();
     if (room.len < count + 3) return error.NoSpace;
-    const n = try file.readPositionalAll(s.io, room[0..count], offset);
+    const want: usize = @intCast(@min(count, left));
+    const n = if (want == 0) 0 else file.readPositionalAll(s.io, room[0..want], offset) catch |err| {
+        log("  READ \"{s}\" -> {t}", .{ fh.label(), err });
+        w.pos = start;
+        return result(w, .read, fsStatus(err));
+    };
     try w.advance(n);
-    const eof = offset + n >= st.size;
+    const eof = n == left;
     w.patch(eof_at, @intFromBool(eof));
     w.patch(len_at, @intCast(n));
     log("  READ \"{s}\" offset {d} count {d} -> {d} bytes, eof={}", .{ fh.label(), offset, asked, n, eof });
@@ -590,7 +593,11 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     return writeData(s, w, exp, fh, seq, offset, stable, data);
 }
 
+/// The largest offset a file has: the kernel's are signed.
+const offset_max: u64 = std.math.maxInt(i64);
+
 fn writeData(s: *Server, w: *Xdr.Writer, exp: *const Export, fh: Export.Fh, seq: *Sequenced, offset: u64, stable: u32, data: []const u8) !Status {
+    if (offset > offset_max - data.len) return result(w, .write, .fbig);
     const change = s.changeBegin(fh, seq.clientid, .data) catch return result(w, .write, .delay);
     defer s.changeEnd(change);
     var file = exp.openWrite(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
@@ -676,15 +683,15 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     if (!dst_v.writable or dst_v.isPseudo()) return result(w, .copy, .rofs);
     const src_exp = src_v.exp orelse return result(w, .copy, .isdir);
     const dst_exp = dst_v.exp.?;
+    // §15.2.3: regular files only. A named attribute's descriptor is its file's, whose data is not its value.
+    if (src.named() != .plain or dst.named() != .plain) return result(w, .copy, .wrong_type);
     if (src.eql(&dst)) return result(w, .copy, .inval); // §15.2.3: same file
-    // the destination stateid must be a write-capable open of CURRENT_FH
+    // the destination stateid must be one WRITE to CURRENT_FH would take
     const dsid = resolve(dst_sid, seq) orelse return result(w, .copy, .bad_stateid);
-    s.hold();
-    const dslot = s.ioOpen(dsid, dst, seq.clientid);
-    const may_write = if (dslot) |d| (s.opens[d.slot].?.access & 0x2 != 0) else false;
-    s.release();
-    if (dslot == null) return result(w, .copy, .bad_stateid);
-    if (!may_write) return result(w, .copy, .openmode);
+    const may_write = extended.validate(s, dsid, dst, seq, true);
+    if (may_write != .ok) return result(w, .copy, may_write);
+    // no open asked for write access: the kind and the mode are asked here, as writeOp does
+    if (extended.isSpecial(dsid)) _ = extended.regular(s, .copy, dst, true, seq.conn.peer) catch |err| return result(w, .copy, extended.status(err));
     // the source stateid must be valid for a READ of SAVED_FH: the
     // anonymous value, the bypass value, or one of this client's opens
     const ssid = resolve(src_sid, seq) orelse return result(w, .copy, .bad_stateid);
@@ -693,29 +700,40 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
         if (special != .ok) return result(w, .copy, special);
     } else {
         s.hold();
-        const open_ok = s.ioOpen(ssid, src, seq.clientid) != null;
-        const deleg = if (!open_ok) s.findDeleg(ssid, src, seq.clientid) else .none;
+        const held = s.ioOpen(ssid, src, seq.clientid);
+        const deleg = if (held == null) s.findDeleg(ssid, src, seq.clientid) else .none;
         s.release();
-        if (!open_ok) switch (deleg) {
+        if (held) |h| {
+            if (h.status != .ok) return result(w, .copy, h.status);
+        } else switch (deleg) {
             .active => {},
             .revoked => return result(w, .copy, .deleg_revoked),
             .none => return result(w, .copy, .bad_stateid),
-        };
+        }
     }
     var in = src_exp.openFile(s.io, src) catch |err| return result(w, .copy, switch (err) {
         error.Access => .access,
         error.Stale => .stale,
+        error.Symlink => .wrong_type,
         else => fsStatus(err),
     });
     defer in.close(s.io);
     const src_st = Export.statAt(in.handle, "") catch |err| return result(w, .copy, fsStatus(err));
+    if (src_st.kind != .file) return result(w, .copy, .wrong_type);
     if (refusesDataView(src_v, .copy, src, src_st, 4)) return result(w, .copy, .access);
+    // §15.2.3: the range has to lie within the source; a count of 0 is all from the offset on
+    if (src_off > src_st.size or count > src_st.size - src_off) {
+        log("  COPY \"{s}\" offset {d} count {d} of {d} bytes -> inval", .{ src.label(), src_off, count, src_st.size });
+        return result(w, .copy, .inval);
+    }
+    const want = @min(if (count == 0) src_st.size - src_off else count, copy_max);
+    if (dst_off > offset_max - want) return result(w, .copy, .fbig);
     // WouldBlock (DELAY): a delegation is being recalled on the destination
     const change = s.changeBegin(dst, seq.clientid, .data) catch return result(w, .copy, .delay);
     defer s.changeEnd(change);
     var out = dst_exp.openWrite(s.io, dst) catch |err| return result(w, .copy, fsStatus(err));
     defer out.close(s.io);
-    const n = s.copyRange(in, out, src_off, dst_off, count) catch |err| return result(w, .copy, dataFailed(s, .copy, dst, err));
+    const n = if (want == 0) 0 else s.copyRange(in, out, src_off, dst_off, want) catch |err| return result(w, .copy, dataFailed(s, .copy, dst, err));
     _ = try result(w, .copy, .ok);
     // write_response4: no callback id (count 0) means the copy finished in
     // this request; the bytes copied; UNSTABLE4, because a synchronous COPY
@@ -732,14 +750,17 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     return .ok;
 }
 
+/// The most one COPY moves: nfsd caps a synchronous COPY at 4 MiB too
+/// (fs/nfsd/vfs.c); the client sends another for the rest.
+const copy_max: u64 = 1 << 22;
+
 /// Move up to `count` bytes (0, or more than 4 MiB, means copy the 4 MiB
-/// cap) from `in` at `src_off`
-/// to `out` at `dst_off`. copy_file_range(2) on Linux keeps the bytes
-/// in the kernel; everywhere else (the Mac that runs `check`) a
-/// pread/pwrite loop stands in. Returns the bytes copied.
+/// cap) from `in` at `src_off` to `out` at `dst_off`, both ranges checked
+/// by the caller. copy_file_range(2) on Linux keeps the bytes in the
+/// kernel; everywhere else (the Mac that runs `check`) a pread/pwrite
+/// loop stands in. Returns the bytes copied.
 pub fn copyRange(s: *Server, in: Io.File, out: Io.File, src_off: u64, dst_off: u64, count: u64) !u64 {
-    const cap: u64 = 1 << 22; // nfsd caps one synchronous COPY at 4 MiB (fs/nfsd/vfs.c); the client re-issues COPY for the rest
-    var remaining: u64 = if (count == 0 or count > cap) cap else count;
+    var remaining: u64 = if (count == 0 or count > copy_max) copy_max else count;
     var so: i64 = @intCast(src_off);
     var doo: i64 = @intCast(dst_off);
     var total: u64 = 0;

@@ -21,13 +21,9 @@ from nfs4 import (ALLOCATE, ANON, BYPASS, CLAIM_PREVIOUS, CLONE, CLOSE, COMMIT, 
 
 linux = sys.platform == 'linux'
 AVOID = {
-    'special-target': 'COPY, CLONE, ALLOCATE and DEALLOCATE refuse the special stateids for the file they write',
     'truncate-denied': 'an OPEN that truncates empties the file before SHARE_DENIED',
-    'copy-past-end': 'COPY of a range past the end of the source is OK and short, not INVAL',
     'lockt-type': 'LOCKT of a directory or symlink is OK',
-    'read-nothing': 'READ of 0 bytes before the end of a file sends the rest of it after the reply (Darwin sendfile)',
     'same-second': 'a restart within one second of the last start repeats its write verifier, client ids and stateids',
-    'copy-seqid': 'COPY takes any seqid in its stateids',
     'free-seqid': 'FREE_STATEID takes an old seqid',
     'reboot-in-grace': 'grace runs on after a recorded client came back, rebooted and sent RECLAIM_COMPLETE',
     'unconfirmed-reboot': 'EXCHANGE_ID with a new verifier drops the state of the owner before any CREATE_SESSION confirms it',
@@ -1080,7 +1076,6 @@ class Menu:
     def read(self):
         i, n, spec = self.io(1)
         count, plus = self.one(SIZES + (1 << 20,)), self.often(0.3)
-        if not linux and not plus and 'read-nothing' in self.sim.avoid: count = count or 1
         return spec and ('read', i, n, spec, self.one(OFFSETS), count, plus)
     def write(self):
         i, n, spec = self.io(2)
@@ -1114,17 +1109,12 @@ class Menu:
         clone = self.often(0.4)
         offset, offset2 = (self.one([0, 4096, 8192] if clone and self.often(0.9) else OFFSETS) for _ in range(2))
         count = self.one([0, 0, 1, 4096, 8192])
-        if 'copy-past-end' in self.sim.avoid and not clone:
-            offset = min(offset, len(self.sim.nodes[n].data))
-            count = min(count, len(self.sim.nodes[n].data) - offset)
-        if not clone and 'copy-seqid' in self.sim.avoid: spec, spec2 = (x if isinstance(x, str) or not x else ('now', x[1]) for x in (spec, spec2))
         return spec2 and ('copy', i, n, spec, n2, spec2, offset, offset2, count, clone)
     def seek(self):
         i, n, spec = self.io(1)
         return spec and ('seek', i, n, spec, self.one(OFFSETS), self.often(0.5))
     def target(self, n, c=None):
-        i, spec = self.spec(n, 2, c)
-        return (None, None) if isinstance(spec, str) and 'special-target' in self.sim.avoid else (i, spec)
+        return self.spec(n, 2, c)
     def space(self):
         if (n := self.file()) is None: return None
         i, spec = self.target(n)
