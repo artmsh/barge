@@ -240,6 +240,13 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     const client = s.findClient(seq.clientid) orelse return result(w, .open, .stale_clientid);
     const claim = try r.word();
     const sv = s.exports.viewFor(start, peer) catch |err| return result(w, .open, fsStatus(err));
+    switch (claim) {
+        0, 1, 2, 4, 5 => {},
+        else => { // CLAIM_DELEGATE_PREV and CLAIM_DELEG_PREV_FH: never, so not GRACE, which means "later"
+            log("  OPEN claim {d} -> notsupp", .{claim});
+            return result(w, .open, .notsupp);
+        },
+    }
     if (claim != 1) {
         // Check grace before creating so a refused OPEN leaves no file behind (§8.4.2.1).
         if (!client.reclaimed) {
@@ -274,7 +281,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 // a new or emptied attribute is a change to its file by this client (dk 1879)
                 const change = if (creating and s.hasDelegs()) s.changeBeginLocked(exp.baseOf(start), seq.clientid, .meta) catch return result(w, .open, .delay) else Server.Change{};
                 defer s.changeEndLocked(change);
-                const got = named.openChild(sv, start, name, creating, exclusive, attrs.size != null) catch |err| {
+                const got = named.openChild(sv, start, name, creating, exclusive, false) catch |err| {
                     log("  OPEN named \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
                     return result(w, .open, switch (err) {
                         error.NoAttr => .noent,
@@ -289,11 +296,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             if (pst.kind != .directory) return result(w, .open, .notdir); // nfsd: fh_verify(..., S_IFDIR, ...)
             dir_before = pst.change();
             if (creating) {
-                // a truncating OPEN of an existing file is a change by this client (dk 1879)
-                const truncated: ?Export.Fh = if (attrs.size != null and s.hasDelegs()) exp.child(start, name) catch null else null;
-                const change = if (truncated) |f| s.changeBeginLocked(f, seq.clientid, .data) catch return result(w, .open, .delay) else Server.Change{};
-                defer s.changeEndLocked(change);
-                const made = sv.createChild(start, name, exclusive, verifier, attrs.mode orelse 0o644, attrs.size != null) catch |err| {
+                const made = sv.createChild(start, name, exclusive, verifier, attrs.mode orelse 0o644, false) catch |err| {
                     log("  OPEN create \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
                     return result(w, .open, if (err == error.WouldBlock) .delay else fsStatus(err));
                 };
@@ -343,10 +346,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             }
             break :blk fh;
         },
-        else => {
-            log("  OPEN claim {d} -> notsupp", .{claim});
-            return result(w, .open, .notsupp);
-        },
+        else => unreachable, // answered above
     };
     const v = s.exports.viewFor(fh, peer) catch |err| return result(w, .open, fsStatus(err));
     if (v.isPseudo()) return result(w, .open, .isdir);
@@ -371,7 +371,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     }
     // the directory the file was opened in, for change_info: CLAIM_NULL
     // names it; a claim by handle has none, and nfsd answers zeros
-    const dir_change: u64 = if (claim == 0 or claim == 2)
+    var dir_change: u64 = if (claim == 0 or claim == 2)
         (named.statFh(s, start, peer) catch return result(w, .open, .noent)).change()
     else
         0;
@@ -396,7 +396,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         log("  OPEN recovery record failed: {t}", .{err});
         return result(w, .open, .serverfault);
     };
-    const upgraded = s.upgradeOpen(fh, share_access, share_deny, seq.clientid, owner);
+    const upgraded = findOpen(s, fh, seq.clientid, owner);
     const slot = upgraded orelse allocOrRelease(s, fh, share_access, share_deny, seq.clientid, owner) orelse {
         log("  OPEN \"{s}\": all {d} open slots in use, none a courtesy client's -> resource", .{ fh.label(), max_opens });
         return result(w, .open, .resource);
@@ -408,6 +408,23 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             return result(w, .open, if (err == error.Resource) .resource else fsStatus(err));
         };
     }
+    // UNCHECKED4 with size 0 on a file that was there: only now, when nothing
+    // else can refuse the OPEN, since a refused one takes no effect (dk 2088)
+    if (attrs.size != null and !exclusive and !created) {
+        empty(s, v, fh, seq.clientid) catch |err| {
+            log("  OPEN \"{s}\" with size 0 -> {t}", .{ fh.label(), err });
+            if (upgraded == null) {
+                s.dropInode(s.opens[slot].?.inode);
+                s.opens[slot] = null;
+            }
+            return result(w, .open, fsStatus(err));
+        };
+        // an attribute's directory changes with the file that carries both
+        if (fh.named() != .plain) if (named.statFh(s, start, peer)) |now| {
+            dir_change = now.change();
+        } else |_| {};
+    }
+    if (upgraded != null) _ = s.upgradeOpen(fh, share_access, share_deny, seq.clientid, owner);
     // §18.16.3: the owner's clientid field "MUST be ignored"; the client is the session's
     log("  OPEN \"{s}\" claim {d} access 0x{x} deny {d} owner {x}/{d} bytes, for clientid {x} -> slot {d}", .{ fh.label(), claim, share_access, share_deny, owner_clientid, owner.len, seq.clientid, slot });
     if (upgraded != null) log("  OPEN \"{s}\": this owner had it open; slot {d} upgraded to seqid {d}", .{ fh.label(), slot, s.opens[slot].?.seqid });
@@ -452,6 +469,18 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
     try w.word(0x0000_0001 | 0x0000_0080); // ACE4_READ_DATA | ACE4_READ_ATTRIBUTES
     try w.bytes("EVERYONE@");
     return .ok;
+}
+
+/// Cut the file, or the named attribute, that an OPEN with size 0 names:
+/// a change to it by this client, as a SETATTR of the size is (dk 1879).
+fn empty(s: *Server, v: @import("../exports.zig").View, fh: Export.Fh, clientid: u64) !void {
+    const base = v.exp.?.baseOf(fh);
+    const change = try s.changeBeginLocked(base, clientid, if (fh.named() == .plain) .data else .meta);
+    defer s.changeEndLocked(change);
+    if (fh.named() != .plain) return v.xattrSet(base, fh.attrName(), "", .replace);
+    var setter = try v.setter(fh);
+    defer setter.deinit();
+    try setter.truncate(0);
 }
 
 /// `allocSlot`; while the table is full, the courtesy client idle
@@ -536,13 +565,18 @@ pub fn holdsHandle(s: *const Server, fh: Export.Fh) bool {
 /// that open, upgraded: the same `other`, the next seqid, and the union
 /// of the access and deny bits. One CLOSE ends both.
 pub fn upgradeOpen(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64, owner: []const u8) ?usize {
+    const i = findOpen(s, fh, clientid, owner) orelse return null;
+    const o = &s.opens[i].?;
+    o.access |= access;
+    o.deny |= deny;
+    o.seqid = if (o.seqid == 0xffff_ffff) 1 else o.seqid + 1; // §8.2.2: after the largest, one
+    return i;
+}
+
+/// The open this open-owner has of the file, if any.
+fn findOpen(s: *Server, fh: Export.Fh, clientid: u64, owner: []const u8) ?usize {
     for (&s.opens, 0..) |*entry, i| {
-        if (entry.*) |*o| if (o.clientid == clientid and o.fh.eql(&fh) and std.mem.eql(u8, o.owner[0..o.owner_len], owner)) {
-            o.access |= access;
-            o.deny |= deny;
-            o.seqid = if (o.seqid == 0xffff_ffff) 1 else o.seqid + 1; // §8.2.2: after the largest, one
-            return i;
-        };
+        if (entry.*) |*o| if (o.clientid == clientid and o.fh.eql(&fh) and std.mem.eql(u8, o.owner[0..o.owner_len], owner)) return i;
     }
     return null;
 }
