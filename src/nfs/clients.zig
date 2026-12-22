@@ -377,6 +377,8 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
     var sessionid: [16]u8 = undefined;
     std.mem.writeInt(u64, sessionid[0..8], clientid, .big);
     s.io.random(sessionid[8..16]);
+    // a recall out on the session this one replaces, unanswered, goes on the new one
+    if (client.session) |*old| s.loseBackchannel(old);
     client.session = .{ .minor = minor, .id = sessionid, .clientid = clientid, .granted = granted, .csr_flags = sessionFlags(flags), .back_attrs = backGranted(back) };
     // the program stays with the session for a BIND_CONN_TO_SESSION to use
     client.session.?.back = .{ .program = cb_program };
@@ -384,6 +386,8 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
         // §18.36.3: this connection is now also the session's backchannel
         client.session.?.back.conn = conn;
         log("    backchannel: this connection, program 0x{x}, 1 slot", .{cb_program});
+        // the recalls that waited for one; not before the client has this reply (bindConn)
+        s.recallLater(&client.session.?.back, 20);
     }
     client.create_seq = seq + 1;
 

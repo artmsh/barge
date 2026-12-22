@@ -152,6 +152,14 @@ pub const Backchannel = struct {
     /// on the next one with the same sequence id.
     pending: ?usize = null,
     pending_gen: u32 = 0,
+    /// That callback's xid, which its reply carries, and when it was put
+    /// here (millis): the client has a lease to answer it.
+    xid: u32 = 0,
+    sent: i64 = 0,
+    /// The callback itself until the connection's thread takes it to the
+    /// socket (sendCalls); empty, it is on its way.
+    call: [512]u8 = undefined,
+    call_len: u16 = 0,
     /// No callback before this time (millis), 0 for none: the client
     /// answered NFS4ERR_DELAY, or bound this connection a moment ago.
     not_before: i64 = 0,
@@ -428,6 +436,9 @@ pub const millis = delegations_ops.millis;
 pub const leaseBroken = delegations_ops.leaseBroken;
 pub const fileChanged = delegations_ops.fileChanged;
 pub const callRecall = delegations_ops.callRecall;
+pub const sendCalls = delegations_ops.sendCalls;
+pub const callFailed = delegations_ops.callFailed;
+pub const recallOthers = delegations_ops.recallOthers;
 pub const sendRecalls = delegations_ops.sendRecalls;
 pub const callbackReply = delegations_ops.callbackReply;
 pub const releaseNameless = delegations_ops.releaseNameless;

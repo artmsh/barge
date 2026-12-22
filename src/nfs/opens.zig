@@ -28,16 +28,13 @@ pub fn resolve(sid: Stateid, seq: *const Sequenced) ?Stateid {
     return if (isCurrent(sid)) seq.current_sid else sid;
 }
 
-/// §9.7's test against every open on the file, the client's own
-/// included, and another client's delegation counting as a read. On a
-/// read-only export every access is a read, so only DENY_READ refuses.
 /// Before OPEN's share check: a courtesy client whose open would refuse
 /// this one is released (Server.releaseCourtesy).
 pub fn releaseCourtesyShares(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64) void {
     scan: while (true) {
         for (&s.opens) |*entry| {
             const o = &(entry.* orelse continue);
-            if (o.clientid == clientid or !o.fh.eql(&fh)) continue;
+            if (o.clientid == clientid or !s.exports.sameFile(&o.fh, &fh)) continue;
             if (access & o.deny == 0 and deny & o.access & 0x3 == 0) continue;
             if (s.releaseCourtesy(o.clientid, "for a conflicting OPEN")) continue :scan;
         }
@@ -45,15 +42,15 @@ pub fn releaseCourtesyShares(s: *Server, fh: Export.Fh, access: u32, deny: u32, 
     }
 }
 
-pub fn shareConflict(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid: u64) bool {
+/// §9.7's test against every open on the file, the client's own
+/// included. Another client's delegation, which counts as a read, is not
+/// asked here: it can be recalled (recallOthers). On a read-only export
+/// every access is a read, so only DENY_READ refuses.
+pub fn shareConflict(s: *Server, fh: Export.Fh, access: u32, deny: u32) bool {
     for (&s.opens) |*entry| {
-        const o = entry.* orelse continue;
-        if (!o.fh.eql(&fh)) continue;
-        if (access & o.deny != 0 or deny & o.access & 0x3 != 0) return true;
-    }
-    for (&s.delegs) |*entry| {
-        const d = entry.* orelse continue;
-        if (d.state != .revoked and d.fh.eql(&fh) and d.clientid != clientid and deny & deny_read != 0) return true;
+        const o = &(entry.* orelse continue);
+        if (access & o.deny == 0 and deny & o.access & 0x3 == 0) continue;
+        if (s.exports.sameFile(&o.fh, &fh)) return true;
     }
     return false;
 }
@@ -61,8 +58,8 @@ pub fn shareConflict(s: *Server, fh: Export.Fh, access: u32, deny: u32, clientid
 /// Whether any open of `fh`, from any client, has write access.
 pub fn writeOpened(s: *const Server, fh: Export.Fh) bool {
     for (&s.opens) |*entry| {
-        const o = entry.* orelse continue;
-        if (o.access & 0x2 != 0 and o.fh.eql(&fh)) return true;
+        const o = &(entry.* orelse continue);
+        if (o.access & 0x2 != 0 and s.exports.sameFile(&o.fh, &fh)) return true;
     }
     return false;
 }
@@ -110,6 +107,7 @@ pub fn findDeleg(s: *const Server, sid: Stateid, fh: ?Export.Fh, clientid: u64) 
     const slot = std.mem.readInt(u32, sid.other[4..8], .big);
     const gen = std.mem.readInt(u32, sid.other[8..12], .big);
     if (boot != @as(u32, @truncate(s.boot)) or slot < max_opens or slot >= max_opens + max_delegs) return .none;
+    if (sid.seqid > 1) return .none; // §8.2.2: it never had one but its first
     const i = slot - max_opens;
     const d = s.delegs[i] orelse return .none;
     if (d.gen != gen or d.clientid != clientid) return .none;
@@ -379,11 +377,17 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         0;
     if (claim != 0) dir_before = dir_change;
     s.releaseCourtesyShares(fh, share_access & 0x3, share_deny, seq.clientid);
-    if (s.shareConflict(fh, share_access & 0x3, share_deny, seq.clientid)) {
+    if (s.shareConflict(fh, share_access & 0x3, share_deny)) {
         const status: Status = if (claim == 1) .reclaim_conflict else .share_denied;
         log("  OPEN \"{s}\" claim {d} deny {d}: another open's share reservation refuses it -> {t}", .{ fh.label(), claim, share_deny, status });
         return result(w, .open, status);
     }
+    // §10.4: another client reads from its cache as long as it holds a read
+    // delegation, so it is told before anyone may write the file or deny
+    // reads, as nfsd_open_break_lease has it. Not for a reclaim: the
+    // delegations there are now were reclaimed as well, and are recalled
+    if (claim != 1 and (share_access & 0x2 != 0 or share_deny & deny_read != 0) and
+        s.recallOthers(fh, seq.clientid, "another client opened the file")) return result(w, .open, .delay);
     if (share_deny & deny_read != 0) s.recordDeny() catch |err| {
         log("  OPEN \"{s}\" deny {d}: barge.deny not written ({t}) -> serverfault", .{ fh.label(), share_deny, err });
         return result(w, .open, .serverfault);
