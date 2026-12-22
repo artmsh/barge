@@ -107,12 +107,12 @@ pub fn findDeleg(s: *const Server, sid: Stateid, fh: ?Export.Fh, clientid: u64) 
     const slot = std.mem.readInt(u32, sid.other[4..8], .big);
     const gen = std.mem.readInt(u32, sid.other[8..12], .big);
     if (boot != @as(u32, @truncate(s.boot)) or slot < max_opens or slot >= max_opens + max_delegs) return .none;
-    if (sid.seqid > 1) return .none; // §8.2.2: it never had one but its first
     const i = slot - max_opens;
     const d = s.delegs[i] orelse return .none;
     if (d.gen != gen or d.clientid != clientid) return .none;
     if (fh) |f| if (!d.fh.eql(&f)) return .none;
-    return if (d.state == .revoked) .{ .revoked = i } else .{ .active = i };
+    if (d.state == .revoked) return .{ .revoked = i };
+    return if (sid.seqid > 1) .none else .{ .active = i }; // §8.2.2: it never had one but its first
 }
 
 pub fn lookupDeleg(s: *const Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?usize {
