@@ -136,7 +136,7 @@ Every argument is optional and positional. On the NAS they are the `BARGE_*` var
 | SLOTS | 64 | session slots (max 64) |
 | LEASE | 90 | lease seconds |
 | WRITABLE | 0 | anything but `0` allows every change: OPEN for write or create, WRITE, COMMIT, COPY, CREATE, REMOVE, RENAME, LINK, SETATTR, ALLOCATE/DEALLOCATE, CLONE, named-attribute writes |
-| BUFFERS | 0 | request/reply buffers (about 2 MiB each) shared by all connections; 0 = WORKERS buffers in all |
+| BUFFERS | 0 | request/reply buffers (about 2 MiB each) shared by all connections; 0 = WORKERS + 2. One connection leaves two of them to the others, one address leaves one |
 | SQUASH | 0 | `UID:GID`: every client is this user (all_squash); changes run with these filesystem ids, so permissions and ownership are theirs. `0` = barge's own ids |
 | LOG | 1 | `0` drops the per-operation lines (COMPOUND and each op), for production |
 | DELEGATIONS | 1 | `0` disables read delegation grants for controlled diagnostics |

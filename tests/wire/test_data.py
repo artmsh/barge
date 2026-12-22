@@ -30,20 +30,26 @@ class Deaf(Conn):
         self.sock.settimeout(10)
         self.sock.connect(client.address)
         client.conns.append(self)
-    def drain(self):
-        """Read to the end and return the records that came whole, by xid."""
+    def drain(self, records=None):
+        """Read to the end, or so many records, and return those that came whole, by xid."""
         whole, data = {}, bytearray()
         with contextlib.suppress(ConnectionError):
-            while part := self.sock.recv(1 << 20): data += part
-        while len(data) >= 8:
-            size, xid = int.from_bytes(data[:4]) & 0x7fffffff, int.from_bytes(data[4:8])
-            if len(data) < 4 + size: break
-            whole[xid] = bytes(data[4:4 + size])
-            del data[:4 + size]
+            while len(whole) != records and (part := self.sock.recv(1 << 20)):
+                data += part
+                while len(data) >= 8:
+                    size, xid = int.from_bytes(data[:4]) & 0x7fffffff, int.from_bytes(data[4:8])
+                    if len(data) < 4 + size: break
+                    whole[xid] = bytes(data[4:4 + size])
+                    del data[:4 + size]
         return whole
     def reset(self):
         self.sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack('ii', 1, 0))
         self.sock.close()
+
+
+class Held:
+    """Takes a request in place of a connection, for the test to send."""
+    def send(self, record, fragment=None): self.data = u32(0x80000000 | len(record)) + record
 
 
 @contextlib.contextmanager
@@ -182,10 +188,10 @@ class ReadPath(Wire):
                 c.at(g.fh, ALLOCATE(g.stateid, 5 * GIB, MIB)).ok()
                 self.assertEqual(os.stat(srv.export / 'g').st_size, 5 * GIB + MIB)
 
-    def stalled(self, srv, c, reads=16):
+    def stalled(self, srv, c, reads=16, *after):
         """READs of 1 MiB, the one on slot n at offset n, on a connection nobody reads; returns once barge is stuck sending."""
         fh, conn, seen = c.walk('big'), Deaf(c), srv.log.count('  READ ')
-        calls = [c.start([PUTFH(fh), READ(ANON, slot, MIB)], slot=slot, conn=conn) for slot in range(reads)]
+        calls = [c.start([PUTFH(fh), READ(ANON, slot, MIB), *after], slot=slot, conn=conn) for slot in range(reads)]
         ran = quiet(lambda: srv.log.count('  READ ')) - seen
         self.assertGreater(ran, 0)
         return conn, calls, ran
@@ -256,17 +262,55 @@ class ReadPath(Wire):
 
     def test_a_stalled_client_holds_up_no_other(self):
         """RP-08: one client stops reading its replies, or stops in the middle of its requests; another is answered."""
-        for how in 'reading', 'writing':
+        for how in 'reading', 'reading long replies', 'writing', 'writing long requests':
+            if how == 'writing long requests' and not linux: continue  # needs a second address
             with self.subTest(stopped=how), Server() as srv:
                 (srv.export / 'big').write_bytes(bytes(2 * MIB))
-                a, b = srv.client(), srv.client()
+                a, b = srv.client(), srv.client(source='127.0.0.2' if linux else None)
                 if how == 'reading': self.stalled(srv, a, 8)
+                elif how == 'reading long replies': self.stalled(srv, a, 8, GETFH())  # not by sendfile
                 else:
-                    for _ in range(4): a.connect().sock.sendall(u32(0x80000000 | 200) + bytes(20))
-                    srv.wait_log('connection from', 6)
+                    size, sent = (200, 20) if how == 'writing' else (MIB, 100 * KIB)
+                    for _ in range(8): a.connect().sock.sendall(u32(0x80000000 | size) + bytes(sent))
+                    srv.wait_log('connection from', 10)
                 try:
                     for _ in range(50): b.call([PUTROOTFH()], timeout=1).ok()
                 except TimeoutError: self.fail('another client got no answer in 1 s')
+
+    def test_a_shared_buffer_is_not_kept(self):
+        """RP-15: who holds a shared buffer and moves no byte for 10 to 30 s is cut off; who is slow, or holds none, is not."""
+        with Server() as srv:
+            (srv.export / 'big').write_bytes(bytes(2 * MIB))
+            c = srv.client()
+            f = c.open('f', SHARE_BOTH, create=UNCHECKED, attrs={'mode': 0o644})
+            half, slow = c.connect(), c.connect()
+            half.sock.sendall(u32(0x80000000 | MIB) + bytes(100 * KIB))
+            unread, _, _ = self.stalled(srv, c, 4)
+            unread_long, _, _ = self.stalled(srv, srv.client(), 4, GETFH())
+            write = c.start([PUTFH(f.fh), WRITE(b'x' * 60000, f.stateid)], slot=9, conn=(held := Held()))
+            for at in range(0, len(held.data), 5000):
+                slow.sock.sendall(held.data[at:at + 5000])
+                time.sleep(1)
+            write.conn = slow
+            self.assertEqual(c.finish(write).ok().value.count, 60000)
+            with self.assertRaises(ConnectionError): half.wait(0, 1)
+            srv.wait_log('no byte of a reply left', timeout=30)
+            self.assertLess(len(unread_long.drain()), 4)
+            self.assertEqual(len(unread.drain(4)), 4)
+
+    def test_keepalive(self):
+        """RP-16: barge probes a connection that is silent, so that one whose client vanished ends."""
+        if not linux: self.skipTest('/proc/net/tcp shows the timer')
+        with Server() as srv:
+            c = srv.client()
+            here, there = (f'0100007F:{n:04X}' for n in (srv.port, c.conn.sock.getsockname()[1]))
+            def timer():
+                rows = (x.split() for x in Path('/proc/net/tcp').read_text().splitlines()[1:])
+                return next(x[5] for x in rows if x[1:3] == [here, there]).split(':')
+            end = time.monotonic() + 5
+            while (now := timer())[0] == '01' and time.monotonic() < end: time.sleep(0.01)  # the last reply is not acknowledged yet
+            self.assertEqual(now[0], '02')
+            self.assertLessEqual(int(now[1], 16), 300 * os.sysconf('SC_CLK_TCK'))
 
     def test_special_files(self):
         """RP-09: READ of, and COPY from, a FIFO, a socket or a device is refused at once and blocks no worker."""

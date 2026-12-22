@@ -6,6 +6,7 @@ const Exports = @import("exports.zig");
 const transport = @import("transport.zig");
 const Pool = transport.Pool;
 const connection = transport.connection;
+const accept = transport.accept;
 const listen = transport.listen;
 const background = @import("nfs/background.zig");
 const laundromat = background.laundromat;
@@ -45,7 +46,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     if (args.next()) |arg| limits.slots = @min(@max(1, try std.fmt.parseInt(u32, arg, 10)), Nfs4.Server.max_slots);
     if (args.next()) |arg| limits.lease = @max(1, try std.fmt.parseInt(u32, arg, 10));
     if (args.next()) |arg| writable = !std.mem.eql(u8, arg, "0");
-    var buffers: u32 = 0; // shared request/reply buffers (Part 4, exercise 4); 0 = one per worker
+    var buffers: u32 = 0; // shared request/reply buffers (Part 4, exercise 4); 0 = one per worker and two more
     if (args.next()) |arg| {
         const n = try std.fmt.parseInt(u32, arg, 10);
         buffers = if (n == 0) 0 else n;
@@ -89,7 +90,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer server.exports.deinit(io);
     if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC));
     if (Nfs4.delegations) server.wake = @intCast(std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK));
-    const pool = try Pool.init(server, if (buffers == 0) workers else buffers);
+    const pool = try Pool.init(server, if (buffers == 0) Pool.default(workers) else buffers);
     const recorded = try denyRecorded(io);
     server.deny_grace = recorded != null;
     server.deny_recorded = recorded != null;
@@ -121,7 +122,11 @@ pub fn main(init: std.process.Init.Minimal) !void {
     try connections.concurrent(io, laundromat, .{ io, server });
     if (Nfs4.delegations) try connections.concurrent(io, recaller, .{ server, signals });
     while (true) {
-        const stream = try listener.accept(io);
+        const stream = accept(io, &listener) catch |err| {
+            // The threads that serve still use what main's defers would free.
+            log("accept: {t}; giving up", .{err});
+            std.process.exit(1);
+        };
         if (!server.exports.permitsTcp(stream.socket.address)) {
             log("connection from {f}: not in allowed clients, closed", .{stream.socket.address});
             stream.close(io);
@@ -244,4 +249,5 @@ test {
     _ = @import("tests.zig");
     _ = @import("tests_state.zig");
     _ = @import("tests_names.zig");
+    _ = transport;
 }
