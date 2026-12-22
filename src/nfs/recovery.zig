@@ -12,17 +12,17 @@ const records_dir = Server.records_dir;
 /// that denies reads is granted, and holds the lease, which the next
 /// instance's grace period has to be at least as long as.
 pub fn recordDeny(s: *Server) !void {
-    if (s.deny_recorded) return;
+    // left by an instance with a shorter lease: the next one must wait for this one's (dk 2088)
+    if (s.deny_recorded and s.deny_lease >= s.limits.lease) return;
     var buf: [16]u8 = undefined;
     const text = try std.fmt.bufPrint(&buf, "{d}\n", .{s.limits.lease});
     const file = try s.state_dir.createFile(s.io, "barge.deny", .{});
     defer file.close(s.io);
     try file.writePositionalAll(s.io, text, 0);
     try file.sync(s.io);
-    const dir = try s.state_dir.openDir(s.io, ".", .{ .iterate = true });
-    defer dir.close(s.io);
-    try (Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(s.io);
+    try syncDir(s.io, s.state_dir, ".");
     s.deny_recorded = true;
+    s.deny_lease = s.limits.lease;
     log("  barge.deny written: an open denies reads", .{});
 }
 
@@ -95,9 +95,13 @@ pub fn removeRecord(s: *Server, owner: []const u8, why: []const u8) void {
 /// The directory entry is what the next instance finds, so the
 /// directory is synced after every record written or removed.
 pub fn syncRecords(s: *Server) !void {
-    const dir = try s.state_dir.openDir(s.io, records_dir, .{ .iterate = true });
-    defer dir.close(s.io);
-    try (Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(s.io);
+    try syncDir(s.io, s.state_dir, records_dir);
+}
+
+fn syncDir(io: Io, parent: Io.Dir, name: []const u8) !void {
+    const dir = try parent.openDir(io, name, .{ .iterate = true });
+    defer dir.close(io);
+    try (Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(io);
 }
 
 /// Once the grace period is over, the record of every client that has
@@ -158,6 +162,26 @@ pub fn loadKey(io: Io) ![16]u8 {
     defer file.close(io);
     try file.writePositionalAll(io, &key, 0);
     return key;
+}
+
+/// This start's number, which client ids, stateids and the write verifier
+/// carry, so that none of an earlier start's is taken for one of this:
+/// the clock's seconds, or one more than the last number where the clock
+/// is not past it (a restart within the second, a clock set back). It is
+/// in barge.boot, beside barge.key, before the first client is served.
+/// Written in place, always as long, so that a full disk stops no start
+/// but the first.
+pub fn nextBoot(io: Io, dir: Io.Dir, clock: u32) !u32 {
+    const file = try dir.createFile(io, "barge.boot", .{ .read = true, .truncate = false });
+    defer file.close(io);
+    var buf: [16]u8 = undefined;
+    const n = try file.readPositionalAll(io, &buf, 0);
+    const last = std.fmt.parseInt(u32, std.mem.trimEnd(u8, buf[0..n], "\n"), 10) catch 0;
+    const boot = if (clock > last) clock else last +% 1;
+    try file.writePositionalAll(io, try std.fmt.bufPrint(&buf, "{d:0>10}\n", .{boot}), 0);
+    try file.sync(io);
+    try syncDir(io, dir, ".");
+    return boot;
 }
 
 /// The lease in barge.deny, if the last instance left one there.
