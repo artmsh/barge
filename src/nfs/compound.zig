@@ -486,7 +486,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             log("  DESTROY_CLIENTID {x}, unknown -> stale_clientid", .{id});
             return result(w, op, .stale_clientid);
         },
-        _ => {
+        .illegal, _ => {
             log("  op {d} is not an NFSv4.1 operation -> op_illegal", .{@backingInt(op)});
             return result(w, .illegal, .op_illegal);
         },
