@@ -182,14 +182,13 @@ class Smoke(unittest.TestCase):
             f = a.open('f')
             self.assertEqual((f.delegation.type, f.delegation.recall, f.delegation.ace[-1]), (1, False, 'EVERYONE@'))
             a.cb_script.append(CbReply(sequence=Status.DELAY))
-            w = b.open('f', SHARE_WRITE)
-            self.assertEqual(b.at(w.fh, WRITE(b'new', w.stateid)).status, Status.DELAY)
+            self.assertEqual(b.at(b.root, OPEN('f', SHARE_WRITE)).status, Status.DELAY)
             first, again = a.recall(), a.recall()
             self.assertEqual((first.stateid, first.fh, first.minor, first.session), (f.delegation.stateid, f.fh, 2, a.session))
             self.assertEqual(again.seqid, first.seqid)  # CB_SEQUENCE said DELAY, so its slot did not move
             self.assertGreater(again.time - first.time, 0.09)
             a.at(f.fh, DELEGRETURN(f.delegation.stateid)).ok()
-            b.write(w, b'new')
+            b.write(b.open('f', SHARE_WRITE), b'new')
             self.assertEqual(a.read(f), b'new')
             with self.assertRaises(TimeoutError): a.recall(0.2)
 

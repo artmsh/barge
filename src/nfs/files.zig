@@ -886,9 +886,11 @@ pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
         return result(w, .rename, refused);
     }
     // the file renamed and the one it replaces, each a change by this client (dk 1879)
-    const moved = s.changeBegin(childOf(s, src_v.exp.?, src, old) orelse src, seq.clientid, .meta) catch return result(w, .rename, .delay);
+    const moving = childOf(s, src_v.exp.?, src, old);
+    const moved = s.changeBegin(moving orelse src, seq.clientid, .meta) catch return result(w, .rename, .delay);
     defer s.changeEnd(moved);
-    const replaced = s.changeBegin(childOf(s, dst_v.exp.?, dst, new) orelse dst, seq.clientid, .meta) catch return result(w, .rename, .delay);
+    // a name that is not there replaces nothing, and must recall nothing (dk 2088)
+    const replaced = s.changeBegin((if (moving != null) childOf(s, dst_v.exp.?, dst, new) else null) orelse dst, seq.clientid, .meta) catch return result(w, .rename, .delay);
     defer s.changeEnd(replaced);
     const src_before = dirChangeView(s, src_v, src);
     const dst_before = dirChangeView(s, dst_v, dst);

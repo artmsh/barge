@@ -64,7 +64,10 @@ pub fn loseBackchannel(s: *Server, session: *Session) void {
     if (back.busy) if (requeue(s, back)) |i| {
         back.seq -%= 1;
         log("  delegation {d}: its CB_RECALL lost the connection before a reply; sent again on the next one", .{i});
+    } else if (back.call_len != 0) {
+        back.seq -%= 1; // it never went out
     };
+    back.call_len = 0;
     back.busy = false;
     back.pending = null;
     back.not_before = 0;
@@ -133,8 +136,8 @@ pub fn grant(s: *Server, fh: Export.Fh, want: u32, seq: *Sequenced) ?usize {
             continue;
         });
         if (d.state == .revoked) continue;
-        if (d.fh.eql(&fh)) {
-            if (d.clientid == seq.clientid and d.state == .held) {
+        if (s.exports.sameFile(&d.fh, &fh)) {
+            if (d.clientid == seq.clientid and d.state == .held and d.fh.eql(&fh)) {
                 d.open_slot = seq.slot;
                 d.open_seq = open_seq;
                 return i;
@@ -148,7 +151,7 @@ pub fn grant(s: *Server, fh: Export.Fh, want: u32, seq: *Sequenced) ?usize {
         return null;
     }
     // a delegation lets its client open without asking, so not past a deny
-    if (s.shareConflict(fh, 0x1, 0, seq.clientid)) return null;
+    if (s.shareConflict(fh, 0x1, 0)) return null;
     const exp = s.exports.byHandle(fh) orelse return null;
     const file = exp.openFile(s.io, fh) catch return null;
     if (!lease(file)) {
@@ -348,7 +351,7 @@ fn blockDelegations(s: *Server, fh: Export.Fh) void {
     var spare: ?usize = null;
     for (&s.recalled_files, 0..) |*entry, k| {
         if (entry.*) |*r| {
-            if (r.fh.eql(&fh)) {
+            if (s.exports.sameFile(&r.fh, &fh)) {
                 r.until = until;
                 return;
             }
@@ -367,13 +370,13 @@ fn blockDelegations(s: *Server, fh: Export.Fh) void {
 /// Whether `fh` was recalled for another's change within recalled_hold_ms.
 fn delegationBlocked(s: *Server, fh: Export.Fh) bool {
     const now = s.millis();
-    for (&s.recalled_files) |*entry| if (entry.*) |r| if (r.until > now and r.fh.eql(&fh)) return true;
+    for (&s.recalled_files) |*entry| if (entry.*) |r| if (r.until > now and s.exports.sameFile(&r.fh, &fh)) return true;
     return false;
 }
 
 /// Whether a client other than `clientid` has a change to `fh` in flight.
 fn othersChanging(s: *const Server, fh: Export.Fh, clientid: u64) bool {
-    for (&s.changing) |*entry| if (entry.*) |c| if (c.clientid != clientid and c.fh.eql(&fh)) return true;
+    for (&s.changing) |*entry| if (entry.*) |c| if (c.clientid != clientid and s.exports.sameFile(&c.fh, &fh)) return true;
     return false;
 }
 
@@ -382,7 +385,7 @@ fn othersChanging(s: *const Server, fh: Export.Fh, clientid: u64) bool {
 /// a WRITE with the bypass stateid, does not see the new lease. Called
 /// under the lock.
 pub fn changingNow(s: *const Server, fh: Export.Fh) bool {
-    for (&s.changing) |*entry| if (entry.*) |c| if (c.fh.eql(&fh)) return true;
+    for (&s.changing) |*entry| if (entry.*) |c| if (s.exports.sameFile(&c.fh, &fh)) return true;
     return false;
 }
 
@@ -409,6 +412,28 @@ pub fn hasDelegs(s: *const Server) bool {
     return false;
 }
 
+/// Recall the delegations clients other than `clientid` hold on the file,
+/// through whichever export, for something it is about to do, and hold off
+/// new ones. Whether there were any: then it waits (NFS4ERR_DELAY).
+/// Called under the lock.
+pub fn recallOthers(s: *Server, fh: Export.Fh, clientid: u64, why: []const u8) bool {
+    if (!delegations) return false;
+    var others = false;
+    for (&s.delegs, 0..) |*entry, i| {
+        const d = &(entry.* orelse continue);
+        if (d.state == .revoked or d.clientid == clientid or !s.exports.sameFile(&d.fh, &fh)) continue;
+        others = true;
+        if (d.state != .held) continue;
+        d.state = .breaking;
+        d.since = s.millis();
+        d.why = why;
+        log("\"{s}\": {s}; recalling delegation {d}", .{ d.fh.label(), why, i });
+        s.sendRecalls(d.clientid);
+    }
+    if (others) blockDelegations(s, fh);
+    return others;
+}
+
 /// Client `clientid` is about to change `fh` through barge (WRITE,
 /// SETATTR, RENAME...). Another client's delegation on the file is
 /// recalled here and the change waits (error.WouldBlock, NFS4ERR_DELAY),
@@ -425,28 +450,13 @@ pub fn hasDelegs(s: *const Server) bool {
 /// writes past its own pending lease break (dk 1931). Called under the lock.
 pub fn changeBeginLocked(s: *Server, fh: Export.Fh, clientid: u64, kind: Server.ChangeKind) error{WouldBlock}!Change {
     if (!delegations or !s.delegations_enabled) return .{};
+    if (recallOthers(s, fh, clientid, "another client changed the file")) return error.WouldBlock;
     var mine: ?usize = null;
     var recalling: ?usize = null;
-    var others = false;
     for (&s.delegs, 0..) |*entry, i| {
         const d = &(entry.* orelse continue);
-        if (d.state == .revoked or !d.fh.eql(&fh)) continue;
-        if (d.clientid == clientid) {
-            if (d.state == .held) mine = i else recalling = i;
-            continue;
-        }
-        others = true;
-        if (d.state == .held) {
-            d.state = .breaking;
-            d.since = s.millis();
-            d.why = "another client changed the file";
-            log("\"{s}\" changed by another client; recalling delegation {d}", .{ d.fh.label(), i });
-            s.sendRecalls(d.clientid);
-        }
-    }
-    if (others) {
-        blockDelegations(s, fh);
-        return error.WouldBlock;
+        if (d.state == .revoked or d.clientid != clientid or !s.exports.sameFile(&d.fh, &fh)) continue;
+        if (d.state == .held) mine = i else recalling = i;
     }
     if (mine != null and othersChanging(s, fh, clientid)) return error.WouldBlock;
     const t = try track(s, fh, clientid);
@@ -529,22 +539,75 @@ pub fn changeEnd(s: *Server, c: Change) void {
 
 /// CB_COMPOUND { CB_SEQUENCE, CB_RECALL } on the session's
 /// backchannel: an RPC call from the server, on the client's own
-/// connection, written between the replies to its requests.
-pub fn callRecall(s: *Server, session: *Session, d: *Deleg, i: usize) !void {
+/// connection, written between the replies to its requests. It is only
+/// left here for that connection's thread to write (sendCalls): a client
+/// that stops reading holds up whoever writes to it, for as long as it
+/// likes, and under the server lock that would be every client (dk 2088).
+pub fn callRecall(s: *Server, session: *Session, d: *Deleg, i: usize) void {
     const back = &session.back;
-    const conn = back.conn.?;
-    var buf: [512]u8 = undefined;
-    var w: Xdr.Writer = .{ .buf = &buf };
-    try encodeRecall(s, session, d, i, &w);
-    conn.write_mutex.lockUncancelable(s.io);
-    defer conn.write_mutex.unlock(s.io);
-    try Rpc.writeRecord(&conn.writer.interface, w.written());
+    var w: Xdr.Writer = .{ .buf = &back.call };
+    encodeRecall(s, session, d, i, &w) catch unreachable; // under 300 bytes with the largest handle
+    back.call_len = @intCast(w.pos);
+    back.xid = s.next_cb_xid;
+    back.sent = s.millis();
     back.seq +%= 1;
     back.busy = true;
     back.pending = i;
     back.pending_gen = d.gen;
     d.state = .recalled;
     log("  CB_RECALL delegation {d} \"{s}\" -> clientid {x}, backchannel seq {d}, xid {x}", .{ i, d.fh.label(), d.clientid, back.seq, s.next_cb_xid });
+    back.conn.?.calls.set(s.io);
+}
+
+/// What the connection's own thread does while its workers run: write the
+/// callbacks left for it, with the server lock released.
+pub fn sendCalls(s: *Server, conn: *Connection) void {
+    var buf: [512]u8 = undefined;
+    while (true) {
+        conn.calls.waitUncancelable(s.io);
+        conn.calls.reset(); // before the look, so that a call left after it sets it again
+        if (conn.closing.load(.acquire)) return;
+        while (takeCall(s, conn, &buf)) |record| {
+            conn.write_mutex.lockUncancelable(s.io);
+            const sent = Rpc.writeRecord(&conn.writer.interface, record);
+            conn.write_mutex.unlock(s.io);
+            sent catch |err| {
+                callFailed(s, conn, err);
+                return conn.fail(err);
+            };
+        }
+    }
+}
+
+fn takeCall(s: *Server, conn: *Connection, buf: *[512]u8) ?[]const u8 {
+    s.hold();
+    defer s.release();
+    for (&s.clients) |*entry| {
+        const c = &(entry.* orelse continue);
+        const back = &(c.session orelse continue).back;
+        if (back.conn != conn or back.call_len == 0) continue;
+        const record = buf[0..back.call_len];
+        @memcpy(record, back.call[0..record.len]);
+        back.call_len = 0;
+        return record;
+    }
+    return null;
+}
+
+/// A callback could not be written: the connection is no backchannel any
+/// more. Its recalls wait for the next, or, where the client cannot be
+/// told to bind one, are revoked now (sendRecalls).
+pub fn callFailed(s: *Server, conn: *Connection, err: anyerror) void {
+    s.hold();
+    defer s.release();
+    for (&s.clients) |*entry| {
+        const c = &(entry.* orelse continue);
+        const session = &(c.session orelse continue);
+        if (session.back.conn != conn) continue;
+        log("  CB_RECALL to clientid {x} not sent ({t})", .{ c.clientid, err });
+        s.loseBackchannel(session);
+        s.sendRecalls(c.clientid);
+    }
 }
 
 /// Encode the actual RPC callback, shared by transport and wire regression tests.
@@ -610,17 +673,7 @@ pub fn sendRecalls(s: *Server, clientid: u64) void {
         }
         if (back.?.busy) return; // the reply to the last callback sends the next one
         if (back.?.not_before != 0) return; // recallsDue sends it
-        s.callRecall(session.?, d, i) catch |err| {
-            s.loseBackchannel(session.?);
-            const tells_down = s.statusFlags(client.?) & protocol.nfs4.seq4_status_cb_path_down != 0;
-            if (tells_down) {
-                log("  CB_RECALL for delegation {d} not sent ({t}); clientid {x} notified CB_PATH_DOWN", .{ i, err, clientid });
-                return;
-            }
-            log("  CB_RECALL for delegation {d} on \"{s}\" not sent ({t}); revoked", .{ i, d.fh.label(), err });
-            s.revokeDeleg(i);
-            continue;
-        };
+        s.callRecall(session.?, d, i);
         return;
     }
 }
@@ -672,8 +725,9 @@ pub fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
     for (&s.clients) |*entry| {
         const c = &(entry.* orelse continue);
         const session = &(c.session orelse continue);
-        if (session.back.conn != conn) continue;
         const back = &session.back;
+        // another session's, or the late reply to a callback given up on
+        if (back.conn != conn or !back.busy or back.xid != xid) continue;
         back.busy = false;
         if (unmoved) back.seq -%= 1;
         if (delay) {
@@ -686,31 +740,28 @@ pub fn callbackReply(s: *Server, conn: *Connection, record: []const u8) void {
         if (rejected) {
             if (back.pending) |pi| {
                 if (s.delegs[pi]) |*d| {
-                    if (d.gen == back.pending_gen and d.state == .recalled and slotRetired(c, d)) {
-                        d.recall_rejected = true;
+                    if (d.gen == back.pending_gen and d.state == .recalled) {
+                        if (slotRetired(c, d)) d.recall_rejected = true;
+                        if (heard) s.releaseNameless(pi);
                     }
                 }
             }
         }
         back.pending = null;
-        if (heard) s.releaseNameless(c.clientid);
         s.sendRecalls(c.clientid);
     }
 }
 
-/// A recalled delegation whose client answered NFS4ERR_BADHANDLE will
-/// never get a DELEGRETURN: the client already dropped that handle, so
-/// barge lets go now if the inode has no name left.
-pub fn releaseNameless(s: *Server, clientid: u64) void {
-    for (&s.delegs, 0..) |*entry, i| {
-        const d = entry.* orelse continue;
-        if (d.clientid != clientid or d.state != .recalled) continue;
-        const file = d.file orelse continue;
-        const st = Export.statAt(file.handle, "") catch continue;
-        if (st.nlink != 0) continue;
-        log("  delegation {d} on \"{s}\" released, {d} ms after {s}: the inode has no name left, so the client cannot return it", .{ i, d.fh.label(), s.millis() - d.since, d.why });
-        s.freeDeleg(i);
-    }
+/// A recalled delegation whose client answered its recall with
+/// NFS4ERR_BADHANDLE will never get a DELEGRETURN: the client already
+/// dropped that handle, so barge lets go now if the inode has no name left.
+pub fn releaseNameless(s: *Server, i: usize) void {
+    const d = &s.delegs[i].?;
+    const file = d.file orelse return;
+    const st = Export.statAt(file.handle, "") catch return;
+    if (st.nlink != 0) return;
+    log("  delegation {d} on \"{s}\" released, {d} ms after {s}: the inode has no name left, so the client cannot return it", .{ i, d.fh.label(), s.millis() - d.since, d.why });
+    s.freeDeleg(i);
 }
 
 /// The laundromat's other job. A lease the kernel is breaking whose
@@ -753,5 +804,18 @@ pub fn sweepDelegs(s: *Server) void {
         if (t - d.since <= @as(i64, s.limits.lease) * 1000) continue;
         log("  delegation {d} on \"{s}\" revoked: recalled {d} ms ago and not returned", .{ i, d.fh.label(), t - d.since });
         s.revokeDeleg(i);
+    }
+    // a callback nobody answered for a lease: its reply will not come, and
+    // the one slot is needed for the client's next recall (dk 2088)
+    for (&s.clients) |*entry| {
+        const c = &(entry.* orelse continue);
+        const back = &(c.session orelse continue).back;
+        if (!back.busy or t - back.sent <= @as(i64, s.limits.lease) * 1000) continue;
+        log("  callback xid {x} to clientid {x} unanswered for a lease: given up", .{ back.xid, c.clientid });
+        if (back.call_len != 0) back.seq -%= 1; // it never went out
+        back.call_len = 0;
+        back.busy = false;
+        back.pending = null;
+        s.sendRecalls(c.clientid);
     }
 }

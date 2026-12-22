@@ -437,6 +437,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             for (&s.clients) |*entry| {
                 if (entry.*) |*c| if (c.session) |*session| if (std.mem.eql(u8, &session.id, sid)) {
                     log("  DESTROY_SESSION {x} of clientid {x}", .{ sid[0..4], c.clientid });
+                    s.loseBackchannel(session); // a recall out on it waits for the next
                     c.session = null;
                     return result(w, op, .ok);
                 };
