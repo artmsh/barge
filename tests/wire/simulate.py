@@ -619,6 +619,7 @@ class Sim:
         ok = self.expect(r, must, may)
         self.changing(c, r, to)
         if not clone or r.status != S.NOTSUPP: self.failed(r)
+        else: self.wrote(c, to)  # the filesystem was asked, with the file open for writing: as a write to the holder's lease
         if not ok: return
         if not clone:
             if r.value.count > length or not r.value.count and length: raise Gap('COPY count', f'{r.value.count} of {length}')
