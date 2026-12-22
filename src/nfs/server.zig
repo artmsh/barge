@@ -86,6 +86,10 @@ pub const Client = struct {
     /// The last instance recorded this owner, so it may reclaim what
     /// it held from it.
     recorded: bool = false,
+    /// The grace period waits for this owner's RECLAIM_COMPLETE: as
+    /// `recorded`, but it outlives a reboot of the client, which leaves
+    /// it nothing to reclaim.
+    awaited: bool = false,
     /// Durable record covering this instance's grants, distinct from previous-boot eligibility.
     persisted: bool = false,
     /// The CREATE_SESSION reply cache of §18.36.4, one slot, as the bytes
@@ -107,11 +111,22 @@ pub const Client = struct {
     /// nfs41_sequence_get turns unexpected flags into NFSERR_SEQSTATUSERR
     /// and a full state recovery.
     seq_flags: bool = true,
+    /// EXCHANGE_ID came with another verifier and no CREATE_SESSION has
+    /// confirmed it (§18.35.4 case 5). Kept in the owner's own record, so
+    /// that whoever sends such requests fills no table.
+    reboot: ?Reboot = null,
+
+    /// Whether a CREATE_SESSION confirmed the client id (§18.35.4).
+    pub fn confirmed(c: *const Client) bool {
+        return c.create_reply_len > 0;
+    }
 
     pub fn ownedBy(c: *const Client, owner: []const u8) bool {
         return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
     }
 };
+/// A client id given out and not confirmed: what its record becomes when it is.
+pub const Reboot = struct { verifier: [8]u8, clientid: u64, since: i64, seq_flags: bool };
 pub const max_clients = 64;
 pub const max_records = max_clients;
 /// op + status + sessionid + sequenceid + flags + two channel attribute blocks of up to eight words
@@ -363,6 +378,7 @@ const clients_ops = @import("clients.zig");
 pub const findOwner = clients_ops.findOwner;
 pub const findClient = clients_ops.findClient;
 pub const findSession = clients_ops.findSession;
+pub const findReboot = clients_ops.findReboot;
 pub const now = clients_ops.now;
 pub const inGrace = clients_ops.inGrace;
 pub const dropOpens = clients_ops.dropOpens;

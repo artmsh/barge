@@ -33,6 +33,14 @@ pub fn findClient(s: *Server, clientid: u64) ?*Client {
     return null;
 }
 
+/// The client whose reboot, not yet confirmed, was given this id, if any.
+pub fn findReboot(s: *Server, clientid: u64) ?*Client {
+    for (&s.clients) |*entry| {
+        if (entry.*) |*c| if (c.reboot) |next| if (next.clientid == clientid) return c;
+    }
+    return null;
+}
+
 /// The client whose session has this id, if any.
 pub fn findSession(s: *Server, sessionid: []const u8) ?*Client {
     for (&s.clients) |*entry| {
@@ -73,15 +81,44 @@ pub fn countOpens(s: *Server, clientid: u64) u32 {
     return n;
 }
 
+/// Whether `c` has a reboot that a CREATE_SESSION may still confirm: an
+/// unconfirmed client id is good for a lease, as a new client's is.
+fn rebooting(s: *Server, c: *const Client) bool {
+    return if (c.reboot) |next| s.now() - next.since <= s.limits.lease else false;
+}
+
+/// Record `c` becomes the client its EXCHANGE_ID with another verifier
+/// announced, with no session and nothing held: what the old client id
+/// had went with the instance that made it, and no session will carry
+/// that id again.
+fn becomeRebooted(s: *Server, c: *Client, next: Server.Reboot) void {
+    const released = s.dropOpens(c.clientid);
+    if (released > 0) log("    the old clientid {x}'s {d} open(s) released", .{ c.clientid, released });
+    if (c.clientid != 0) s.dropDelegs(c.clientid, "client rebooted");
+    c.verifier = next.verifier;
+    c.clientid = next.clientid;
+    c.seq_flags = next.seq_flags;
+    c.create_seq = 1;
+    c.create_reply_len = 0; // §18.36.4: the slot starts over, with no result to replay
+    c.session = null;
+    c.renewed = s.now();
+    c.courtesy = false;
+    c.reclaimed = false;
+    c.persisted = false;
+    c.recorded = false;
+    c.reboot = null;
+}
+
 /// Free record `i` with everything it holds: opens, delegations, and
-/// the record on disk. Called under the lock.
+/// the record on disk. A reboot under way keeps the record, for the
+/// CREATE_SESSION to come. Called under the lock.
 pub fn releaseClient(s: *Server, i: usize, why: []const u8, idle: i64) void {
     const c = &s.clients[i].?;
     const opens = s.dropOpens(c.clientid);
     log("courtesy clientid {x} (record {d}) released {s} after {d} s idle: {d} open(s) released, session {s}", .{ c.clientid, i, why, idle, opens, if (c.session != null) "dropped" else "none" });
     s.dropDelegs(c.clientid, why);
     s.removeRecord(c.owner[0..c.owner_len], why);
-    s.clients[i] = null;
+    if (rebooting(s, c)) becomeRebooted(s, c, c.reboot.?) else s.clients[i] = null;
 }
 
 /// §8.3, §18.46.3: a successful SEQUENCE renews the lease. A courtesy
@@ -220,7 +257,7 @@ pub fn freeRecord(s: *Server) ?*?Client {
     for (&s.clients, 0..) |*entry, i| {
         const c = &(entry.* orelse return entry); // a free record
         const idle = t - c.renewed;
-        if (!c.courtesy and idle <= s.limits.lease) continue;
+        if ((!c.courtesy and idle <= s.limits.lease) or rebooting(s, c)) continue;
         const opens = s.countOpens(c.clientid);
         if (best == null or opens < best_opens or (opens == best_opens and idle > best_idle)) {
             best = i;
@@ -256,6 +293,10 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
         log("    owner longer than {d} bytes -> resource", .{Server.max_client_owner});
         return result(w, .exchange_id, .resource);
     }
+    // macOS turns status flags it does not expect into a full recovery (Client.seq_flags)
+    const seq_flags = !std.mem.eql(u8, domain, "apple.com");
+    if (!seq_flags) log("    apple.com: CB_PATH_DOWN and RECALLABLE_STATE_REVOKED are not announced to it", .{});
+    var next: Server.Reboot = .{ .verifier = verifier[0..8].*, .clientid = 0, .since = s.now(), .seq_flags = seq_flags };
     const client: *Client = if (s.findOwner(ownerid)) |c| c else blk: {
         // §18.35.4 case 1, a new owner: a record and a client id for it
         const free = s.freeRecord() orelse {
@@ -267,38 +308,36 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
         @memcpy(record.owner[0..ownerid.len], ownerid);
         break :blk record;
     };
+    const record = (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client);
     if (client.clientid != 0 and std.mem.eql(u8, &client.verifier, verifier)) {
         // §18.35.4 case 2: the same client asking again gets the same answer
         log("    known owner, same verifier -> clientid {x} again", .{client.clientid});
+        client.seq_flags = seq_flags;
+        next.clientid = client.clientid;
     } else {
-        // §18.35.4 case 5, or the new record above: a fresh client id, and whatever
-        // session the owner had is gone with the instance that made it; so are its
-        // opens, whose client id no session will carry again
-        const first_exchange = client.clientid == 0;
-        const released = s.dropOpens(client.clientid);
-        if (released > 0) log("    the old clientid {x}'s {d} open(s) released", .{ client.clientid, released });
-        @memcpy(&client.verifier, verifier);
-        if (client.clientid != 0) s.dropDelegs(client.clientid, "client rebooted");
-        client.clientid = (s.boot << 32) | s.next_clientid;
-        s.next_clientid += 1;
-        client.create_seq = 1;
-        client.create_reply_len = 0; // §18.36.4: the slot starts over, with no result to replay
-        client.session = null;
-        client.renewed = s.now();
-        client.courtesy = false;
-        client.reclaimed = false;
-        client.persisted = false;
-        client.recorded = first_exchange and s.inGrace() and s.hasRecord(client.owner[0..client.owner_len]);
-        if (client.recorded) log("    the last instance recorded this owner: it may reclaim", .{});
-        log("    client record {d}: clientid {x}", .{ (@intFromPtr(client) - @intFromPtr(&s.clients)) / @sizeOf(?Client), client.clientid });
+        const again = if (client.reboot) |old| std.mem.eql(u8, &old.verifier, verifier) else false;
+        if (again) next.clientid = client.reboot.?.clientid else {
+            next.clientid = (s.boot << 32) | s.next_clientid;
+            s.next_clientid += 1;
+        }
+        if (client.confirmed()) {
+            // §18.35.4 case 5: a restart of the client, or somebody using its
+            // name. What it holds stays until a CREATE_SESSION confirms the new id
+            client.reboot = next;
+            log("    client record {d}: another verifier than clientid {x}'s -> clientid {x}, to be confirmed", .{ record, client.clientid, next.clientid });
+        } else {
+            // case 1, the new record above, or case 4, one never confirmed, replaced
+            becomeRebooted(s, client, next);
+            client.recorded = s.inGrace() and s.hasRecord(client.owner[0..client.owner_len]);
+            client.awaited = client.recorded;
+            if (client.recorded) log("    the last instance recorded this owner: it may reclaim", .{});
+            log("    client record {d}: clientid {x}", .{ record, client.clientid });
+        }
     }
-    client.seq_flags = !std.mem.eql(u8, domain, "apple.com");
-    if (!client.seq_flags) log("    apple.com: CB_PATH_DOWN and RECALLABLE_STATE_REVOKED are not announced to it", .{});
-    const clientid = client.clientid;
 
     _ = try result(w, .exchange_id, .ok);
-    try w.hyper(clientid);
-    try w.word(client.create_seq); // eir_sequenceid: what the next CREATE_SESSION must carry
+    try w.hyper(next.clientid);
+    try w.word(if (next.clientid == client.clientid) client.create_seq else 1); // eir_sequenceid: what the next CREATE_SESSION must carry
     try w.word(nfs4.exchgid4_flag_use_non_pnfs);
     try w.word(0); // SP4_NONE
     try w.hyper(0); // so_minor_id
@@ -311,6 +350,11 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
     try w.word(0);
     return .ok;
 }
+
+/// The least a request and its reply take: the RPC header with an empty
+/// credential, a COMPOUND's own fields, and SEQUENCE.
+const min_request = 40 + 12 + 36;
+const min_response = 24 + 12 + 44;
 
 pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, minor: u32) !Status {
     const clientid = try r.hyper();
@@ -341,11 +385,12 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
     log("  CREATE_SESSION clientid {x} seq {d} flags 0x{x} cb_program 0x{x}", .{ clientid, seq, flags, cb_program });
     log("    asked:   request {d} response {d} cached {d} ops {d} slots {d}", .{ fore.maxrequestsize, fore.maxresponsesize, fore.maxresponsesize_cached, fore.maxoperations, fore.maxrequests });
 
-    const client = s.findClient(clientid) orelse {
+    const client = s.findClient(clientid) orelse s.findReboot(clientid) orelse {
         log("    no client with that id -> stale_clientid", .{});
         return result(w, .create_session, .stale_clientid);
     };
-    if (seq +% 1 == client.create_seq and client.create_reply_len > 0) {
+    const rebooted = client.clientid != clientid; // the first of an unconfirmed client id
+    if (!rebooted and seq +% 1 == client.create_seq and client.create_reply_len > 0) {
         // §18.36.4: "the server returns the cached result", the bytes sent the first
         // time, whether or not the session they name has been destroyed since
         const cached = client.create_reply[0..client.create_reply_len];
@@ -353,9 +398,18 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
         try w.fixed(cached);
         return .ok;
     }
-    if (seq != client.create_seq) {
-        log("    CREATE_SESSION seq {d}, expected {d} -> seq_misordered", .{ seq, client.create_seq });
+    const expected = if (rebooted) 1 else client.create_seq;
+    if (seq != expected) {
+        log("    CREATE_SESSION seq {d}, expected {d} -> seq_misordered", .{ seq, expected });
         return result(w, .create_session, .seq_misordered);
+    }
+    // §18.36.3: a session too small for a SEQUENCE could never be used
+    if (fore.maxrequestsize < min_request or fore.maxresponsesize < min_response) return result(w, .create_session, .toosmall);
+    if (fore.maxoperations == 0 or fore.maxrequests == 0) return result(w, .create_session, .inval);
+    if (rebooted) {
+        // §18.35.4 case 5: the client did restart
+        log("    confirms the reboot of clientid {x}", .{client.clientid});
+        becomeRebooted(s, client, client.reboot.?);
     }
 
     const granted: ChannelAttrs = .{
