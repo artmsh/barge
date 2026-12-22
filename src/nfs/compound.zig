@@ -422,7 +422,8 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             }
             client.reclaimed = true;
             log("  RECLAIM_COMPLETE from clientid {x}: its reclaims are over", .{seq.clientid});
-            if (client.recorded and s.inGrace()) {
+            if (client.awaited and s.inGrace()) {
+                client.awaited = false;
                 s.completed += 1;
                 if (s.completed >= s.reclaimers) {
                     log("  all {d} of the last instance's clients have finished reclaiming: the grace period ends {d} s early", .{ s.reclaimers, s.grace_end - s.now() });
@@ -476,6 +477,11 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
                     entry.* = null;
                     return result(w, op, .ok);
                 };
+            }
+            if (s.findReboot(id)) |c| {
+                log("  DESTROY_CLIENTID {x}, never confirmed", .{id});
+                c.reboot = null;
+                return result(w, op, .ok);
             }
             log("  DESTROY_CLIENTID {x}, unknown -> stale_clientid", .{id});
             return result(w, op, .stale_clientid);
