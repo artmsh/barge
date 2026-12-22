@@ -673,7 +673,7 @@ test "a courtesy client gives way: another client's conflicting LOCK or OPEN rel
             testClient(srv, 1, 2, idle);
             const open = srv.allocOpen(.{}, 3, 0, 2, "sleeper").?;
             srv.locks[0] = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = open, .seqid = 1 };
-            srv.ranges[0] = .{ .state = 0, .start = 0, .end = std.math.maxInt(u64), .write = true };
+            srv.ranges[0] = .{ .state = 0, .start = 0, .last = std.math.maxInt(u64), .write = true };
         }
     };
 
@@ -745,7 +745,7 @@ test "a full open, lock or range table releases the courtesy client idle longest
     testClient(server, 1, 2, 5);
     const other = server.allocOpen(.{}, 1, 0, 2, "z").?;
     server.locks[0] = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = other, .seqid = 1 };
-    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .end = 2 * i + 1, .write = true };
+    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .last = 2 * i, .write = true };
     try std.testing.expectEqual(0, (try lockNew(&c, server, &conn, "f", mine.sid, "lo2", true, 20, 10)).status);
     try std.testing.expect(server.clients[1] == null);
     // a live holder keeps its ranges: SERVERFAULT
@@ -753,7 +753,7 @@ test "a full open, lock or range table releases the courtesy client idle longest
     server.ranges = @splat(null);
     testClient(server, 1, 2, 0);
     server.locks[0] = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = other, .seqid = 1 };
-    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .end = 2 * i + 1, .write = true };
+    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .last = 2 * i, .write = true };
     try std.testing.expectEqual(@backingInt(Nfs4.Status.serverfault), (try lockNew(&c, server, &conn, "f", mine.sid, "lo3", true, 40, 10)).status);
     try std.testing.expect(server.clients[1] != null);
 }
