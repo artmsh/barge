@@ -14,6 +14,7 @@ const ChannelAttrs = protocol.ChannelAttrs;
 
 limits: Limits = .{},
 state_dir: Io.Dir = .cwd(),
+/// This start's number, larger than any before it (recovery.nextBoot).
 boot: u64,
 io: Io,
 exports: Exports,
@@ -54,9 +55,10 @@ mutex: Io.Mutex = .init,
 grace_end: i64 = 0,
 /// barge.deny was there at the start: the last instance may have held
 /// an open that denied reads, and every new open waits out the grace
-/// period. Whether barge.deny is there now.
+/// period. Whether barge.deny is there now, and the lease it holds.
 deny_grace: bool = false,
 deny_recorded: bool = false,
+deny_lease: u32 = 0,
 /// §8.4.3's records: how many clients the last instance recorded,
 /// and how many of them have sent RECLAIM_COMPLETE since this start.
 /// When the second count reaches the first, the grace period is over.

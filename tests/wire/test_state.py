@@ -322,7 +322,7 @@ class Restart(unittest.TestCase):
                 key = (srv.state / 'barge.key').read_bytes()
                 self.assertEqual((len(key), stat.S_IMODE((srv.state / 'barge.key').stat().st_mode)), (16, 0o600))
                 srv.client().open('f', deny=DENY_READ)
-                self.assertEqual({p.name for p in srv.state.iterdir()}, {'log', 'barge.key', 'barge.clients', 'barge.deny'})
+                self.assertEqual({p.name for p in srv.state.iterdir()}, {'log', 'barge.key', 'barge.boot', 'barge.clients', 'barge.deny'})
                 self.assertEqual(os.listdir(srv.export), ['f'])
                 srv.restart()
                 self.assertEqual((srv.state / 'barge.key').read_bytes(), key)

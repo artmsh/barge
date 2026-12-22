@@ -81,7 +81,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     defer std.heap.page_allocator.destroy(server);
     server.* = .{
         .limits = limits,
-        .boot = seconds & 0xffff_ffff,
+        .boot = 0, // nextBoot, once the port is this instance's
         .io = io,
         .exports = loaded.table,
         .delegations_enabled = delegations_enabled,
@@ -93,6 +93,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const recorded = try denyRecorded(io);
     server.deny_grace = recorded != null;
     server.deny_recorded = recorded != null;
+    server.deny_lease = recorded orelse 0;
     server.reclaimers = try countRecords(io);
     server.purged = server.reclaimers == 0;
     const grace: u32 = if (server.reclaimers == 0) 0 else @max(limits.lease, recorded orelse 0);
@@ -101,6 +102,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     const addr = try Io.net.IpAddress.parse("0.0.0.0", port);
     var listener = try listen(addr);
     defer listener.deinit(io);
+    server.boot = try recovery.nextBoot(io, Io.Dir.cwd(), @truncate(seconds));
     if (loaded.file) |path| {
         if (allow.len != 0) log("BARGE_CLIENTS is ignored because exports file \"{s}\" sets per-export host rules", .{path});
         logExports(&server.exports, path, addr, port, limits, workers, pool.slots.len, delegations_enabled);
