@@ -23,14 +23,15 @@ pub fn specialRead(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?Stat
     return specialIo(s, sid, fh, clientid, false);
 }
 
-/// A write with a special stateid: WRITE, a SETATTR of size, a WRITE of a
-/// named attribute. §8.2.3 treats the bypass value there as the anonymous
-/// one, as nfsd's check_special_stateids does: a grace period that
-/// protects reclaimed deny reservations holds it off, and a deny-write
-/// open refuses it. The macOS client writes back what it still has
-/// cached after its last CLOSE of a file with the bypass value (dk 1879).
-/// No open checked the caller's access, so the caller asks the mode as
-/// well. Null for any other stateid.
+/// A write with a special stateid: WRITE, a SETATTR of size, both on a
+/// named attribute too, ALLOCATE, DEALLOCATE and the COPY and CLONE
+/// target (RFC 7862 §15.1.3, §15.2.3). §8.2.3 treats the bypass value
+/// there as the anonymous one, as nfsd's check_special_stateids does: a
+/// grace period that protects reclaimed deny reservations holds it off,
+/// and a deny-write open refuses it. The macOS client writes back what it
+/// still has cached after its last CLOSE of a file with the bypass value
+/// (dk 1879). No open checked the caller's access, so the caller asks the
+/// mode as well. Null for any other stateid.
 pub fn specialWrite(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?Status {
     return specialIo(s, sid, fh, clientid, true);
 }
@@ -50,8 +51,8 @@ fn specialIo(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64, write: bool
     return .ok;
 }
 
-fn validate(s: *Server, sid: Stateid, fh: Export.Fh, seq: *Sequenced, write: bool) Status {
-    if (!write) if (specialRead(s, sid, fh, seq.clientid)) |special| return special;
+pub fn validate(s: *Server, sid: Stateid, fh: Export.Fh, seq: *Sequenced, write: bool) Status {
+    if (specialIo(s, sid, fh, seq.clientid, write)) |special| return special;
     s.hold();
     defer s.release();
     if (s.ioOpen(sid, fh, seq.clientid)) |held| {
@@ -67,7 +68,7 @@ fn validate(s: *Server, sid: Stateid, fh: Export.Fh, seq: *Sequenced, write: boo
     return .bad_stateid;
 }
 
-fn regular(s: *Server, op: Op, fh: Export.Fh, write: bool, peer: ?std.Io.net.IpAddress) !@import("../exports.zig").View {
+pub fn regular(s: *Server, op: Op, fh: Export.Fh, write: bool, peer: ?std.Io.net.IpAddress) !@import("../exports.zig").View {
     if (fh.named() != .plain) return error.WrongType;
     const v = try s.exports.viewFor(fh, peer);
     const exp = v.exp orelse return error.IsDir;
@@ -79,11 +80,8 @@ fn regular(s: *Server, op: Op, fh: Export.Fh, write: bool, peer: ?std.Io.net.IpA
     return v;
 }
 
-fn status(err: anyerror) Status {
+pub fn status(err: anyerror) Status {
     return switch (err) {
-        error.WrongType => .wrong_type,
-        error.IsDir => .isdir,
-        error.Symlink => .symlink,
         error.Unsupported => .notsupp,
         error.NoExtent => .nxio,
         else => fsStatus(err),
@@ -174,11 +172,7 @@ pub fn readPlus(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh,
     var file = v.exp.?.openFile(s.io, fh) catch |err| return result(w, .read_plus, status(err));
     defer file.close(s.io);
     const st = try Export.statAt(file.handle, "");
-    s.hold();
-    const session = &s.findClient(seq.clientid).?.session.?;
-    const limit = @min(session.granted.maxresponsesize, if (seq.cachethis) session.granted.maxresponsesize_cached else s.limits.max_response);
-    s.release();
-    const available = @min(w.buf.len, limit) -| w.pos;
+    const available = (if (seq.cachethis) @min(w.buf.len, seq.max_cached) else w.buf.len) -| w.pos;
     if (available < 32) return error.NoSpace;
     var data_end = st.size;
     if (asked > 0 and offset < st.size) {
@@ -197,13 +191,18 @@ pub fn readPlus(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh,
         data_end = @min(st.size, (extent(file.handle, offset, true) catch st.size) orelse st.size);
     }
     const count: usize = @intCast(@min(asked, @min((available - 32) & ~@as(usize, 3), data_end -| offset)));
+    if (count == 0 and @min(asked, data_end -| offset) > 0) return error.NoSpace; // "no data" would have the client ask again for ever
+    const start = w.pos;
     _ = try result(w, .read_plus, .ok);
     const eof_at = try w.hole();
     try w.word(1); // contents<>
     try w.word(0); // NFS4_CONTENT_DATA
     try w.hyper(offset);
     const len_at = try w.hole();
-    const n = try file.readPositionalAll(s.io, w.room()[0..count], offset);
+    const n = if (count == 0) 0 else file.readPositionalAll(s.io, w.room()[0..count], offset) catch |err| {
+        w.pos = start;
+        return result(w, .read_plus, status(err));
+    };
     try w.advance(n);
     w.patch(eof_at, @intFromBool(offset + n >= st.size));
     w.patch(len_at, @intCast(n));

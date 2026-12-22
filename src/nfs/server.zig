@@ -159,8 +159,8 @@ pub const Backchannel = struct {
 
 /// One slot of the session's reply cache: the last sequence id seen on
 /// it, whether that request is still running, and its reply. The reply
-/// may be the cache size plus the 8-byte result of the operation that
-/// did not fit (§2.10.6.4).
+/// may be the cache size plus the result of the operation that did not
+/// fit (§2.10.6.4).
 pub const Slot = struct {
     seq: u32 = 0,
     /// Hash of the arguments of the request that owns `seq`: a retry
@@ -168,7 +168,7 @@ pub const Slot = struct {
     hash: u64 = 0,
     state: enum { idle, busy, done } = .idle,
     len: u32 = 0,
-    reply: [reply_cache_bytes + 8]u8 = undefined,
+    reply: [reply_cache_bytes + compound_ops.error_room]u8 = undefined,
 };
 pub const max_slots = 64;
 
@@ -320,6 +320,10 @@ pub const Sequenced = struct {
     clientid: u64 = 0,
     slot: ?u32 = null,
     cachethis: bool = false,
+    /// The session's ca_maxresponsesize and ca_maxresponsesize_cached,
+    /// kept here because the session may be destroyed while this runs.
+    max_response: u32 = 0,
+    max_cached: u32 = 0,
     replayed: bool = false,
     seq_end: usize = 0,
     second_op: ?Op = null,
