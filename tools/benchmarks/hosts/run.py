@@ -501,7 +501,7 @@ def report(paths):
         print("| server ← client | idle s | 64 MiB untouched: ms | its READs | 16 MiB changed on server: ms | its READs | new bytes seen | first 4 KiB of a cold file: ms | server open() waited for recall, ms |")
         print("|---|---:|---:|---:|---:|---:|---:|---:|---:|")
         for s, c in pairs:
-            u, m_, f = g.get(("reread_untouched", s, c), []), g.get(("reread_modified", s, c), []), g.get(("first_read_cold", s, c), [])
+            u, m_ = g.get(("reread_untouched", s, c), []), g.get(("reread_modified", s, c), [])
             if not u:
                 continue
             # macOS counts Read; Linux READ, or READ_PLUS where the kernel negotiates NFSv4.2 READ_PLUS (laptop-asus)

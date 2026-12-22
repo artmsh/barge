@@ -5,8 +5,6 @@ Usage: recovery_acceptance.py SSH_HOST ADDRESS REMOTE_BINARY REMOTE_TEST_ROOT PO
 The test root must be new, under /tmp or /opt/tmp. Never uses production state.
 """
 import hashlib
-import json
-import pathlib
 import shlex
 import socket
 import subprocess

@@ -1,0 +1,8 @@
+#!/bin/sh
+# A push to a remote's $BRANCH passes hooks/gate first, so a branch pushed straight to main is checked too.
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/ci.conf"
+while read -r _ new ref _; do
+  [ "$ref" = "refs/heads/${BRANCH:-main}" ] || continue
+  case $new in *[!0]*) "$here/gate" "$new" >&2 || exit 1 ;; esac
+done

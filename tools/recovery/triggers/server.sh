@@ -34,7 +34,7 @@ file_of() { if [ "$(backend $1)" = barge ]; then echo $W/$1/x/file; else echo $X
 
 case $1 in
 start)
-	B=$2 L=$3 D=$W/$3
+	B=$2 D=$W/$3
 	rm -rf $D && mkdir -p $D && echo $B > $D/backend
 	case $B in
 	barge)
@@ -72,7 +72,7 @@ start)
 	*) echo "backend: barge or nfsd" >&2; exit 2 ;;
 	esac ;;
 writable)
-	chmod 666 $(file_of $2) ;;
+	chmod 666 "$(file_of $2)" ;;
 grants)
 	if [ "$(backend $2)" = barge ]; then grep -c 'read delegation' $W/$2/barge.log; else grep -c nfsd_deleg_read $W/$2/trace.txt; fi ;;
 block)
@@ -120,9 +120,9 @@ requests)
 stop)
 	D=$W/$2
 	if [ "$(backend $2)" = barge ]; then
-		kill $(cat $D/pid) $(cat $D/tcpdump.pid) 2>/dev/null
+		kill "$(cat $D/pid)" "$(cat $D/tcpdump.pid)" 2>/dev/null
 	else
-		kill $(cat $D/cat.pid) $(cat $D/tcpdump.pid) 2>/dev/null
+		kill "$(cat $D/cat.pid)" "$(cat $D/tcpdump.pid)" 2>/dev/null
 		echo 0 > $T/tracing_on; echo 0 > $T/events/enable
 	fi
 	sleep 1; echo stopped ;;

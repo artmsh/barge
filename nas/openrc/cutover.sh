@@ -11,7 +11,7 @@ echo "== laptop-asus: stop NFS consumers, unmount"
 ssh laptop-asus "systemctl stop $units && for m in $mounts; do umount \$m; done; ! grep -q ' nfs ' /proc/mounts"
 
 echo "== Mac: unmount the v3 mounts"
-for v in /Volumes/backups /Volumes/private; do mount | grep -q " $v " && { umount "$v" || diskutil unmount force "$v"; }; done
+for v in /Volumes/backups /Volumes/private; do mount | grep " $v " >/dev/null && { umount "$v" || diskutil unmount force "$v"; }; done
 
 echo "== NAS: nfsd off, barge on"
 ssh nas-root 'rc-service nfs stop && rc-update del nfs default \

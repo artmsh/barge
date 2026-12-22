@@ -8,7 +8,6 @@ import os
 import socket
 import struct
 import sys
-import time
 
 
 def word(v): return struct.pack('>I', v)
