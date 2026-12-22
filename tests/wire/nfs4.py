@@ -337,8 +337,8 @@ def _authsys(c): return enc('wnwww', 0, c.machine, c.uid, c.gid, len(c.gids)) + 
 
 class Conn:
     """A TCP connection and the thread that reads it: a reply waits for its xid's caller, a callback goes to on_call."""
-    def __init__(self, address, on_call, timeout):
-        self.sock = socket.create_connection(address, timeout)
+    def __init__(self, address, on_call, timeout, source=None):
+        self.sock = socket.create_connection(address, timeout, source and (source, 0))
         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.on_call, self.replies, self.error = on_call, defaultdict(deque), None
         self.news, self.sending = threading.Condition(), threading.Lock()
@@ -407,8 +407,10 @@ class Client:
     A slot's sequence id moves on when its reply arrives, so after a timeout or a lost connection the slot still owes that
     request: resend() it. callbacks lists every callback received; cb_script holds the CbReplys for the next ones, and
     cb_default answers when it is empty. Requests on different slots may run at once: start() them, then finish()."""
-    def __init__(self, port, owner=None, *, host='127.0.0.1', minor=2, verifier=None, domain='', impl='wire', cred=Cred(), timeout=10):
-        self.address, self.minor, self.cred, self.timeout = (host, port), minor, cred, timeout
+    def __init__(self, port, owner=None, *, host='127.0.0.1', minor=2, verifier=None, domain='', impl='wire', cred=Cred(), timeout=10,
+                 source=None):
+        """source is the address to connect from, of this client's later connections too."""
+        self.address, self.minor, self.cred, self.timeout, self.source = (host, port), minor, cred, timeout, source
         self.owner = name(owner if owner is not None else f'wire-{os.urandom(6).hex()}')
         self.verifier, self.domain, self.impl = verifier or os.urandom(8), domain, impl
         self.clientid = self.create_seqid = self.session = self.root = self.last = None
@@ -418,9 +420,9 @@ class Client:
         self.conn = self.connect()
 
     # connections
-    def connect(self):
+    def connect(self, source=None):
         """Another connection, for call(conn=...) or bind(); .conn stays the default one."""
-        self.conns.append(conn := Conn(self.address, self._callback, self.timeout))
+        self.conns.append(conn := Conn(self.address, self._callback, self.timeout, source or self.source))
         return conn
     def reconnect(self, bind=False):
         """Drop every connection and make a new one, bound to the session for both channels if asked."""
