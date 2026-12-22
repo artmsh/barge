@@ -301,12 +301,13 @@ pub const LockState = struct {
 pub const max_locks = 256;
 pub const lock_base = max_opens + max_delegs;
 
-/// One locked byte range [start, end) of a lock state; an end of all
-/// ones runs to the end of the file, whatever its size.
+/// One locked byte range of a lock state, from `start` to `last`, both
+/// included, so that a lock on the last byte there can be is not empty;
+/// a `last` of all ones runs to the end of the file, whatever its size.
 pub const Range = struct {
     state: u16,
     start: u64,
-    end: u64,
+    last: u64,
     write: bool,
 };
 pub const max_ranges = 1024;

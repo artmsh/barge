@@ -164,7 +164,7 @@ test "CS-14: a full table takes the longest idle client that holds a slot in it,
         for ([_]u64{ 2, 3, 4 }, 0..) |id, k| {
             if (n > 0 or id != 2) _ = s.allocOpen(.{}, 1, 0, id, "z").?;
             if (n > 1 or (n == 1 and id != 2)) s.locks[k] = .{ .fh = .{}, .gen = 1, .clientid = id, .owner = undefined, .owner_len = 0, .open = 0, .seqid = 1 };
-            if (n == 2 and id != 2) s.ranges[k] = .{ .state = @intCast(k), .start = 0, .end = 1, .write = false };
+            if (n == 2 and id != 2) s.ranges[k] = .{ .state = @intCast(k), .start = 0, .last = 0, .write = false };
         }
         try expect(s.releaseIdlest(table, 1, "test"));
         try expect(s.clients[3] == null and s.clients[2] != null and s.clients[1] != null);
