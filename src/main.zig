@@ -242,4 +242,6 @@ fn formatLimit(buf: []u8, value: std.posix.rlim_t) []const u8 {
 
 test {
     _ = @import("tests.zig");
+    _ = @import("tests_state.zig");
+    _ = @import("tests_names.zig");
 }

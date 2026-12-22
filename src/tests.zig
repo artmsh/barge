@@ -16,27 +16,27 @@ const worker_stack = @import("transport.zig").worker_stack;
 // made handles the kernel's, and #23 holds one shared descriptor per open inode.
 
 /// A server with one client that has one session, as CREATE_SESSION leaves it.
-fn testSession(server: *Nfs4.Server, sid: [16]u8, maxops: u32) void {
+pub fn testSession(server: *Nfs4.Server, sid: [16]u8, maxops: u32) void {
     const granted: Nfs4.ChannelAttrs = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = maxops, .maxrequests = 64, .rdma_ird = null };
     server.clients[0] = .{ .verifier = @splat(0), .owner = undefined, .owner_len = 0, .clientid = 1, .create_seq = 2, .renewed = server.now(), .reclaimed = true, .session = .{ .id = sid, .clientid = 1, .granted = granted, .csr_flags = 0, .back_attrs = granted } };
 }
 
 /// The connection a test compound arrives on: nothing in these tests reaches the socket.
-fn testConn(server: *Nfs4.Server) Connection {
+pub fn testConn(server: *Nfs4.Server) Connection {
     return .{ .io = server.io, .server = server, .pool = undefined, .stream = undefined, .reader = undefined, .writer = undefined };
 }
 
-fn testExport(dir: Io.Dir) !Export {
+pub fn testExport(dir: Io.Dir) !Export {
     dir.createDir(std.testing.io, "barge.clients", .default_dir) catch |err| if (err != error.PathAlreadyExists) return err;
     return Export.init(dir, ".", @splat(0));
 }
 
-fn testCall(args: []const u8) Rpc.Call {
+pub fn testCall(args: []const u8) Rpc.Call {
     return .{ .xid = 1, .prog = Nfs4.program, .vers = Nfs4.version, .proc = 1, .cred = .{ .flavor = .none }, .args = args };
 }
 
 /// The next sequence id on slot 0 of the test session.
-fn nextSeq(server: *Nfs4.Server) u32 {
+pub fn nextSeq(server: *Nfs4.Server) u32 {
     return server.clients[0].?.session.?.slots[0].seq +% 1;
 }
 
@@ -560,7 +560,7 @@ test "a CREATE_SESSION retried after its session was destroyed gets the first re
     try std.testing.expectEqual(Nfs4.Status.seq_misordered, (try Run.create(server, &conn, 0, &again_buf))[0]);
 }
 
-fn testClient(server: *Nfs4.Server, record: usize, clientid: u64, idle: i64) void {
+pub fn testClient(server: *Nfs4.Server, record: usize, clientid: u64, idle: i64) void {
     server.clients[record] = .{ .verifier = @splat(0), .owner = undefined, .owner_len = 0, .clientid = clientid, .create_seq = 1, .renewed = server.now() - idle };
 }
 
@@ -795,12 +795,12 @@ test "a new EXCHANGE_ID with a full table takes the record of the courtesy clien
 
 /// A compound on the test session's slot 0: SEQUENCE, then what `ops`
 /// writes. Returns the reply's reader past the SEQUENCE result.
-const Comp = struct {
+pub const Comp = struct {
     args: [4096]u8 = undefined,
     out: [8192]u8 = undefined,
     a: Xdr.Writer = undefined,
 
-    fn begin(c: *Comp, srv: *Nfs4.Server, nops: u32) !*Xdr.Writer {
+    pub fn begin(c: *Comp, srv: *Nfs4.Server, nops: u32) !*Xdr.Writer {
         c.a = .{ .buf = &c.args };
         try c.a.bytes("t");
         try c.a.word(1);
@@ -814,7 +814,7 @@ const Comp = struct {
 
     /// Run it; the reader is at the first result after SEQUENCE, and the
     /// compound's status is returned with it.
-    fn run(c: *Comp, srv: *Nfs4.Server, conn: *Connection) !struct { status: u32, r: Xdr.Reader } {
+    pub fn run(c: *Comp, srv: *Nfs4.Server, conn: *Connection) !struct { status: u32, r: Xdr.Reader } {
         var w: Xdr.Writer = .{ .buf = &c.out };
         const trailer = try srv.compound(testCall(c.a.written()), &w, conn);
         if (trailer) |t| t.file.close(srv.io);
@@ -829,7 +829,7 @@ const Comp = struct {
     }
 };
 
-fn expectOp(r: *Xdr.Reader, op: Nfs4.Op, status: Nfs4.Status) !void {
+pub fn expectOp(r: *Xdr.Reader, op: Nfs4.Op, status: Nfs4.Status) !void {
     try std.testing.expectEqual(@backingInt(op), try r.word());
     try std.testing.expectEqual(@backingInt(status), try r.word());
 }
@@ -848,7 +848,7 @@ fn modeAttrs(a: *Xdr.Writer, mode: u32) !void {
     try a.bytes(&v);
 }
 
-fn lookupPath(a: *Xdr.Writer, names: []const []const u8) !void {
+pub fn lookupPath(a: *Xdr.Writer, names: []const []const u8) !void {
     try a.word(@backingInt(Nfs4.Op.putrootfh));
     for (names) |n| {
         try a.word(@backingInt(Nfs4.Op.lookup));
@@ -958,7 +958,7 @@ test "CREATE makes directories and symlinks, LINK and RENAME move names, REMOVE 
 /// OPEN in the root by `owner`, with `access`; create (UNCHECKED) with
 /// `attrs` when given. Returns the status, the stateid and the attrset's
 /// first two words.
-fn openAs(c: *Comp, srv: *Nfs4.Server, conn: *Connection, owner: []const u8, name: []const u8, access: u32, create: ?*const fn (*Xdr.Writer) anyerror!void) !struct { status: u32, sid: Nfs4.Server.Stateid, rflags: u32, attrset: [2]u32, deleg: u32 } {
+pub fn openAs(c: *Comp, srv: *Nfs4.Server, conn: *Connection, owner: []const u8, name: []const u8, access: u32, create: ?*const fn (*Xdr.Writer) anyerror!void) !struct { status: u32, sid: Nfs4.Server.Stateid, rflags: u32, attrset: [2]u32, deleg: u32 } {
     var a = try c.begin(srv, 2);
     try a.word(@backingInt(Nfs4.Op.putrootfh));
     try a.word(@backingInt(Nfs4.Op.open));
@@ -1025,7 +1025,7 @@ test "OPEN with create applies the mode and a size of 0, says so in attrset, and
     try std.testing.expectEqual(0, (Export.statAt(tmp.dir.handle, "old") catch unreachable).size);
 }
 
-fn lockNew(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, open_sid: Nfs4.Server.Stateid, owner: []const u8, write: bool, offset: u64, length: u64) !struct { status: u32, r: Xdr.Reader } {
+pub fn lockNew(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, open_sid: Nfs4.Server.Stateid, owner: []const u8, write: bool, offset: u64, length: u64) !struct { status: u32, r: Xdr.Reader } {
     var a = try c.begin(srv, 3);
     try lookupPath(a, &.{name});
     try a.word(@backingInt(Nfs4.Op.lock));
@@ -1048,7 +1048,7 @@ fn lockNew(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, ope
     return .{ .status = res.status, .r = res.r };
 }
 
-fn sidOp(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, op: Nfs4.Op, sid: Nfs4.Server.Stateid) !u32 {
+pub fn sidOp(c: *Comp, srv: *Nfs4.Server, conn: *Connection, name: []const u8, op: Nfs4.Op, sid: Nfs4.Server.Stateid) !u32 {
     var a = try c.begin(srv, 3);
     try lookupPath(a, &.{name});
     try a.word(@backingInt(op));
@@ -2107,7 +2107,7 @@ fn bindConnCompound(server: *Nfs4.Server, conn: *Connection, sid: [16]u8, dir: u
 
 /// PUTROOTFH, LOOKUP each name of `path`, then `op` if given: READ with
 /// `sid`, READDIR, LOOKUPP or OPENATTR+READDIR. The compound's status.
-fn onPath(c: *Comp, srv: *Nfs4.Server, conn: *Connection, path: []const []const u8, op: ?Nfs4.Op, sid: Nfs4.Server.Stateid) !Nfs4.Status {
+pub fn onPath(c: *Comp, srv: *Nfs4.Server, conn: *Connection, path: []const []const u8, op: ?Nfs4.Op, sid: Nfs4.Server.Stateid) !Nfs4.Status {
     const extra: u32 = if (op) |o| (if (o == .openattr) 2 else 1) else 0;
     var a = try c.begin(srv, @intCast(1 + path.len + extra));
     try lookupPath(a, path);
@@ -2479,7 +2479,7 @@ test "a compound fits the worker's stack: SEQUENCE, READ with the anonymous stat
 }
 
 /// SEQUENCE's sr_status_flags for the test session.
-fn sequenceFlags(server: *Nfs4.Server, conn: *Connection) !u32 {
+pub fn sequenceFlags(server: *Nfs4.Server, conn: *Connection) !u32 {
     var c: Comp = .{};
     _ = try c.begin(server, 0);
     var w: Xdr.Writer = .{ .buf = &c.out };
@@ -2595,7 +2595,7 @@ test "a recall that lost its connection waits for the rebind with the same CB_SE
 
 /// The client's reply to a CB_COMPOUND whose CB_SEQUENCE got `seq_status`
 /// and whose compound status is `status`.
-fn callbackReplyRecord(buf: []u8, status: Nfs4.Status, seq_status: Nfs4.Status) ![]const u8 {
+pub fn callbackReplyRecord(buf: []u8, status: Nfs4.Status, seq_status: Nfs4.Status) ![]const u8 {
     var w: Xdr.Writer = .{ .buf = buf };
     try w.word(0x62000001); // xid
     try w.word(1); // REPLY
@@ -3247,7 +3247,7 @@ test "UNSTABLE WRITE starts writeback without blocking on fsync and keeps COMMIT
     try std.testing.expectEqualStrings("HELLO WORLD!", try tmp.dir.readFile(io, "f", &buf));
 }
 
-fn delegStateid(srv: *const Nfs4.Server, slot: usize, gen: u32) Nfs4.Server.Stateid {
+pub fn delegStateid(srv: *const Nfs4.Server, slot: usize, gen: u32) Nfs4.Server.Stateid {
     var other: [12]u8 = undefined;
     std.mem.writeInt(u32, other[0..4], @truncate(srv.boot), .big);
     std.mem.writeInt(u32, other[4..8], @intCast(Nfs4.Server.max_opens + slot), .big);
@@ -3267,7 +3267,7 @@ fn beginV42(c: *Comp, srv: *Nfs4.Server, nops: u32) !*Xdr.Writer {
     return &c.a;
 }
 
-fn writeSid(a: *Xdr.Writer, sid: Nfs4.Server.Stateid) !void {
+pub fn writeSid(a: *Xdr.Writer, sid: Nfs4.Server.Stateid) !void {
     try a.word(sid.seqid);
     try a.fixed(&sid.other);
 }
@@ -3659,7 +3659,7 @@ test "CB_RECALL write failure calls loseBackchannel and leaves delegation breaki
 /// A server with delegations on, an inotify descriptor and a test
 /// session with a back channel whose writes fail, as the dk 1879 tests
 /// need. Linux builds only.
-fn delegServer(server: *Nfs4.Server, dir: Io.Dir, conn: *Connection) !void {
+pub fn delegServer(server: *Nfs4.Server, dir: Io.Dir, conn: *Connection) !void {
     server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = dir, .exports = Exports.single(try testExport(dir), true), .delegations_enabled = true };
     testSession(server, @splat(0xab), 16);
     conn.* = testConn(server);
@@ -3673,7 +3673,7 @@ fn delegServer(server: *Nfs4.Server, dir: Io.Dir, conn: *Connection) !void {
     session.back = .{ .conn = conn, .program = 0x40000000, .seq = 0 };
 }
 
-fn heldDeleg(server: *const Nfs4.Server, fh: Export.Fh) ?usize {
+pub fn heldDeleg(server: *const Nfs4.Server, fh: Export.Fh) ?usize {
     for (&server.delegs, 0..) |entry, i| if (entry) |d| if (d.fh.eql(&fh)) return i;
     return null;
 }
