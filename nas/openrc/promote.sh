@@ -1,6 +1,7 @@
 #!/bin/sh
 # Installs a verified, immutable release. One symlink publishes binary, service
 # and provenance together. The running process and persistent state are untouched.
+# Exit 3: a release with this sequence or a later one is there; nothing was installed.
 set -eu
 root=${BARGE_INSTALL_ROOT:-}
 bin=$root/usr/local/bin
@@ -24,10 +25,10 @@ if [ "$sequence" -le "$previous" ]; then
             sync
         fi
         echo 'Already installed'
-    else
-        echo 'Superseded deployment; not installed'
+        exit 0
     fi
-    exit 0
+    echo "Superseded deployment; not installed (sequence $sequence, the NAS has had $previous)"
+    exit 3
 fi
 printf '%s  %s\n' "$checksum" "$stage/barge" | sha256sum -c -
 [ "$(od -An -tu1 -j4 -N1 "$stage/barge" | tr -d ' ')" = 1 ]

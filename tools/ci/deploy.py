@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Stage and atomically install a tested artifact; never restart the NFS service.
 
+Exits 3, with nothing installed, when the NAS has had this sequence or a later one (promote.sh).
 The deployment runner supplies NAS access via its existing SSH config/agent.
 SecretSpec optionally supplies BARGE_SSH_IDENTITY as a key-file path.
 """
@@ -15,6 +16,7 @@ import subprocess
 import sys
 import time
 
+SUPERSEDED = 3  # promote.sh's exit code
 BACKOFFS = (5, 10, 20, 40, 80)  # 155 s total backoff (> 2 min) across 5 retries.
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 STAGE_FILES = (
@@ -154,8 +156,12 @@ def main():
     ap.add_argument('--sequence', type=int, required=True)
     args = ap.parse_args()
     if args.sequence < 1: ap.error('positive monotonic sequence required')
-    deploy(args.host, args.binary, args.sha, args.sequence,
-           identity=os.environ.get('BARGE_SSH_IDENTITY'))
+    try:
+        deploy(args.host, args.binary, args.sha, args.sequence,
+               identity=os.environ.get('BARGE_SSH_IDENTITY'))
+    except subprocess.CalledProcessError as err:
+        if err.returncode == SUPERSEDED: sys.exit(SUPERSEDED)
+        raise
 
 
 if __name__ == '__main__': main()

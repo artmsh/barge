@@ -100,13 +100,13 @@ class Checks(Scratch):
         self.assertEqual((head[:4], head[4], head[18]), (b'\x7fELF', 1, 40))
 
     def test_workflow(self):
-        """DL-03: a push and a pull request of this repository run every check and a build, and cannot install."""
+        """DL-03: a push and a pull request of this repository run the installer's tests with Linux tools, and cannot install.
+        The other checks are the merge gate's (hooks/), before main moves."""
         text = (REPO / '.forgejo/workflows/ci.yml').read_text()
         self.assertRegex(text, r'(?s)push:\s+branches: \[main\]\s+pull_request:\s+branches: \[main\]')
         self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', text)
         self.assertNotRegex(text, r'deploy\.py|install\.sh|promote\.sh|secrets\.|SSH|\bssh\b')
-        for what in 'zig fmt --check', 'zig build test', 'arm-linux-musleabi':
-            with self.subTest(what): self.assertTrue(what in text or 'tools/ci/check.sh' in text or 'tools/ci/gate.sh' in text, 'CI does not run it')
+        self.assertIn('python3 -m unittest discover -s tools/ci', text)
 
 
 @unittest.skipUnless(shutil.which('lockf'), 'hooks/gate needs lockf (macOS)')
@@ -120,7 +120,10 @@ class MainMoves(Scratch):
         self.git('init', '-qb', 'main', self.repo, cwd=self.tmp)
         shutil.copytree(REPO / 'hooks', self.repo / 'hooks')
         (self.repo / 'hooks/ci.conf').write_text(f"NAME=hook-test\nGATE=true\nCMD='echo $REV >>{self.tmp}/runs; while [ -e {self.hold} ]; do sleep 0.02; done'\n"
-                                                 f"DEPLOY='echo $REV >>{self.tmp}/deployed'\n")
+                                                 f"DEPLOY='PATH={self.tmp}/bin:$PATH tools/ci/install.sh'\n")
+        self.tools(secretspec='while [ "$1" != --sha ]; do shift; done; echo "$2" >>"$T/deployed"')
+        (self.repo / 'tools/ci').mkdir(parents=True)
+        shutil.copy(REPO / 'tools/ci/install.sh', self.repo / 'tools/ci')  # without a deploy.py to run
         self.commit('base')
         self.git('config', 'core.hooksPath', 'hooks')
         self.addCleanup(self.idle)
@@ -184,9 +187,13 @@ class MainMoves(Scratch):
         self.assertEqual(ran, [old, new])
 
     def test_a_commit_main_left_is_not_installed(self):
-        """DL-08: the install runs only while the commit is still main's head."""
-        _, new, _ = self.move_during_a_run()
+        """DL-08: the install runs only while the commit is still main's head, and the hook does not call the other one deployed."""
+        old, new, _ = self.move_during_a_run()
         self.assertEqual(self.lines('deployed'), [new])
+        said = (self.state / 'hook.log').read_text()
+        self.assertEqual(re.findall(r'(\w+): passed and deployed', said)[-1:], [new[:7]])
+        self.assertNotIn(f'{old[:7]}: passed and deployed', said)
+        self.assertEqual((self.state / 'sequence').read_text(), '39\n')  # one install, one sequence
 
 
 class Install(Scratch):
@@ -260,7 +267,8 @@ class Install(Scratch):
             for n in range(1, 20, 2):
                 (root / 'order').write_text('')
                 done = list(pool.map(lambda k: self.promote(root, k), (n, n + 1) if n % 4 == 1 else (n + 1, n)))
-                self.assertEqual([r.returncode for r in done], [0, 0], done)
+                codes = dict(zip((n, n + 1) if n % 4 == 1 else (n + 1, n), (r.returncode for r in done)))
+                self.assertEqual((codes[n + 1], codes[n] in (0, 3)), (0, True), done)  # 3: the later one was first
                 self.assertEqual((self.installed(root), (root / 'usr/local/lib/barge/sequence').read_text()), ({b'%d' % (n + 1)}, f'{n + 1}\n'))
                 turns = [pid for pid, _ in itertools.groupby((root / 'order').read_text().split())]
                 self.assertEqual(len(turns), len(set(turns)), 'the two were at work at the same time')
@@ -336,6 +344,7 @@ esac
         """DL-10: install.sh whose sequence fell behind the NAS's (a manual install, a lost file) installs nothing, and says so."""
         root, repo, state = self.root('nas'), self.tmp / 'repo', self.tmp / 'state'
         self.nas(root)
+        self.tools(git='echo "$REV"')  # main is where the commit is
         self.assertEqual(self.promote(root, 60).returncode, 0)
         shutil.copytree(REPO / 'nas/openrc', repo / 'nas/openrc')
         (repo / 'tools/ci').mkdir(parents=True)
@@ -346,7 +355,12 @@ esac
         r = self.run_in('sh', str(repo / 'tools/ci/install.sh'), REV=f'{7:040x}', LOCAL_CI_STATE=state)
         self.assertEqual(self.installed(root), {b'60'})
         self.assertIn('not installed', r.stdout)
-        self.assertNotEqual(r.returncode, 0, 'the hook reports "passed and deployed"')
+        self.assertNotIn('Traceback', r.stdout)
+        self.assertEqual((r.returncode, (state / 'sequence').exists()), (3, False), 'the hook reports "passed and deployed"')
+        (state / 'sequence').write_text('60\n')  # as install.sh says
+        self.artifact(repo / 'nas/bin/barge', 61)
+        r = self.run_in('sh', str(repo / 'tools/ci/install.sh'), REV=f'{61:040x}', LOCAL_CI_STATE=state)
+        self.assertEqual((r.returncode, (root / 'usr/local/bin/barge').read_bytes(), (state / 'sequence').read_text()), (0, ELF + b'61', '61\n'), r.stdout)
 
 
 class ServiceScripts(Scratch):

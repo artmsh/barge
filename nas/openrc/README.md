@@ -8,19 +8,24 @@ enable or stop any service. The running process keeps its old executable inode.
 Do not schedule unattended activation while #7 (barge#7)
 remains unresolved: macOS restart recovery can livelock even without delegations.
 
-The Forgejo workflow runs the installer integration tests on `laptop-mbp` and
-native Zig regressions/cross-build on the trusted `mac` runner. Prerequisites:
-Zig exactly 0.17.1, Python 3, Git, SSH/SCP, SecretSpec 0.21.1 and network access
-to Forgejo and `nas-root`. Both runners need the normal checkout action runtime;
-the Linux runner needs Nix; nix shell supplies Python, `flock` and
-`sha256sum` so installer integration cannot silently skip. Failed checks block
-build/install; PRs from branches in this repository only run checks/build and archive artifacts.
-Fork PRs are skipped on these credentialed host runners. Pushes to current
-`main` install the tested ARM artifact, with SHA, SHA256, CPU and Zig provenance.
-A superseded main SHA is skipped; a remote lock and persistent sequence high-water
-mark prevent stale runs from replacing newer releases, including after rollback.
+A move of `main` on the Mac runs the merge gate's checks (`tools/ci/check.sh`) and then
+`tools/ci/install.sh`, which installs the tested ARM artifact with its SHA, SHA256, CPU
+and Zig provenance. Prerequisites: Zig exactly 0.17.1, Python 3, Git, SSH/SCP,
+SecretSpec 0.21.1, what the gate needs (QEMU, uv, openspec) and network access to
+`nas-root`. Failed checks block the install. The Forgejo workflow runs the installer
+integration tests with Linux tools on `laptop-mbp`, for pushes and for PRs from branches
+in this repository, where nix shell supplies Python, `flock` and `sha256sum` so that
+they cannot silently skip. It installs nothing.
 
-The runner uses its existing SSH config/agent and verified known_hosts entry for
+A commit `main` has left by then is not installed. A remote lock and a persistent
+sequence high-water mark prevent stale runs from replacing newer releases, including
+after rollback. In both cases `install.sh` exits 3 and `hook.log` has the deploy as
+failed; a commit `main` left is followed by a run of the newer one. When the NAS is
+ahead because of a manual install, write its sequence
+(`/usr/local/lib/barge/sequence`) to `~/.local/state/barge-ci/sequence` and run
+`tools/ci/install.sh` again after a build.
+
+The Mac uses its existing SSH config/agent and verified known_hosts entry for
 `nas-root`; SSH is noninteractive with strict host-key checks. SecretSpec reads
 `secretspec.toml`, profile `default`, provider `env`. Optionally set
 `BARGE_SSH_IDENTITY` to the runner's provisioned identity file path through that
