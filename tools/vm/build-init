@@ -1,0 +1,25 @@
+#!/bin/sh
+# /init of the image-building boot (image.sh): the pinned minirootfs with the netboot modules, one
+# virtio NIC on QEMU's user network. Installs the packages with apk (which checks their signatures)
+# into a fresh root and writes it as an initramfs, with the kernel that matches its modules, as a tar on the raw disk /dev/vda.
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+fail() { echo "build-init: $*"; sync; poweroff -f; }
+for m in virtio_pci virtio_blk virtio_net af_packet; do modprobe $m 2>/dev/null; done
+ip link set lo up; ip link set eth0 up || fail "no network device"
+ip addr add 10.0.2.15/24 dev eth0; ip route add default via 10.0.2.2
+echo 'nameserver 10.0.2.3' >/etc/resolv.conf
+r=/new
+mkdir -p $r/etc/apk $r/proc $r/dev
+cp -a /etc/apk/keys /etc/apk/repositories $r/etc/apk/
+mount -t proc proc $r/proc; mount -t devtmpfs dev $r/dev
+# shellcheck disable=SC2046  # a list of names
+apk add --root $r --initdb --no-cache $(cat /packages) || fail "apk add"
+umount $r/proc $r/dev
+cp /run-init $r/init; chmod 755 $r/init
+mkdir -p /out
+cp $r/boot/vmlinuz-virt /out/vmlinuz; rm -rf "${r:?}"/boot/* $r/usr/share/man $r/usr/lib/python3*/test
+ls $r/lib/modules >/out/kernel; apk --root $r info -v 2>/dev/null | sort >/out/packages
+(cd $r && find . | cpio -o -H newc 2>/dev/null | gzip -1) >/out/initramfs.gz && echo ok >/out/done
+[ -f /out/done ] && tar cf /dev/vda -C /out . || fail "no image"
+sync; poweroff -f

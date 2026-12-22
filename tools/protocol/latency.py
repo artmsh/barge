@@ -6,7 +6,7 @@ Compare record-write counts in the server log after this stateless workload.
 """
 import sys
 import time
-from acceptance import Client, word, hyper
+from acceptance import Client
 
 host, port = sys.argv[1], int(sys.argv[2])
 for run in range(4):

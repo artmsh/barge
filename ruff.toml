@@ -1,0 +1,7 @@
+# What the merge gate (tools/ci/gate.sh) refuses in Python: names that do not exist, unused or shadowed
+# ones, syntax errors. Style is left alone: most of tools/ is a record of finished experiments.
+target-version = "py312"
+line-length = 160
+
+[lint]
+select = ["E9", "F", "PLE", "W605"]

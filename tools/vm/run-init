@@ -1,0 +1,18 @@
+#!/bin/sh
+# /init of the test guest (run.py): scratch filesystems on /ext4 and /btrfs, the host directory on
+# /host, then the command in the "run" share, whose output and exit code go back through it.
+export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin HOME=/root
+mount -t proc proc /proc; mount -t sysfs sys /sys; mount -t devtmpfs dev /dev
+mkdir -p /dev/pts /dev/shm /run /tmp /host /job /ext4 /btrfs
+mount -t devpts devpts /dev/pts; mount -t tmpfs tmpfs /run; mount -t tmpfs tmpfs /tmp; mount -t tmpfs tmpfs /dev/shm
+for m in virtio_pci virtio_blk 9pnet_virtio 9p ext4 btrfs; do modprobe $m; done
+hostname barge-vm; ip link set lo up
+opts=trans=virtio,version=9p2000.L,msize=262144
+mount -t 9p -o $opts,cache=none job /job || { echo "run-init: no job share"; poweroff -f; }
+mount -t 9p -o $opts host /host
+mkfs.ext4 -q -F /dev/vda >/dev/null 2>&1 && mount -t ext4 -o user_xattr,acl /dev/vda /ext4
+mkfs.btrfs -q -f /dev/vdb >/dev/null 2>&1 && mount -t btrfs /dev/vdb /btrfs
+ulimit -c 0
+cd /host && sh /job/cmd >>/job/out 2>&1 </dev/null
+echo $? >/job/rc.tmp; mv /job/rc.tmp /job/rc
+sync; poweroff -f

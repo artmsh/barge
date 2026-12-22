@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Client records across restarts: who may reclaim, RECLAIM_BAD for the rest, and a grace period that ends when the recorded clients have finished."""
 import socket, struct, sys, os, time, subprocess, shutil, signal
-import socket, struct, sys, os, time, subprocess
 
 def word(v): return struct.pack('>I', v)
 def hyper(v): return struct.pack('>Q', v)

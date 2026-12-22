@@ -152,17 +152,13 @@ pub fn stateidWhat(s: *const Server, sid: Stateid, buf: []u8) []const u8 {
     else if (slot < max_opens) if (s.opens[slot]) |o|
         std.fmt.bufPrint(rest, ", now an open of \"{s}\" gen {d} seqid {d} access 0x{x} of clientid {x}", .{ o.fh.label(), o.gen, o.seqid, o.access, o.clientid })
     else
-        std.fmt.bufPrint(rest, ", a free open slot", .{})
-    else if (slot < max_opens + Server.max_delegs) if (s.delegs[slot - max_opens]) |d|
+        std.fmt.bufPrint(rest, ", a free open slot", .{}) else if (slot < max_opens + Server.max_delegs) if (s.delegs[slot - max_opens]) |d|
         std.fmt.bufPrint(rest, ", a delegation on \"{s}\" gen {d} {t}", .{ d.fh.label(), d.gen, d.state })
     else
-        std.fmt.bufPrint(rest, ", a free delegation slot", .{})
-    else if (slot >= Server.lock_base and slot < Server.lock_base + Server.max_locks) if (s.locks[slot - Server.lock_base]) |l|
+        std.fmt.bufPrint(rest, ", a free delegation slot", .{}) else if (slot >= Server.lock_base and slot < Server.lock_base + Server.max_locks) if (s.locks[slot - Server.lock_base]) |l|
         std.fmt.bufPrint(rest, ", a lock state gen {d} seqid {d} under open {d}", .{ l.gen, l.seqid, l.open })
     else
-        std.fmt.bufPrint(rest, ", a free lock slot", .{})
-    else
-        std.fmt.bufPrint(rest, ", out of range", .{});
+        std.fmt.bufPrint(rest, ", a free lock slot", .{}) else std.fmt.bufPrint(rest, ", out of range", .{});
     const n = if (tail) |t| t.len else |_| 0;
     return buf[0 .. head.len + n];
 }

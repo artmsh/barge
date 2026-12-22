@@ -1,0 +1,42 @@
+#!/bin/sh
+# gate REV   exit 0 when the tree of commit REV passed GATE (hooks/ci.conf), which runs now when that
+# tree has no pass yet. hooks/reference-transaction calls it before main moves, hooks/pre-push before
+# a push to a remote's main. By hand on a branch, it makes the later merge instant:
+#   hooks/gate HEAD
+# GATE runs in a clone of its own ($state/gate-src, sharing the repository's objects), so what is
+# checked is the commit and not the working tree. One run at a time (lockf waits, and lets go when the
+# holder dies). State in ~/.local/state/$NAME: gate-passed (trees that passed), gate.log (the last run).
+set -eu
+export PATH=/opt/homebrew/bin:$HOME/.local/bin:$HOME/.nix-profile/bin:/nix/var/nix/profiles/default/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/ci.conf"
+: "${GATE:?ci.conf sets no GATE}"
+state=${LOCAL_CI_STATE:-$HOME/.local/state/$NAME}
+if [ "$1" != --locked ]; then
+  repo=$(git rev-parse --path-format=absolute --git-common-dir)
+  rev=$(git rev-parse --verify "$1^{commit}")
+  mkdir -p "$state"
+  # shellcheck disable=SC2046  # a list of names
+  unset $(git rev-parse --local-env-vars)
+  exec lockf -k "$state/gate.lock" "$here/gate" --locked "$repo" "$rev"
+fi
+repo=$2 rev=$3
+short=$(printf %.7s "$rev")
+tree=$(git --git-dir="$repo" rev-parse "$rev^{tree}")
+if grep -qx "$tree" "$state/gate-passed" 2>/dev/null; then
+  echo "gate: $short passed before"
+  exit 0
+fi
+src=$state/gate-src
+[ -d "$src/.git" ] || git clone -q --shared --no-checkout "$repo" "$src"
+git -C "$src" checkout -q --force --detach "$rev"
+git -C "$src" clean -qfd   # ignored build output stays and is reused
+echo "gate: checking $short with $GATE (log: $state/gate.log)"
+if (cd "$src" && eval "$GATE") >"$state/gate.log" 2>&1; then
+  echo "$tree" >>"$state/gate-passed"
+  echo "gate: $short passed"
+else
+  grep '^FAILED' "$state/gate.log" || tail -20 "$state/gate.log"
+  echo "gate: $short FAILED, see $state/gate.log"
+  exit 1
+fi

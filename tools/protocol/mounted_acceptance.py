@@ -3,7 +3,6 @@
 
 Usage: mounted_acceptance.py MOUNT {supported,unsupported}
 """
-import errno
 import os
 import pathlib
 import subprocess

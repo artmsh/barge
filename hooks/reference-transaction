@@ -1,16 +1,37 @@
 #!/bin/sh
-# local-ci-hook template v1
+# From local-ci-hook template v1, with a merge gate added: the line above no longer names the template
+# exactly, so that skill's `ensure --apply` refuses to replace this file.
+# Before $BRANCH moves (state "prepared") hooks/gate must pass for the new commit, or the move is refused:
+# commit, merge, fast-forward, rebase, reset, pull and update-ref all come through here, and --no-verify
+# does not skip it. Going back to an ancestor is always allowed. After the move ("committed"):
 # Fires on every ref update (commit, merge, rebase, reset, pull, push). When $BRANCH moved, start
 # hooks/ci-main in the background in its own session: the caller's process group is often killed right
 # after a merge, and nohup alone only survives SIGHUP. With STATUS_CONTEXT set, a move of
 # refs/remotes/$REMOTE/$BRANCH (a push or a fetch) starts `ci-main --status`, which posts the local
 # result for that commit to the forge. Config: hooks/ci.conf.
-[ "$1" = committed ] || exit 0
+case $1 in prepared|committed) ;; *) exit 0 ;; esac
 here=$(cd "$(dirname "$0")" && pwd)
 . "$here/ci.conf"
 BRANCH=${BRANCH:-main}
 REMOTE=${REMOTE:-origin}
-run= status=
+if [ "$1" = prepared ]; then
+  while read -r _ new ref; do
+    [ "$ref" = "refs/heads/$BRANCH" ] || continue
+    case $new in
+      ref:*) echo "gate: $BRANCH may not become a symbolic ref" >&2; exit 1 ;;
+      *[!0]*) ;;
+      *) continue ;;   # deleted; made again, it is checked again
+    esac
+    cur=$(git rev-parse -q --verify "refs/heads/$BRANCH" || true)
+    if [ -n "$cur" ] && git merge-base --is-ancestor "$new" "$cur"; then continue; fi
+    "$here/gate" "$new" >&2 && continue
+    echo "gate: $BRANCH stays at ${cur:-nothing}. After a merge, 'git merge --abort' (or, when it was a" >&2
+    echo "gate: fast-forward, 'git reset --merge') puts the working tree back." >&2
+    exit 1
+  done
+  exit 0
+fi
+run='' status=''
 while read -r old new ref; do
   [ "$old" = "$new" ] && continue
   [ "$ref" = "refs/heads/$BRANCH" ] && run=1
