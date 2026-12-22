@@ -115,9 +115,10 @@ Mac, `mount_nfs -o vers=4.1,port=20490,rsize=1048576,namedattr HOST:/ DIR` runs 
 barge writes into the directory it is started from, not into the export: `barge.key`
 (handle MAC key, created on first start; a new key makes every client's handles STALE),
 `barge.clients/` (one record per client, drives the grace period after a restart),
-`barge.deny` (present while a grace period is in force). Start it from the same directory
-every time, so the key and the records survive restarts. On Linux, `kill -USR1` turns the
-per-operation log on and off without a restart.
+`barge.boot` (the number of the last start, so that no restart repeats its write verifier),
+`barge.deny` (present while an open denies reads, or until the grace period after it).
+Start it from the same directory every time, so that these survive restarts. On Linux,
+`kill -USR1` turns the per-operation log on and off without a restart.
 
 ## Configuration
 

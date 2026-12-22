@@ -74,7 +74,7 @@ Activation is a separate, supervised maintenance operation, never a CI step (#7)
 5. Remount the Macs (`vers=4.1,namedattr`).
 
 If activation fails, roll back the installed files. Do not delete or restore
-`barge.key`, `barge.clients/` or `barge.deny` when rolling back executable files.
+`barge.key`, `barge.boot`, `barge.clients/` or `barge.deny` when rolling back executable files.
 For an intentional return to kernel nfsd, stop barge before taking port 2049.
 
 Clients mount paths below the export (or pseudo-root `/` when using an exports file), at NFSv4.1 or 4.2:
