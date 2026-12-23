@@ -283,6 +283,43 @@ test "DEL-20: BADHANDLE frees at once the delegation of a file with no name left
     }
 }
 
+test "DEL-43: a callback that never left whole keeps its sequence id for the next, also when its delegation is gone by then, or it was given up, or another waits behind it" {
+    for ([_]enum { returned, given_up, overtaken }{ .returned, .given_up, .overtaken }) |how| {
+        var fx: Fixture = undefined;
+        try fx.init();
+        defer fx.deinit();
+        const s = fx.server;
+        const i = try fx.delegate("f");
+        fx.callable();
+        s.delegs[i].?.state = .breaking;
+        s.delegs[i].?.since = s.millis();
+        s.sendRecalls(1);
+        const back = &s.clients[0].?.session.?.back;
+        try expect(back.busy and back.seq == 1);
+        back.call_len = 0; // the connection's thread took it, and waits for the client to read
+        back.taken = back.xid;
+        const first = back.xid;
+        switch (how) {
+            .returned => s.freeDeleg(i),
+            .given_up => {
+                back.sent -= (@as(i64, lease) + 1) * 1000;
+                s.sweepDelegs();
+                try expect(!back.busy);
+            },
+            .overtaken => {
+                back.sent -= (@as(i64, lease) + 1) * 1000;
+                s.sweepDelegs();
+                s.delegs[i + 1] = .{ .fh = try fx.handle("g"), .gen = 99, .clientid = 1, .file = try fx.tmp.dir.openFile(io, "g", .{}), .state = .breaking, .since = s.millis() };
+                s.sendRecalls(1);
+                try expect(back.busy and back.seq == 2);
+            },
+        }
+        s.callFailed(&fx.conn, first, error.WriteFailed);
+        try expect(back.conn == null and !back.busy);
+        try expectEqual(0, back.seq);
+    }
+}
+
 test "DEL-04: a recall nobody answers for a lease gives its slot to the next one; its late reply is nobody's" {
     var fx: Fixture = undefined;
     try fx.init();

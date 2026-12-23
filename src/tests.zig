@@ -3647,7 +3647,7 @@ test "a CB_RECALL is left to the connection's thread; its write failure calls lo
     server.sendRecalls(1);
     try std.testing.expect(session.back.busy and session.back.call_len != 0 and conn.calls.isSet());
     try std.testing.expectEqual(6, session.back.seq);
-    server.callFailed(&conn, error.WriteFailed);
+    server.callFailed(&conn, session.back.xid, error.WriteFailed);
     try std.testing.expectEqual(5, session.back.seq);
     try std.testing.expectEqual(@as(?*Connection, null), session.back.conn);
     try std.testing.expect(!session.back.busy);

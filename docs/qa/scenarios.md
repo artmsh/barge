@@ -156,6 +156,7 @@ Update it in the commit that adds the test. A new requirement gets a row; an id 
 | RR-16 | Only deny-read opens wait for grace | first deny-READ OPEN -> `barge.deny` holds LEASE; kept while grace runs; gone a sweep after CLOSE or downgrade; one reclaimed under a longer LEASE -> rewritten to that | wire | yes: wire:test_barge_deny |
 | RR-18 | Restart announced to clients | flag 0x100: recorded Linux and `apple.com` owners, through RECLAIM_COMPLETE's own compound; not an unrecorded owner, nor after grace | wire | yes: wire:test_who_may_reclaim |
 | RR-19 | Reclaim only by recorded clients; Write verifier moves on failure | mount with a file read, one with unstable writes and one locked; kill -9, restart -> no EIO, lock held, md5 right after fsync | kernel | yes: kernel:test_restart |
+| RR-20 | Grace period only when needed; Reclaim only by recorded clients | the only recorded client restarts itself in grace -> CLAIM_PREVIOUS RECLAIM_BAD, its RECLAIM_COMPLETE ends the grace | wire | yes: wire:test_reboot_in_grace |
 
 ## [delegations](../../openspec/specs/delegations/spec.md)
 
@@ -186,6 +187,7 @@ Update it in the commit that adds the test. A new requirement gets a row; an id 
 | DEL-39 | Another client's change recalls first; Hard links share one identity | delegated through one name; B's SETATTR of mode through a second hard link, and through one in a nested export -> DELAY and a recall in both | wire/vm | yes: wire:test_hard_links |
 | DEL-41 | Only real changes recall | COMMIT by anyone -> OK; B without write on the directory: REMOVE, RENAME out and in, LINK -> ACCESS; a file as the directory -> NOTDIR; under a ro rule -> ROFS; A's delegation held throughout | linux-unit | yes: wire:test_refused_changes, "a second holder" |
 | DEL-42 | The holder writes back during its recall | "Holder flushes during the recall"; its lease is let go from the first write | linux-unit | yes: "a second holder" |
+| DEL-43 | Pending recalls resume after BIND_CONN_TO_SESSION | the write of a CB_RECALL fails: with its delegation returned meanwhile, given up after a lease, or a newer recall waiting behind it -> the next callback has the sequence id the client expects | unit | yes: "DEL-43" |
 
 ## [read-path](../../openspec/specs/read-path/spec.md)
 

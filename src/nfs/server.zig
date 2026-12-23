@@ -175,6 +175,9 @@ pub const Backchannel = struct {
     /// socket (sendCalls); empty, it is on its way.
     call: [512]u8 = undefined,
     call_len: u16 = 0,
+    /// The xid of the last one it took: by the time the write fails, that
+    /// callback may have been given up and a newer one be waiting here.
+    taken: u32 = 0,
     /// No callback before this time (millis), 0 for none: the client
     /// answered NFS4ERR_DELAY, or bound this connection a moment ago.
     not_before: i64 = 0,

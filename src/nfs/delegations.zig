@@ -572,7 +572,7 @@ pub fn sendCalls(s: *Server, conn: *Connection) void {
             const sent = Rpc.writeRecord(&conn.writer.interface, record);
             conn.write_mutex.unlock(s.io);
             sent catch |err| {
-                callFailed(s, conn, err);
+                callFailed(s, conn, std.mem.readInt(u32, record[0..4], .big), err);
                 return conn.fail(err);
             };
         }
@@ -589,6 +589,7 @@ fn takeCall(s: *Server, conn: *Connection, buf: *[512]u8) ?[]const u8 {
         const record = buf[0..back.call_len];
         @memcpy(record, back.call[0..record.len]);
         back.call_len = 0;
+        back.taken = back.xid;
         return record;
     }
     return null;
@@ -597,7 +598,7 @@ fn takeCall(s: *Server, conn: *Connection, buf: *[512]u8) ?[]const u8 {
 /// A callback could not be written: the connection is no backchannel any
 /// more. Its recalls wait for the next, or, where the client cannot be
 /// told to bind one, are revoked now (sendRecalls).
-pub fn callFailed(s: *Server, conn: *Connection, err: anyerror) void {
+pub fn callFailed(s: *Server, conn: *Connection, xid: u32, err: anyerror) void {
     s.hold();
     defer s.release();
     for (&s.clients) |*entry| {
@@ -605,6 +606,10 @@ pub fn callFailed(s: *Server, conn: *Connection, err: anyerror) void {
         const session = &(c.session orelse continue);
         if (session.back.conn != conn) continue;
         log("  CB_RECALL to clientid {x} not sent ({t})", .{ c.clientid, err });
+        const back = &session.back;
+        if (back.taken == xid) { // the client cannot have run it: its sequence id is the next one's
+            if (back.busy and back.xid == xid) back.call_len = 1 else back.seq -%= 1;
+        }
         s.loseBackchannel(session);
         s.sendRecalls(c.clientid);
     }

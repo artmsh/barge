@@ -433,6 +433,21 @@ class Restart(unittest.TestCase):
             b.reclaim_complete()
             self.assertEqual(lock(), Status.OK)
 
+    def test_reboot_in_grace(self):
+        """RR-20: a recorded client that itself restarts in grace has nothing to reclaim, and its RECLAIM_COMPLETE ends the grace."""
+        with Server() as srv:
+            put(srv, 'f')
+            a = srv.client('a')
+            a.close(a.open('f'))
+            fh = a.walk('f')
+            srv.restart()
+            a.reconnect().mount(complete=False)
+            a = srv.client('a', mount=False).mount(complete=False)
+            self.assertEqual(a.at(fh, OPEN(claim=CLAIM_PREVIOUS)).status, Status.RECLAIM_BAD)
+            a.reclaim_complete()
+            f = a.open('f')
+            a.at(f.fh, LOCK(READ_LT, 0, 1, f.stateid, owner='l')).ok()
+
     def test_who_may_reclaim(self):
         """RR-08, RR-18: CLAIM_PREVIOUS and CLAIM_DELEGATE_PREV, and flag 0x100, in grace and after it."""
         with Server() as srv:
