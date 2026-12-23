@@ -387,14 +387,15 @@ class FileAttributes(Case):
                 (srv.export / 'one').write_bytes(b'1')
                 with open(srv.export / 'sparse', 'wb') as f: f.truncate(1 << 30); f.write(b'x' * 8192)
                 c = srv.client()
-                for _ in range(20):  # until the filesystem's own writeback does not fall between the two answers
-                    os.sync()
+                def space():
                     v = os.statvfs(srv.export)
-                    got = c.getattr(c.root, 'files_avail', 'files_free', 'files_total', 'space_avail', 'space_free', 'space_total')
-                    want = dict(files_avail=v.f_ffree, files_free=v.f_ffree, files_total=v.f_files, space_avail=v.f_bavail * v.f_frsize,
+                    return dict(files_avail=v.f_ffree, files_free=v.f_ffree, files_total=v.f_files, space_avail=v.f_bavail * v.f_frsize,
                                 space_free=v.f_bfree * v.f_frsize, space_total=v.f_blocks * v.f_frsize)
-                    if got == want: break
-                self.assertEqual(got, want)
+                for _ in range(20):  # the other tests write to this filesystem too: barge's answer lies between the numbers before and after it
+                    os.sync()
+                    before, got, after = space(), c.getattr(c.root, *space()), space()
+                    if all(min(before[k], after[k]) <= got[k] <= max(before[k], after[k]) for k in before): break
+                else: self.fail(f'{got} is not between {before} and {after}')
                 if fs == '/ext4': self.assertLess(got['space_avail'], got['space_free'])
                 used = {p.name: p.stat().st_blocks * 512 for p in srv.export.iterdir()}
                 self.assertEqual({n: c.getattr(c.walk(n), 'space_used')['space_used'] for n in used}, used)
