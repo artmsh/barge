@@ -117,9 +117,10 @@ barge writes into the directory it is started from, not into the export: `barge.
 `barge.numbers` (with an exports table, the number each path has in handles, so the table can
 be reordered; remove it only together with `barge.key`),
 `barge.clients/` (one record per client, drives the grace period after a restart),
-`barge.deny` (present while a grace period is in force). Start it from the same directory
-every time, so they survive restarts. On Linux, `kill -USR1` turns the
-per-operation log on and off without a restart.
+`barge.boot` (the number of the last start, so that no restart repeats its write verifier),
+`barge.deny` (present while an open denies reads, or until the grace period after it).
+Start it from the same directory every time, so that these survive restarts. On Linux,
+`kill -USR1` turns the per-operation log on and off without a restart.
 
 ## Configuration
 

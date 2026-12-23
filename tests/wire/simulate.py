@@ -22,23 +22,10 @@ from nfs4 import (ALLOCATE, ANON, BYPASS, CLAIM_PREVIOUS, CLONE, CLOSE, COMMIT, 
 linux = sys.platform == 'linux'
 AVOID = {
     'special-target': 'COPY, CLONE, ALLOCATE and DEALLOCATE refuse the special stateids for the file they write',
-    'truncate-denied': 'an OPEN that truncates empties the file before SHARE_DENIED',
     'copy-past-end': 'COPY of a range past the end of the source is OK and short, not INVAL',
-    'lockt-type': 'LOCKT of a directory or symlink is OK',
     'read-nothing': 'READ of 0 bytes before the end of a file sends the rest of it after the reply (Darwin sendfile)',
-    'same-second': 'a restart within one second of the last start repeats its write verifier, client ids and stateids',
     'copy-seqid': 'COPY takes any seqid in its stateids',
-    'free-seqid': 'FREE_STATEID takes an old seqid',
-    'reboot-in-grace': 'grace runs on after a recorded client came back, rebooted and sent RECLAIM_COMPLETE',
-    'unconfirmed-reboot': 'EXCHANGE_ID with a new verifier drops the state of the owner before any CREATE_SESSION confirms it',
     'tick': 'change is the ctime, which stands still for a clock tick on ext4 and btrfs: a second change within it does not show',
-    'deny-delegated': 'OPEN with deny READ beside another client\'s delegation is SHARE_DENIED and recalls nothing',
-    'open-delegated': 'OPEN for writing beside another client\'s delegation is granted and recalls nothing',
-    'deleg-seqid': 'any seqid is taken in a delegation stateid',
-    'rename-recalls': 'RENAME of a missing name recalls the delegation of the file it would have replaced',
-    'recall-session': 'a recall that waits for a back channel is not sent on the one of a new session',
-    'badhandle-all': 'BADHANDLE to one CB_RECALL frees every recalled delegation the client has on a removed file',
-    'lock-owner-opens': 'one lock-owner under two opens of a file gets one stateid for both',
 }
 OK, S, END = Status.OK, Status, 2**64
 PROFILES = dict(state=dict(lease=30), data=dict(lease=30), recovery=dict(lease=2))
@@ -79,7 +66,7 @@ def overlap(a, b): return a[0] < b[1] and b[0] < a[1]
 def carve(ranges, a, b):
     """The ranges without [a, b)."""
     return [r for s, e, t in ranges for r in ((s, min(e, a), t), (max(s, b), e, t)) if r[0] < r[1]]
-def span(offset, length): return offset, END if length == TO_EOF or offset + length >= TO_EOF else offset + length
+def span(offset, length): return offset, END if length == TO_EOF else offset + length
 def invalid(offset, length): return not length or length != TO_EOF and offset + length > TO_EOF
 
 
@@ -282,8 +269,6 @@ class Sim:
                 d.called, c.mute = True, c.mute or cb.answer.drop  # one slot: after a call without an answer, no other
                 if cb.answer.sequence == 0 and not cb.answer.drop:
                     d.rejected = d.rejected or cb.answer.recall != 0
-                    if cb.answer.recall == S.BADHANDLE and 'badhandle-all' in self.avoid:
-                        for x in self.alive('deleg'): x.rejected = x.rejected or x.c is c
     def granted(self, id, c, node, given, access, want, reclaim=False):
         if given is None: return
         writers = [o for o in self.alive('open', node) if o.access & 2]
@@ -364,17 +349,16 @@ class Sim:
             wait, maybe = self.busy(c, node)
             if cut: must |= wait
             may |= maybe | (wait if access & 2 or deny & 1 else set())
-            if deny & 1 and 'deny-delegated' in self.avoid and any(x.c is not c for x in self.alive('deleg', node)): may.add(S.SHARE_DENIED)
         ok = self.expect(r, must, may)
         self.yield_to(against, ok)
         if node and deny & 1: self.yield_to([x for x in self.alive('deleg', node) if x.c is not c], False)
         if node and (cut or access & 2 or deny & 1):
             self.changing(c, r, node)
             if ok:
+                if self.busy(c, node)[0]: raise Gap('OPEN against a delegation', self.path(node))  # not of a client let go of above
                 for x in self.alive('deleg', node):
                     if x.c is not c: x.maybe = True
                     elif access & 2 and x.due: x.loose = True
-                if not wait <= {r.status} and 'open-delegated' not in self.avoid: raise Gap('OPEN against a delegation', self.path(node))
         if not ok: return
         out = r.get(Op.OPEN)
         if not out.rflags & 4: raise Gap('OPEN without LOCKTYPE_POSIX')
@@ -735,7 +719,7 @@ class Sim:
             c.nfs.create_session(flags=2 if back else 0)
         except NfsError as e: raise Gap(f'a new session got {e.status.name}') from None
         c.back, c.asked, c.last = back, back, None
-        c.mute = 'recall-session' in self.avoid and any(d.c is c and not d.called and (d.due or d.maybe) for d in self.alive('deleg'))
+        c.mute = False
         if c.nfs.compound([DESTROY_SESSION(old)]).status != S.BADSESSION: raise Gap('a destroyed session was found again')
     def op_reboot(self, i):
         """The client comes back with a new verifier: what it held is gone."""
@@ -780,7 +764,6 @@ class Sim:
         if not deny and any(o.deny & 1 for o in self.alive('open')): raise Gap('a deny-READ open without barge.deny')
         self.old_verifiers |= {self.verifier} - {None}
         self.srv.kill()
-        while 'same-second' in self.avoid and int(time.time()) == int(self.started): time.sleep(0.01)
         start = time.monotonic()
         self.srv.start()
         self.started = time.time()
@@ -1018,8 +1001,7 @@ class Menu:
         ids = [s.id for s in self.sim.states.values() if s.kind in kinds and (s.alive or self.often(dead))]
         return self.one(ids[-30:])
     def by(self, id): return self.who() if self.often(0.06) else self.sim.states[id].c.i
-    def how(self, id=0):
-        if id < 0 and 'deleg-seqid' in self.sim.avoid: return 'now'
+    def how(self):
         return self.rng.choices(['now', 'zero', 'old', 'future'], [16, 2, 1, 1])[0]
     def dir(self):
         s = self.sim
@@ -1039,39 +1021,35 @@ class Menu:
         s, node = self.sim, self.sim.nodes[n]
         good = [x for x in s.states.values() if x.alive and x.node is node and (x.kind == 'deleg' and want == 1 or x.kind != 'deleg' and (x.open or x).access & want)
                 and (c is None or x.c.i == c)]
-        if good and self.often(0.75): x = self.one(good); return x.c.i, (self.how(x.id), x.id)
+        if good and self.often(0.75): x = self.one(good); return x.c.i, (self.how(), x.id)
         if self.often(0.7): return self.who() if c is None else c, self.one(['anon', 'bypass'])
         if (id := self.known('open', 'lock', 'deleg', dead=0.5)) is None: return None, None
-        return self.by(id) if c is None else c, (self.how(id), id)
+        return self.by(id) if c is None else c, (self.how(), id)
 
     def open(self):
-        s, (d, name) = self.sim, self.place()
+        d, name = self.place()
         how = self.one([None, None, None, UNCHECKED, UNCHECKED, GUARDED, EXCLUSIVE4_1])
         access, deny = self.one([1, 1, 2, 3, 3]), self.one([0, 0, 0, 0, 1, 2, 3])
         empty = how == UNCHECKED and access & 2 > 0 and self.often(0.5)
-        if empty and 'truncate-denied' in s.avoid and (node := s.nodes[d].kids.get(name)):
-            empty = not any(o.access & deny or o.deny & access for o in s.alive('open', node))
         return 'open', next(self.ids), self.who(), self.one(['p', 'p', 'q']), (d, name), access, deny, how, empty, self.one([0, 0, 0, 0x100, 0x400])
     def reopen(self):
         return ('open', next(self.ids), self.who(), self.one(['p', 'p', 'q']), self.file(), self.one([1, 1, 2, 3]), self.one([0, 0, 0, 1, 2, 3])) if self.file() is not None else None
     def close(self): return (id := self.known('open')) and ('close', self.by(id), id, self.how())
     def downgrade(self): return (id := self.known('open')) and ('downgrade', self.by(id), id, self.how(), self.one([1, 1, 2, 3]), self.one([0, 0, 0, 1, 2, 3]))
-    def range(self): return self.one([0, 1, 5, 10, 20, 50, 2**63 - 1, 2**64 - 2]), self.one([0, 1, 5, 5, 10, 10, 20, 2**63, TO_EOF, TO_EOF, TO_EOF - 1])
+    def range(self): return self.one([0, 1, 5, 10, 20, 50, 2**63 - 1, 2**64 - 2, 2**64 - 1]), self.one([0, 1, 5, 5, 10, 10, 20, 2**63, TO_EOF, TO_EOF, TO_EOF - 1])
     def lock(self):
         if not (id := self.known('open', dead=0.05)): return None
-        owner = self.one('xyz') + (self.sim.states[id].owner if 'lock-owner-opens' in self.sim.avoid else '')
-        return ('lock', next(self.ids), self.by(id), id, owner, self.one([1, 2, 2, 3, 4]), *self.range(), self.often(0.2))
+        return ('lock', next(self.ids), self.by(id), id, self.one('xyz'), self.one([1, 2, 2, 3, 4]), *self.range(), self.often(0.2))
     def lockt(self):
-        if (n := self.file()) is None or self.sim.nodes[n].kind != 'f' and 'lockt-type' in self.sim.avoid: return None
-        return ('lockt', self.who(), n, self.one(['x', 'xp', 'yp', 'xq']), self.one([1, 2, 3, 4]), *self.range())
+        if (n := self.file()) is None: return None
+        return ('lockt', self.who(), n, self.one('xyz'), self.one([1, 2, 3, 4]), *self.range())
     def locku(self): return (id := self.known('lock')) and ('locku', self.by(id), id, self.how(), *(self.range() if self.often(0.5) else (0, TO_EOF)))
     def free(self):
         if (id := self.known('open', 'lock', 'deleg')) is None: return None
-        how = self.how(id)
-        return 'free', self.by(id), id, 'now' if how == 'old' and 'free-seqid' in self.sim.avoid else how
+        return 'free', self.by(id), id, self.how()
     def test(self):
         ids = [self.known('open', 'lock', 'deleg', dead=0.3) for _ in range(3)]
-        return None if None in ids else ('test', self.by(ids[0]), tuple((self.how(id), id) for id in ids))
+        return None if None in ids else ('test', self.by(ids[0]), tuple((self.how(), id) for id in ids))
     def io(self, want):
         if (n := self.file()) is None: return None, None, None
         i, spec = self.spec(n, want)
@@ -1094,8 +1072,7 @@ class Menu:
     def make(self): return 'make', next(self.ids), self.who(), *self.place(), self.one([None, None, 'a', 'nowhere'])
     def remove(self): return 'remove', self.who(), *self.place()
     def rename(self):
-        s, (d, name), (d2, name2) = self.sim, self.place(), self.place()
-        if 'rename-recalls' in s.avoid and name not in s.nodes[d].kids and name2 in s.nodes[d2].kids: name2 = 'nowhere'
+        (d, name), (d2, name2) = self.place(), self.place()
         return 'rename', self.who(), d, name, d2, name2
     def link(self): return (n := self.file()) is not None and ('link', self.who(), n, *self.place()) or None
     def nas(self):
@@ -1149,11 +1126,8 @@ class Menu:
     def resend(self): return 'resend', self.who(), self.often(0.4)
     def drop(self): return 'drop', self.who(), self.often(0.6)
     def session(self): return 'session', self.who(), self.often(0.8), self.often(0.5)
-    def reboot(self):
-        s, i = self.sim, self.who()
-        if 'reboot-in-grace' in s.avoid and s.grace and s.party(i) in s.grace.waiting and s.party(i).mounted: return None
-        return 'reboot', i
-    def stranger(self): return None if 'unconfirmed-reboot' in self.sim.avoid else ('stranger', self.who())
+    def reboot(self): return 'reboot', self.who()
+    def stranger(self): return 'stranger', self.who()
     def nap(self): return 'nap', tuple(c.i for c in self.sim.parties if self.often(0.5))
     def restart(self): return ('restart',)
     def recover(self): return (i := self.one([c.i for c in self.sim.parties if not c.mounted])) is not None and ('recover', i, self.one([0, 0.5, 1, 1, 1]), self.often(0.8)) or None

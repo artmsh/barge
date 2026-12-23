@@ -14,6 +14,7 @@ const ChannelAttrs = protocol.ChannelAttrs;
 
 limits: Limits = .{},
 state_dir: Io.Dir = .cwd(),
+/// This start's number, larger than any before it (recovery.nextBoot).
 boot: u64,
 io: Io,
 exports: Exports,
@@ -54,9 +55,10 @@ mutex: Io.Mutex = .init,
 grace_end: i64 = 0,
 /// barge.deny was there at the start: the last instance may have held
 /// an open that denied reads, and every new open waits out the grace
-/// period. Whether barge.deny is there now.
+/// period. Whether barge.deny is there now, and the lease it holds.
 deny_grace: bool = false,
 deny_recorded: bool = false,
+deny_lease: u32 = 0,
 /// §8.4.3's records: how many clients the last instance recorded,
 /// and how many of them have sent RECLAIM_COMPLETE since this start.
 /// When the second count reaches the first, the grace period is over.
@@ -84,6 +86,10 @@ pub const Client = struct {
     /// The last instance recorded this owner, so it may reclaim what
     /// it held from it.
     recorded: bool = false,
+    /// The grace period waits for this owner's RECLAIM_COMPLETE: as
+    /// `recorded`, but it outlives a reboot of the client, which leaves
+    /// it nothing to reclaim.
+    awaited: bool = false,
     /// Durable record covering this instance's grants, distinct from previous-boot eligibility.
     persisted: bool = false,
     /// The CREATE_SESSION reply cache of §18.36.4, one slot, as the bytes
@@ -105,11 +111,22 @@ pub const Client = struct {
     /// nfs41_sequence_get turns unexpected flags into NFSERR_SEQSTATUSERR
     /// and a full state recovery.
     seq_flags: bool = true,
+    /// EXCHANGE_ID came with another verifier and no CREATE_SESSION has
+    /// confirmed it (§18.35.4 case 5). Kept in the owner's own record, so
+    /// that whoever sends such requests fills no table.
+    reboot: ?Reboot = null,
+
+    /// Whether a CREATE_SESSION confirmed the client id (§18.35.4).
+    pub fn confirmed(c: *const Client) bool {
+        return c.create_reply_len > 0;
+    }
 
     pub fn ownedBy(c: *const Client, owner: []const u8) bool {
         return std.mem.eql(u8, c.owner[0..c.owner_len], owner);
     }
 };
+/// A client id given out and not confirmed: what its record becomes when it is.
+pub const Reboot = struct { verifier: [8]u8, clientid: u64, since: i64, seq_flags: bool };
 pub const max_clients = 64;
 pub const max_records = max_clients;
 /// op + status + sessionid + sequenceid + flags + two channel attribute blocks of up to eight words
@@ -150,6 +167,14 @@ pub const Backchannel = struct {
     /// on the next one with the same sequence id.
     pending: ?usize = null,
     pending_gen: u32 = 0,
+    /// That callback's xid, which its reply carries, and when it was put
+    /// here (millis): the client has a lease to answer it.
+    xid: u32 = 0,
+    sent: i64 = 0,
+    /// The callback itself until the connection's thread takes it to the
+    /// socket (sendCalls); empty, it is on its way.
+    call: [512]u8 = undefined,
+    call_len: u16 = 0,
     /// No callback before this time (millis), 0 for none: the client
     /// answered NFS4ERR_DELAY, or bound this connection a moment ago.
     not_before: i64 = 0,
@@ -299,12 +324,13 @@ pub const LockState = struct {
 pub const max_locks = 256;
 pub const lock_base = max_opens + max_delegs;
 
-/// One locked byte range [start, end) of a lock state; an end of all
-/// ones runs to the end of the file, whatever its size.
+/// One locked byte range of a lock state, from `start` to `last`, both
+/// included, so that a lock on the last byte there can be is not empty;
+/// a `last` of all ones runs to the end of the file, whatever its size.
 pub const Range = struct {
     state: u16,
     start: u64,
-    end: u64,
+    last: u64,
     write: bool,
 };
 pub const max_ranges = 1024;
@@ -352,6 +378,7 @@ const clients_ops = @import("clients.zig");
 pub const findOwner = clients_ops.findOwner;
 pub const findClient = clients_ops.findClient;
 pub const findSession = clients_ops.findSession;
+pub const findReboot = clients_ops.findReboot;
 pub const now = clients_ops.now;
 pub const inGrace = clients_ops.inGrace;
 pub const dropOpens = clients_ops.dropOpens;
@@ -425,6 +452,9 @@ pub const millis = delegations_ops.millis;
 pub const leaseBroken = delegations_ops.leaseBroken;
 pub const fileChanged = delegations_ops.fileChanged;
 pub const callRecall = delegations_ops.callRecall;
+pub const sendCalls = delegations_ops.sendCalls;
+pub const callFailed = delegations_ops.callFailed;
+pub const recallOthers = delegations_ops.recallOthers;
 pub const sendRecalls = delegations_ops.sendRecalls;
 pub const callbackReply = delegations_ops.callbackReply;
 pub const releaseNameless = delegations_ops.releaseNameless;

@@ -425,7 +425,8 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             }
             client.reclaimed = true;
             log("  RECLAIM_COMPLETE from clientid {x}: its reclaims are over", .{seq.clientid});
-            if (client.recorded and s.inGrace()) {
+            if (client.awaited and s.inGrace()) {
+                client.awaited = false;
                 s.completed += 1;
                 if (s.completed >= s.reclaimers) {
                     log("  all {d} of the last instance's clients have finished reclaiming: the grace period ends {d} s early", .{ s.reclaimers, s.grace_end - s.now() });
@@ -440,6 +441,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             for (&s.clients) |*entry| {
                 if (entry.*) |*c| if (c.session) |*session| if (std.mem.eql(u8, &session.id, sid)) {
                     log("  DESTROY_SESSION {x} of clientid {x}", .{ sid[0..4], c.clientid });
+                    s.loseBackchannel(session); // a recall out on it waits for the next
                     c.session = null;
                     return result(w, op, .ok);
                 };
@@ -479,10 +481,15 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
                     return result(w, op, .ok);
                 };
             }
+            if (s.findReboot(id)) |c| {
+                log("  DESTROY_CLIENTID {x}, never confirmed", .{id});
+                c.reboot = null;
+                return result(w, op, .ok);
+            }
             log("  DESTROY_CLIENTID {x}, unknown -> stale_clientid", .{id});
             return result(w, op, .stale_clientid);
         },
-        _ => {
+        .illegal, _ => {
             log("  op {d} is not an NFSv4.1 operation -> op_illegal", .{@backingInt(op)});
             return result(w, .illegal, .op_illegal);
         },

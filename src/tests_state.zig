@@ -5,6 +5,7 @@ const Xdr = @import("xdr.zig");
 const Nfs4 = @import("nfs/protocol.zig");
 const Export = @import("export.zig");
 const Exports = @import("exports.zig");
+const recovery = @import("nfs/recovery.zig");
 const Connection = @import("transport.zig").Connection;
 const t = @import("tests.zig");
 const linux = std.os.linux;
@@ -164,7 +165,7 @@ test "CS-14: a full table takes the longest idle client that holds a slot in it,
         for ([_]u64{ 2, 3, 4 }, 0..) |id, k| {
             if (n > 0 or id != 2) _ = s.allocOpen(.{}, 1, 0, id, "z").?;
             if (n > 1 or (n == 1 and id != 2)) s.locks[k] = .{ .fh = .{}, .gen = 1, .clientid = id, .owner = undefined, .owner_len = 0, .open = 0, .seqid = 1 };
-            if (n == 2 and id != 2) s.ranges[k] = .{ .state = @intCast(k), .start = 0, .end = 1, .write = false };
+            if (n == 2 and id != 2) s.ranges[k] = .{ .state = @intCast(k), .start = 0, .last = 0, .write = false };
         }
         try expect(s.releaseIdlest(table, 1, "test"));
         try expect(s.clients[3] == null and s.clients[2] != null and s.clients[1] != null);
@@ -275,10 +276,56 @@ test "DEL-20: BADHANDLE frees at once the delegation of a file with no name left
         if (case.unlinked) try fx.tmp.dir.deleteFile(io, "f");
         s.delegs[i].?.state = .recalled;
         s.delegs[i].?.since = s.millis();
-        s.clients[0].?.session.?.back = .{ .conn = &fx.conn, .program = 0x40000000, .seq = 1, .busy = true, .pending = i, .pending_gen = s.delegs[i].?.gen };
+        s.clients[0].?.session.?.back = .{ .conn = &fx.conn, .program = 0x40000000, .seq = 1, .busy = true, .xid = 0x62000001, .pending = i, .pending_gen = s.delegs[i].?.gen };
         var buf: [128]u8 = undefined;
         s.callbackReply(&fx.conn, try t.callbackReplyRecord(&buf, case.status, .ok));
         try expectEqual(case.freed, s.delegs[i] == null);
+    }
+}
+
+test "DEL-04: a recall nobody answers for a lease gives its slot to the next one; its late reply is nobody's" {
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const s = fx.server;
+    s.clients[0].?.session.?.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
+    const i = try fx.delegate("f");
+    fx.callable();
+    s.delegs[i].?.state = .breaking;
+    s.delegs[i].?.since = s.millis();
+    s.sendRecalls(1);
+    const back = &s.clients[0].?.session.?.back;
+    try expect(back.busy and back.seq == 1);
+    back.call_len = 0; // the connection's thread took it
+    const first = back.xid;
+    s.sweepDelegs();
+    try expect(back.busy); // the client has a lease to answer
+    back.sent -= (@as(i64, lease) + 1) * 1000;
+    s.sweepDelegs();
+    try expect(!back.busy);
+
+    const g = try fx.handle("g");
+    const j = i + 1;
+    s.delegs[j] = .{ .fh = g, .gen = 99, .clientid = 1, .file = try fx.tmp.dir.openFile(io, "g", .{}), .state = .breaking, .since = s.millis() };
+    s.sendRecalls(1);
+    try expect(back.busy and back.seq == 2);
+    var buf: [128]u8 = undefined;
+    const late = try t.callbackReplyRecord(&buf, .badhandle, .ok);
+    std.mem.writeInt(u32, buf[0..4], first, .big);
+    s.callbackReply(&fx.conn, late);
+    try expect(back.busy and back.pending == j);
+}
+
+test "RR-12: the boot number is the clock's seconds, or one more than the last where the clock is not past it" {
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+    for ([_][2]u32{ .{ 100, 100 }, .{ 100, 101 }, .{ 101, 102 }, .{ 40, 103 }, .{ 104, 104 }, .{ 2_000_000_000, 2_000_000_000 }, .{ 5, 2_000_000_001 } }) |case|
+        try expectEqual(case[1], try recovery.nextBoot(io, tmp.dir, case[0]));
+    // a power cut left it empty, or half written: as if there were none
+    for ([_][]const u8{ "", "garbage", "99999999999\n" }) |text| {
+        try tmp.dir.writeFile(io, .{ .sub_path = "barge.boot", .data = text });
+        try expectEqual(77, try recovery.nextBoot(io, tmp.dir, 77));
+        try expectEqual(78, try recovery.nextBoot(io, tmp.dir, 77));
     }
 }
 
@@ -298,6 +345,7 @@ test "DEL-27: DELAY after DELAY waits 100 ms to 2 s; only a CB_SEQUENCE that did
             b.conn = &f.conn;
             b.program = 0x40000000;
             b.busy = true;
+            b.xid = 0x62000001;
             b.seq = 9;
             b.pending = k;
             b.pending_gen = f.server.delegs[k].?.gen;

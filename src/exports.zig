@@ -967,6 +967,20 @@ pub fn byHandle(exports: *const Exports, fh: Export.Fh) ?*const Export {
     return &exports.entries[exports.slotOf(fh.exportIndex()) orelse return null].exp;
 }
 
+/// Whether two handles name one file, or one named attribute of it, also
+/// through two exports of its filesystem: a hard link in a nested export
+/// has the same kernel handle under another export index.
+pub fn sameFile(exports: *const Exports, a: *const Export.Fh, b: *const Export.Fh) bool {
+    if (a.eql(b)) return true;
+    if (a.len != b.len or a.named() != b.named() or a.isPseudo() or b.isPseudo()) return false;
+    const at: usize = if (a.named() == .plain) 1 else 3; // where the export index is
+    const end = a.len -| Export.Fh.tag_len;
+    if (end <= at or !std.mem.eql(u8, a.buf[0..at], b.buf[0..at]) or !std.mem.eql(u8, a.buf[at + 1 .. end], b.buf[at + 1 .. end])) return false;
+    const one = exports.byHandle(a.*) orelse return false;
+    const other = exports.byHandle(b.*) orelse return false;
+    return one.root_dev == other.root_dev;
+}
+
 /// Resolve the export (or pseudo-node) and check whether `peer` is allowed access.
 pub fn viewFor(exports: *const Exports, fh: Export.Fh, peer: ?Io.net.IpAddress) error{ Stale, Access }!View {
     if (fh.isPseudo()) {
