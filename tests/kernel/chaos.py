@@ -209,14 +209,15 @@ def work(files, stop, say):
     say(operations=n, replays=files.replays, slowest=slowest)
 
 
-def count(path, stop, say):
+def count(path, calm, stop, say):
     """Adds one under a lock again and again. A lock lost because the client was away for longer than a lease, by a cut or by
-    its own growing pause between two connections, fails that one with EIO."""
+    its own growing pause between two connections, fails that one with EIO. Asks for the lock only when calm: see Chaos.fault."""
     sure = lost = 0
     while not stop.is_set():
         fd = os.open(path, os.O_RDWR)
         try:
             while True:  # F_SETLKW waits up to 30 s between its tries, as barge has no CB_NOTIFY_LOCK
+                calm.wait()
                 try: fcntl.lockf(fd, fcntl.LOCK_EX | fcntl.LOCK_NB); break
                 except BlockingIOError: time.sleep(0.01)
             n = int(os.pread(fd, 20, 0) or b'0')
@@ -297,20 +298,26 @@ class Chaos:
         p = fork.Process(target=run, name=name, daemon=True)
         p.start()
         return p
-    def fault(self, how, srv, proxies, rng):
+    def fault(self, how, srv, proxies, mounts, rng):
+        """barge forgets a client that has been away for a lease once another wants a lock it holds, as nfsd does. The replies it
+        would repeat go with it, and Linux drops what was written under the lock. So nobody asks for the lock that the two mounts
+        share before a client whose connection broke is back; then it must have lost nothing."""
         if how in ('kill', 'down'):
             srv.kill()
             self.kills.value += 1  # before anything is sent again
             if how == 'down': time.sleep(rng.uniform(.2, 1))
             srv.start()
         elif how == 'pause': srv.pause(); time.sleep(rng.uniform(.1, 1)); srv.resume()
-        elif how == 'reset': rng.choice(proxies).reset()
         else:
-            p = rng.choice(proxies)
-            p.open.clear()
-            time.sleep(self.lease + rng.uniform(.2, 1))
-            if rng.random() < .5: p.reset()
+            self.calm.clear()
+            p, m = rng.choice(list(zip(proxies, mounts)))
+            if how == 'cut':
+                p.open.clear()
+                time.sleep(self.lease + rng.uniform(.2, 1))
+            if how == 'reset' or rng.random() < .5: p.reset()
             p.open.set()
+            subprocess.run(['stat', '-f', m], stdout=subprocess.DEVNULL, timeout=60)  # always asks the server
+            self.calm.set()
     def join(self, processes, seconds):
         """Wait for all to end; whoever does not is hung."""
         end = time.monotonic() + seconds
@@ -324,6 +331,8 @@ class Chaos:
     def run(self):
         rng, mounts, proxies = random.Random(self.seed), [], []
         self.kills, self.go, self.stop, self.dir = fork.Value('i', 0), fork.Event(), fork.Event(), Path(tempfile.mkdtemp(prefix='chaos-'))
+        self.calm = fork.Event()
+        self.calm.set()
         subprocess.run(['dmesg', '-C'])
         oracle, done = self.dir / 'oracle', {}
         with Server(lease=self.lease, verbose=int(bool(self.keep))) as srv:
@@ -339,7 +348,7 @@ class Chaos:
                         (oracle / mine).mkdir(parents=True)
                         processes.append(self.spawn(f'files {mine}', work, Files(str(m / mine), str(oracle / mine), random.Random(f'{self.seed}/{mine}'), self.kills)))
                     (srv.export / 'nas' / options[5:]).mkdir()
-                    processes += [self.spawn(f'count {options[5:]}', count, m / 'number'),
+                    processes += [self.spawn(f'count {options[5:]}', count, m / 'number', self.calm),
                                   self.spawn(f'watch {options[5:]}', watch, m / 'nas' / options[5:], srv.export / 'nas' / options[5:], random.Random(f'{self.seed}/{options}'))]
                 for options in 'vers=4.2', 'vers=4.1':  # only now: a process forked later would hold the proxy's connections open
                     proxies.append(Proxy(srv.port))
@@ -353,7 +362,7 @@ class Chaos:
                     done[how] = done.get(how, 0) + 1
                     self.log(how)
                     if srv.proc.poll() is not None: self.gaps.append(f'barge died: {srv.log[-1500:]}'); break
-                    self.fault(how, srv, proxies, rng)
+                    self.fault(how, srv, proxies, mounts, rng)
                 self.stop.set()
                 self.join(processes, 30)
                 for p in processes:
@@ -365,6 +374,7 @@ class Chaos:
             finally:
                 self.stop.set()
                 self.go.set()
+                self.calm.set()
                 for p in proxies: p.open.set()
                 for m in mounts:
                     if subprocess.run(['umount', m], capture_output=True, timeout=30).returncode: subprocess.run(['umount', '-fl', m], capture_output=True)
