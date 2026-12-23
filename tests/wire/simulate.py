@@ -1028,7 +1028,7 @@ class Menu:
         return self.by(id) if c is None else c, (self.how(), id)
 
     def open(self):
-        s, (d, name) = self.sim, self.place()
+        d, name = self.place()
         how = self.one([None, None, None, UNCHECKED, UNCHECKED, GUARDED, EXCLUSIVE4_1])
         access, deny = self.one([1, 1, 2, 3, 3]), self.one([0, 0, 0, 0, 1, 2, 3])
         empty = how == UNCHECKED and access & 2 > 0 and self.often(0.5)
