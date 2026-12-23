@@ -81,8 +81,7 @@ pub const Pool = struct {
     }
 
     pub fn init(server: *const Nfs4.Server, count: u32) !*Pool {
-        // 16 spare bytes: the result that replaces an operation whose reply did not fit (nfsd's COMPOUND_ERR_SLACK_SPACE)
-        const each = server.limits.max_request + server.limits.max_response + 16;
+        const each = server.limits.max_request + server.limits.max_response;
         const p = try std.heap.page_allocator.create(Pool);
         const slab = try std.heap.page_allocator.alloc(u8, count * each);
         p.* = .{ .io = server.io, .slots = try std.heap.page_allocator.alloc(Slot, count) };
@@ -367,6 +366,7 @@ pub const Connection = struct {
 
     /// sendfile(2): the kernel moves the file's pages to the socket itself.
     /// On 32-bit ARM the syscall is sendfile64, which std picks for us.
+    /// READ gives a trailer only for bytes the file has, so its offset fits off_t.
     pub fn sendfile(c: *Connection, t: Nfs4.Trailer) !usize {
         var offset: std.os.linux.off_t = @intCast(t.offset);
         var sent: usize = 0;

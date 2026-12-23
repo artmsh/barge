@@ -16,7 +16,8 @@ const Client = Server.Client;
 const max_clients = Server.max_clients;
 const courtesy_leases = Server.courtesy_leases;
 const Sequenced = Server.Sequenced;
-const result = @import("compound.zig").result;
+const compound = @import("compound.zig");
+const result = compound.result;
 
 /// The client that named this owner in EXCHANGE_ID, if any.
 pub fn findOwner(s: *Server, owner: []const u8) ?*Client {
@@ -274,8 +275,14 @@ pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
     const verifier = try r.fixed(8);
     const ownerid = try r.bytes();
     const flags = try r.word();
-    const state_protect = try r.word();
-    if (state_protect != 0) return error.StateProtectUnsupported;
+    switch (@as(nfs4.StateProtectHow, @fromBackingInt(try r.word()))) {
+        .none => {},
+        // §18.35.3: both rest on RPCSEC_GSS, and barge has AUTH_SYS only; nfsd's
+        // answers to a client without GSS, and for the SSV it does not do either
+        .mach_cred => return result(w, .exchange_id, .inval),
+        .ssv => return result(w, .exchange_id, .encr_alg_unsupp),
+        _ => return error.BadLength,
+    }
     const n_impl = try r.word();
     if (n_impl > 1) return error.BadLength;
     var domain: []const u8 = "";
@@ -365,11 +372,13 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
     const cb_program = try r.word();
     const n_sec = try r.word();
     var i: u32 = 0;
+    var usable = n_sec == 0;
     while (i < n_sec) : (i += 1) {
         const flavor: Rpc.AuthFlavor = @fromBackingInt(@intCast(try r.word()));
         switch (flavor) {
-            .none => {},
+            .none => usable = true,
             .sys => {
+                usable = true;
                 _ = try r.word();
                 const machine = try r.bytes();
                 const uid = try r.word();
@@ -379,8 +388,18 @@ pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connecti
                 while (g < gids) : (g += 1) _ = try r.word();
                 log("    callback credentials: AUTH_SYS uid {d} gid {d} from \"{s}\"", .{ uid, gid, machine });
             },
-            _ => return error.CallbackSecurityUnsupported,
+            .gss => { // gss_cb_handles4: a service and two handles
+                _ = try r.word();
+                _ = try r.bytes();
+                _ = try r.bytes();
+            },
+            _ => return error.BadLength,
         }
+    }
+    if (!usable) {
+        // §18.36.3 has no status for a server without RPCSEC_GSS; this is nfsd's
+        log("  CREATE_SESSION clientid {x}: RPCSEC_GSS callbacks only -> encr_alg_unsupp", .{clientid});
+        return result(w, .create_session, .encr_alg_unsupp);
     }
     log("  CREATE_SESSION clientid {x} seq {d} flags 0x{x} cb_program 0x{x}", .{ clientid, seq, flags, cb_program });
     log("    asked:   request {d} response {d} cached {d} ops {d} slots {d}", .{ fore.maxrequestsize, fore.maxresponsesize, fore.maxresponsesize_cached, fore.maxoperations, fore.maxrequests });
@@ -545,6 +564,9 @@ pub fn backGranted(asked: ChannelAttrs) ChannelAttrs {
     return a;
 }
 
+/// SEQUENCE's result: operation, status, session id and five words.
+const result_bytes = 8 + 16 + 5 * 4;
+
 pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, position: u32, nops: u32) !Status {
     const sessionid = try r.fixed(16);
     const sequenceid = try r.word();
@@ -605,6 +627,15 @@ pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, p
         log("  SEQUENCE slot {d} seq {d} after seq {d} -> seq_misordered", .{ slotid, sequenceid, slot.seq });
         return result(w, .sequence, .seq_misordered);
     }
+    // §2.10.6.4: the least reply there is, this result and an error after it, has to
+    // fit the session and the slot's cache; a long tag or a tiny session leaves no room.
+    // Asked before the slot moves: the request has not run.
+    const least = w.pos + result_bytes + compound.error_room;
+    if (least > granted.maxresponsesize or least - seq.body_at > protocol.reply_cache_bytes) {
+        const status: Status = if (least > granted.maxresponsesize) .rep_too_big else .rep_too_big_to_cache;
+        log("  SEQUENCE slot {d}: a reply of {d} bytes at least does not fit -> {t}", .{ slotid, least, status });
+        return result(w, .sequence, status);
+    }
     slot.seq = sequenceid;
     slot.hash = hash;
     slot.state = .busy;
@@ -613,6 +644,8 @@ pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, p
     @memcpy(&seq.sessionid, sessionid);
     seq.slot = slotid;
     seq.cachethis = cachethis;
+    seq.max_response = granted.maxresponsesize;
+    seq.max_cached = granted.maxresponsesize_cached;
     log("  SEQUENCE slot {d}/{d} seq {d} cachethis={}", .{ slotid, highest, sequenceid, cachethis });
     _ = try result(w, .sequence, .ok);
     try w.fixed(sessionid);

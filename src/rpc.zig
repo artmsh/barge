@@ -9,7 +9,7 @@ pub const MsgType = enum(u32) { call = 0, reply = 1 };
 pub const ReplyStat = enum(u32) { accepted = 0, denied = 1 };
 pub const AcceptStat = enum(u32) { success = 0, prog_unavail = 1, prog_mismatch = 2, proc_unavail = 3, garbage_args = 4, system_err = 5 };
 pub const RejectStat = enum(u32) { rpc_mismatch = 0, auth_error = 1 };
-pub const AuthFlavor = enum(u32) { none = 0, sys = 1, _ };
+pub const AuthFlavor = enum(u32) { none = 0, sys = 1, gss = 6, _ };
 
 pub const Cred = struct {
     flavor: AuthFlavor,

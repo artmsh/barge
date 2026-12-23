@@ -38,42 +38,77 @@ pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !
     var status: Status = .ok;
     var current: ?Export.Fh = null;
     var saved: ?Export.Fh = null;
+    const whole = w.buf;
+    defer w.buf = whole;
     while (done < nops and status == .ok) : (done += 1) {
         const op: Op = @fromBackingInt(@intCast(try r.word()));
-        if (done == 0 and !startsCompound(op)) {
-            try w.word(@backingInt(op));
-            status = .op_not_in_session;
-            try w.word(@backingInt(status));
-            log("  {t} first, without a SEQUENCE -> {t}", .{ op, status });
-            done += 1;
-            break;
-        }
-        if (done == 1) seq.second_op = op;
         const op_at = w.pos;
         seq.first_op = done == 0;
         seq.last_op = done + 1 == nops;
+        // an operation with no name in the protocol is answered OP_ILLEGAL below, first or not
+        if (done == 0 and op != .sequence) if (std.enums.tagName(Op, op)) |name| {
+            // §2.10.6.4, §18.35.3: without a SEQUENCE nothing runs but one of these, alone
+            const refused: Status = if (!startsCompound(op)) .op_not_in_session else if (!seq.last_op) .not_only_op else .ok;
+            if (refused != .ok) {
+                log("  {s} first of {d}, without a SEQUENCE -> {t}", .{ name, nops, refused });
+                status = try refuse(w, op, refused);
+                done += 1;
+                break;
+            }
+        };
+        if (done == 1) seq.second_op = op;
+        // The reply, RPC header included, stays within the session's
+        // ca_maxresponsesize (§18.36.3); every operation but the last
+        // leaves room behind it for the next one's error.
+        const limit = if (seq.slot != null) @min(whole.len, seq.max_response) else whole.len;
+        w.buf = whole[0..@max(w.pos, if (seq.last_op) limit else limit -| error_room)];
         status = (if (op == .sequence) s.sequenceOp(&r, w, &seq, done, nops) else s.operation(op, &r, w, &current, &saved, &seq)) catch |err| switch (err) {
             error.NoSpace => blk: {
                 // §2.10.6.4: the reply has outgrown ca_maxresponsesize at this operation
                 w.pos = op_at;
+                w.buf = whole;
                 const st: Status = if (seq.cachethis) .rep_too_big_to_cache else .rep_too_big;
-                log("  {t} reply would not fit the {d}-byte response -> {t}", .{ op, s.limits.max_response, st });
-                break :blk try result(w, op, st);
+                log("  {s} reply would not fit the {d}-byte response -> {t}", .{ nameOf(op), limit, st });
+                break :blk try refuse(w, op, st);
             },
-            else => return err,
+            error.Truncated, error.BadLength => return err, // GARBAGE_ARGS
+            else => blk: {
+                // Without a reply the client sends the same request again on every new connection.
+                log("  {s} failed: {t} -> serverfault", .{ nameOf(op), err });
+                w.pos = op_at;
+                w.buf = whole;
+                break :blk try refuse(w, op, .serverfault);
+            },
         };
         if (seq.replayed) return null;
         if (seq.cachethis and w.pos - seq.body_at > reply_cache_bytes) {
             // §2.10.6.4: a reply the client asked to have cached has to fit the cache.
             w.pos = op_at;
-            status = try result(w, op, .rep_too_big_to_cache);
-            log("  {t} reply would not fit the {d}-byte cache -> {t}", .{ op, reply_cache_bytes, status });
+            status = try refuse(w, op, .rep_too_big_to_cache);
+            log("  {s} reply would not fit the {d}-byte cache -> {t}", .{ nameOf(op), reply_cache_bytes, status });
         }
     }
     w.patch(status_at, @backingInt(status));
     w.patch(count_at, done);
     if (seq.slot) |slot| try s.remember(seq.sessionid, slot, &seq, w.written()[seq.body_at..]);
     return seq.trailer;
+}
+
+/// For the log: {t} panics on a number the protocol has no name for.
+fn nameOf(op: Op) []const u8 {
+    return std.enums.tagName(Op, op) orelse "unnamed operation";
+}
+
+/// What each operation but the last leaves free in the reply, for the
+/// error of the one after it (nfsd's COMPOUND_ERR_SLACK_SPACE).
+pub const error_room = 16;
+
+/// The result of an operation that fails before or after it ran. SETATTR's
+/// has a bitmap after every status (§18.30.2): of nothing set, here.
+fn refuse(w: *Xdr.Writer, op: Op, status: Status) !Status {
+    _ = try result(w, op, status);
+    if (op == .setattr) try w.word(0);
+    return status;
 }
 
 pub fn startsCompound(op: Op) bool {
@@ -119,6 +154,7 @@ pub fn fsStatus(err: anyerror) Status {
         error.Invalid => .inval,
         error.FileTooBig => .fbig,
         error.Symlink => .symlink,
+        error.WrongType, error.NoDevice => .wrong_type,
         error.WouldBlock => .delay,
         error.Busy => .access,
         else => .io,
@@ -167,7 +203,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
         .restorefh => {
             const fh = saved.* orelse return result(w, op, .restorefh);
             current.* = fh;
-            if (seq.saved_sid) |sid| seq.current_sid = sid; // and restored with it, when one was saved
+            seq.current_sid = seq.saved_sid; // and restored with it; none was saved: none is current
             log("  RESTOREFH \"{s}\"", .{fh.label()});
             return result(w, op, .ok);
         },

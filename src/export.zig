@@ -84,22 +84,18 @@ pub const Fh = struct {
     /// §5.3), or one named attribute in it. The two named forms carry
     /// the file's handle body (kernel type, export index and kernel handle)
     /// after a marker byte and its length, and the attribute's name after
-    /// that; the tag signs it all, as it signs a plain handle.
+    /// that, or under a marker of its own the name's digest when the name
+    /// is too long for the handle; the tag signs it all, as it signs a
+    /// plain handle.
     pub const Named = enum { plain, dir, attr };
 
     pub fn named(fh: *const Fh) Named {
         if (fh.len < 2 + tag_len) return .plain;
         return switch (fh.buf[0]) {
             named_dir => .dir,
-            named_attr => .attr,
+            named_attr, named_digest => .attr,
             else => .plain,
         };
-    }
-
-    /// The attribute's name, for a named attribute's handle.
-    pub fn attrName(fh: *const Fh) []const u8 {
-        const blen = fh.buf[1];
-        return fh.buf[2 + blen .. fh.len - tag_len];
     }
 
     /// Equal handles name one inode, through every name it has.
@@ -123,6 +119,11 @@ pub const Fh = struct {
 
 pub const named_dir: u8 = 0xf0;
 pub const named_attr: u8 = 0xf1;
+pub const named_digest: u8 = 0xf2;
+
+/// The longest attribute name: Linux's XATTR_NAME_MAX less "user.", macOS's XATTR_MAXNAMELEN.
+pub const attr_name_max = if (builtin.os.tag == .linux) 255 - "user.".len else 127;
+const digest_len = Digest.mac_length;
 
 /// The named attribute directory of the file `base` names.
 pub fn attrDir(e: *const Export, base: Fh) !Fh {
@@ -141,16 +142,53 @@ pub fn attrDir(e: *const Export, base: Fh) !Fh {
 pub fn attrFile(e: *const Export, dir: Fh, name: []const u8) !Fh {
     if (dir.named() != .dir) return error.WrongType;
     if (!validName(name)) return error.BadName;
+    if (name.len > attr_name_max) return error.NameTooLong;
     const blen: usize = dir.buf[1];
-    if (2 + blen + name.len + Fh.tag_len > Fh.max_len) return error.NameTooLong;
-    var fh: Fh = .{ .len = @intCast(2 + blen + name.len + Fh.tag_len) };
-    fh.buf[0] = named_attr;
+    const fits = 2 + blen + name.len + Fh.tag_len <= Fh.max_len;
+    const digest = e.nameDigest(name);
+    const what: []const u8 = if (fits) name else &digest;
+    if (2 + blen + what.len + Fh.tag_len > Fh.max_len) return error.NameTooLong; // no handle of a filesystem barge serves is that long
+    var fh: Fh = .{ .len = @intCast(2 + blen + what.len + Fh.tag_len) };
+    fh.buf[0] = if (fits) named_attr else named_digest;
     fh.buf[1] = @intCast(blen);
     @memcpy(fh.buf[2..][0..blen], dir.buf[2..][0..blen]);
-    @memcpy(fh.buf[2 + blen ..][0..name.len], name);
-    Tag.create(fh.buf[2 + blen + name.len ..][0..Fh.tag_len], fh.buf[0 .. 2 + blen + name.len], &e.key);
+    @memcpy(fh.buf[2 + blen ..][0..what.len], what);
+    Tag.create(fh.buf[2 + blen + what.len ..][0..Fh.tag_len], fh.buf[0 .. 2 + blen + what.len], &e.key);
     fh.setLabel(dir.label(), name);
     return fh;
+}
+
+fn nameDigest(e: *const Export, name: []const u8) [digest_len]u8 {
+    var out: [digest_len]u8 = undefined;
+    Digest.create(&out, name, &e.key);
+    return out;
+}
+
+/// The attribute's name, for a named attribute's handle: from the handle,
+/// or, where that has only its digest, the one of the file's attributes
+/// that has this digest.
+pub fn attrName(e: *const Export, fh: *const Fh, buf: *[attr_name_max]u8) ![]const u8 {
+    const what = fh.buf[2 + @as(usize, fh.buf[1]) .. fh.len - Fh.tag_len];
+    if (fh.buf[0] == named_attr) return what;
+    var list: [xattr_max]u8 = undefined;
+    var it = std.mem.splitScalar(u8, try e.xattrList(e.baseOf(fh.*), &list), 0);
+    while (it.next()) |name| {
+        if (name.len == 0 or name.len > buf.len or !std.mem.eql(u8, &e.nameDigest(name), what)) continue;
+        @memcpy(buf[0..name.len], name);
+        return buf[0..name.len];
+    }
+    return error.NoAttr;
+}
+
+/// READDIR's cookie for the attribute `name`: from the name, not its place
+/// in the list, so that it holds while others come and go. 0 starts a
+/// listing, 1 and 2 are reserved (§18.23.3), and the top bit is left clear
+/// as in the filesystems' own. Two names of one file with one cookie, one
+/// chance in 2^63 for each pair, could cost a listing one of them. Never
+/// from Tag: a client chooses the name, and would be shown the tag that
+/// signs a handle of those bytes.
+pub fn attrCookie(e: *const Export, name: []const u8) u64 {
+    return @max(3, std.mem.readInt(u64, e.nameDigest(name)[0..8], .little) >> 1);
 }
 
 /// The handle of the file a named handle belongs to.
@@ -170,6 +208,7 @@ pub fn validName(name: []const u8) bool {
 }
 
 const Tag = std.crypto.auth.siphash.SipHash64(2, 4);
+const Digest = std.crypto.auth.siphash.SipHash128(2, 4);
 
 /// struct file_handle from name_to_handle_at(2), with room for the
 /// largest kernel handle that fits once the type byte and the tag are
@@ -212,6 +251,7 @@ pub fn decodeWire(key: *const [16]u8, raw: []const u8) error{ BadHandle, Forged 
         const blen: usize = fh.buf[1];
         if (blen < 2 + 4 or 2 + blen + Fh.tag_len > fh.len) return error.BadHandle;
         if (fh.named() == .dir and fh.len != 2 + blen + Fh.tag_len) return error.BadHandle;
+        if (fh.buf[0] == named_digest and fh.len != 2 + blen + digest_len + Fh.tag_len) return error.BadHandle;
     }
     return fh;
 }
@@ -247,6 +287,7 @@ pub fn check(errno: std.posix.E) !void {
         .INVAL => error.Invalid,
         .BUSY => error.Busy,
         .FBIG => error.FileTooBig,
+        .NXIO, .NODEV => error.NoDevice, // a socket, or a device nothing drives, opened
         .IO => error.InputOutput,
         else => |other| std.posix.unexpectedErrno(other),
     };
@@ -346,7 +387,8 @@ fn withLargefile(flags: std.os.linux.O) std.os.linux.O {
 pub fn handleFlags(how: How) std.os.linux.O {
     return switch (how) {
         .look => .{ .PATH = true, .CLOEXEC = true },
-        .read => withLargefile(.{ .CLOEXEC = true }),
+        // NONBLOCK: a FIFO opens at once, to be seen for one, instead of waiting for a writer
+        .read => withLargefile(.{ .NONBLOCK = true, .CLOEXEC = true }),
         .write => withLargefile(.{ .ACCMODE = .WRONLY, .NONBLOCK = true, .CLOEXEC = true }),
         .list => .{ .DIRECTORY = true, .CLOEXEC = true },
     };
@@ -377,8 +419,8 @@ pub fn resolve(e: *const Export, fh_in: *const Fh, how: How) !i32 {
     if (n <= 0) return error.Stale;
     if (e.below(std.mem.sliceTo(&path, 0)) == null) return error.Stale;
     const flags: std.c.O = switch (how) {
-        .look => .{ .SYMLINK = true, .CLOEXEC = true },
-        .read => .{ .NOFOLLOW = true, .CLOEXEC = true },
+        .look => .{ .SYMLINK = true, .NONBLOCK = true, .CLOEXEC = true },
+        .read => .{ .NOFOLLOW = true, .NONBLOCK = true, .CLOEXEC = true },
         .write => .{ .ACCMODE = .WRONLY, .NONBLOCK = true, .NOFOLLOW = true, .CLOEXEC = true },
         .list => .{ .DIRECTORY = true, .CLOEXEC = true },
     };
@@ -1199,6 +1241,8 @@ const XattrPath = struct {
     name: [300]u8 = undefined,
 
     fn open(e: *const Export, base: Fh, attr: []const u8) !XattrPath {
+        // the calls below take the name as a C string, which a NUL would cut to another attribute's
+        if (std.mem.indexOfScalar(u8, attr, 0) != null) return error.BadName;
         var x: XattrPath = .{ .fd = try e.resolve(&base, .look) };
         errdefer close(x.fd);
         if (builtin.os.tag == .linux) {

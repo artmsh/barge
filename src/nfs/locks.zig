@@ -305,7 +305,7 @@ pub fn lockt(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, se
         .file, .named => {},
         .directory, .attrdir => return result(w, .lockt, .isdir),
         .symlink => return result(w, .lockt, .symlink),
-        .other => return result(w, .lockt, .wrong_type),
+        .block, .character, .socket, .fifo => return result(w, .lockt, .wrong_type),
     }
     const write = locktype == 2 or locktype == 4;
     if (s.conflict(fh, offset, last, write, seq.clientid, owner)) |held| {

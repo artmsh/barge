@@ -22,6 +22,8 @@ const opens = @import("opens.zig");
 const readStateid = opens.readStateid;
 const resolve = opens.resolve;
 
+const AttrName = [Export.attr_name_max]u8;
+
 fn attrStatus(err: anyerror) Status {
     return switch (err) {
         error.NoAttr => .noent,
@@ -53,7 +55,9 @@ pub fn statFh(s: *Server, fh: Export.Fh, peer: ?std.Io.net.IpAddress) !Export.St
         .attr => {
             st.kind = .named;
             st.mode &= 0o666;
-            st.size = exp.xattrSizeAs(v.squash, base, fh.attrName()) catch |err| return if (err == error.NoAttr) error.NoEnt else err;
+            var name: AttrName = undefined;
+            const attr = exp.attrName(&fh, &name) catch |err| return if (err == error.NoAttr) error.NoEnt else err;
+            st.size = exp.xattrSizeAs(v.squash, base, attr) catch |err| return if (err == error.NoAttr) error.NoEnt else err;
         },
         .plain => unreachable,
     }
@@ -157,6 +161,20 @@ fn lookup(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, peer
     return result(w, .lookup, .ok);
 }
 
+/// Names in a list NUL after each, by where they begin, ordered by cookie.
+const Order = struct {
+    exp: *const Export,
+    names: []const u8,
+
+    fn name(o: Order, i: u16) []const u8 {
+        return std.mem.sliceTo(o.names[i..], 0);
+    }
+
+    fn before(o: Order, a: u16, b: u16) bool {
+        return o.exp.attrCookie(o.name(a)) < o.exp.attrCookie(o.name(b));
+    }
+};
+
 fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh, peer: ?std.Io.net.IpAddress) !Status {
     const cookie = try r.hyper();
     _ = try r.fixed(8);
@@ -174,18 +192,27 @@ fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh, peer: ?st
     const start = w.pos;
     _ = try result(w, .readdir, .ok);
     try w.fixed(&[8]u8{ 0, 0, 0, 0, 0, 0, 0, 0 });
-    var position: u64 = 3;
+    // in the order of their cookies, those after the client's: where each
+    // name begins in `buf`, no more than one in two bytes
+    var at: [Export.xattr_max / 2]u16 = undefined;
+    var n: usize = 0;
+    var it = std.mem.splitScalar(u8, names, 0);
+    while (it.next()) |name| {
+        if (name.len == 0 or exp.attrCookie(name) <= cookie) continue;
+        at[n] = @intCast(name.ptr - names.ptr);
+        n += 1;
+    }
+    const order: Order = .{ .exp = exp, .names = names };
+    std.mem.sortUnstable(u16, at[0..n], order, Order.before);
     var eof = true;
     var listed: u32 = 0;
-    var it = std.mem.splitScalar(u8, names, 0);
-    while (it.next()) |name| : (position += 1) {
-        if (name.len == 0) break;
-        if (position <= cookie) continue;
+    for (at[0..n]) |i| {
+        const name = order.name(i);
         const mark = w.pos;
         const fh = exp.attrFile(dir, name) catch continue;
         const st = statFh(s, fh, peer) catch continue;
         try w.word(1);
-        try w.hyper(position);
+        try w.hyper(exp.attrCookie(name));
         try w.bytes(name);
         _ = try Attrs.write(w, requested, fh, st, .{ .id = v.fsId() }, s.limits);
         if (w.pos - start > maxcount) {
@@ -205,13 +232,13 @@ fn readdir(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh, peer: ?st
     return .ok;
 }
 
-/// A stateid READ or WRITE may use on a named attribute: an open of it
-/// (or a lock under one), or the anonymous and bypass values. A WRITE
-/// with either of those is the one writeOp takes (§8.2.3; dk 1879): grace
-/// and a deny-write open refuse it, and write treats it as no open's and
-/// asks the file's mode. Every other all-zeros or all-ones value, the one
-/// CLOSE leaves as the current stateid included, is no open's and so
-/// BAD_STATEID.
+/// A stateid READ, WRITE or a SETATTR of size may use on a named
+/// attribute: an open of it (or a lock under one), or the anonymous and
+/// bypass values. A WRITE or SETATTR with either of those is the one
+/// writeOp takes (§8.2.3; dk 1879): grace and a deny-write open refuse
+/// it, and it is no open's, so mayWrite asks the file's mode. Every other
+/// all-zeros or all-ones value, the one CLOSE leaves as the current
+/// stateid included, is no open's and so BAD_STATEID.
 fn ioCheck(s: *Server, sid: Server.Stateid, fh: Export.Fh, clientid: u64, writing: bool) Status {
     if (@import("extended.zig").isSpecial(sid))
         return if (writing) @import("extended.zig").specialWrite(s, sid, fh, clientid).? else .ok;
@@ -221,6 +248,14 @@ fn ioCheck(s: *Server, sid: Server.Stateid, fh: Export.Fh, clientid: u64, writin
     if (held.status != .ok) return held.status;
     if (writing and s.opens[held.slot].?.access & 0x2 == 0) return .openmode;
     return .ok;
+}
+
+/// With a special stateid no open asked for write access: the file's mode
+/// decides, as for its other named checks.
+fn mayWrite(s: *Server, op: Op, v: @import("../exports.zig").View, base: Export.Fh, sid: Server.Stateid) Status {
+    if (!@import("extended.zig").isSpecial(sid)) return .ok;
+    const st = v.exp.?.stat(s.io, base) catch |err| return fsStatus(err);
+    return if (@import("files.zig").refusesView(v, op, base, st, 2)) .access else .ok;
 }
 
 fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenced) !Status {
@@ -236,7 +271,9 @@ fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenc
     const may = readable(s, .read, fh, seq.conn.peer);
     if (may != .ok) return result(w, .read, may);
     var buf: [Export.xattr_max]u8 = undefined;
-    const len = v.xattrGet(exp.baseOf(fh), fh.attrName(), &buf) catch |err| return result(w, .read, attrStatus(err));
+    var name: AttrName = undefined;
+    const attr = exp.attrName(&fh, &name) catch |err| return result(w, .read, attrStatus(err));
+    const len = v.xattrGet(exp.baseOf(fh), attr, &buf) catch |err| return result(w, .read, attrStatus(err));
     const from: usize = @intCast(@min(offset, len));
     const n = @min(count, len - from);
     _ = try result(w, .read, .ok);
@@ -258,18 +295,17 @@ fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequen
     const sid = resolve(given, seq) orelse return result(w, .write, .bad_stateid);
     const check = ioCheck(s, sid, fh, seq.clientid, true);
     if (check != .ok) return result(w, .write, check);
-    if (offset + data.len > Export.xattr_max) return result(w, .write, .fbig);
+    if (offset > Export.xattr_max or data.len > Export.xattr_max - offset) return result(w, .write, .fbig);
     const base = exp.baseOf(fh);
-    if (@import("extended.zig").isSpecial(sid)) {
-        // no open asked for write access: the file's mode decides, as for its other named checks
-        const st = exp.stat(s.io, base) catch |err| return result(w, .write, fsStatus(err));
-        if (@import("files.zig").refusesView(v, .write, base, st, 2)) return result(w, .write, .access);
-    }
+    const may = mayWrite(s, .write, v, base, sid);
+    if (may != .ok) return result(w, .write, may);
     // the holder of a delegation on the file keeps it (dk 1879)
     const change = s.changeBegin(base, seq.clientid, .meta) catch return result(w, .write, .delay);
     defer s.changeEnd(change);
+    var name: AttrName = undefined;
+    const attr = exp.attrName(&fh, &name) catch |err| return result(w, .write, attrStatus(err));
     var buf: [Export.xattr_max]u8 = undefined;
-    const old = v.xattrGet(base, fh.attrName(), &buf) catch |err| switch (err) {
+    const old = v.xattrGet(base, attr, &buf) catch |err| switch (err) {
         error.NoAttr => 0,
         else => return result(w, .write, attrStatus(err)),
     };
@@ -277,7 +313,7 @@ fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequen
     if (off > old) @memset(buf[old..off], 0);
     @memcpy(buf[off..][0..data.len], data);
     const len = @max(old, off + data.len);
-    v.xattrSet(base, fh.attrName(), buf[0..len], .any) catch |err| {
+    v.xattrSet(base, attr, buf[0..len], .any) catch |err| {
         log("  WRITE named \"{s}\" {d} bytes -> {t}", .{ fh.label(), len, err });
         return result(w, .write, attrStatus(err));
     };
@@ -290,10 +326,11 @@ fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequen
 }
 
 /// SETATTR on a named handle: a named attribute's size, cut or padded
-/// with zeros; the rest is the file's, and not set here.
+/// with zeros, by a stateid that may WRITE it (§18.30.3); the rest is
+/// the file's, and not set here.
 fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenced) !Status {
     const peer = seq.conn.peer;
-    _ = try readStateid(r);
+    const given = try readStateid(r);
     const v_opt = s.exports.viewFor(fh, peer) catch null;
     const attrs = Attrs.readSettable(r, if (v_opt) |v| v.squash else null) catch |err| switch (err) {
         error.AttrNotSupp, error.BadOwner => return setattrDone(w, .attrnotsupp, .{}),
@@ -306,15 +343,22 @@ fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequ
     if (attrs.size) |size| {
         if (fh.named() != .attr) return setattrDone(w, .isdir, done);
         if (!v.writable) return setattrDone(w, .rofs, done);
+        const sid = resolve(given, seq) orelse return setattrDone(w, .bad_stateid, done);
+        const check = ioCheck(s, sid, fh, seq.clientid, true);
+        if (check != .ok) return setattrDone(w, check, done);
         if (size > Export.xattr_max) return setattrDone(w, .fbig, done);
         const base = exp.baseOf(fh);
-        var buf: [Export.xattr_max]u8 = undefined;
-        const old = v.xattrGet(base, fh.attrName(), &buf) catch |err| return setattrDone(w, attrStatus(err), done);
-        const n: usize = @intCast(size);
-        if (n > old) @memset(buf[old..n], 0);
+        const may = mayWrite(s, .setattr, v, base, sid);
+        if (may != .ok) return setattrDone(w, may, done);
         const change = s.changeBegin(base, seq.clientid, .meta) catch return setattrDone(w, .delay, done);
         defer s.changeEnd(change);
-        v.xattrSet(base, fh.attrName(), buf[0..n], .replace) catch |err| return setattrDone(w, attrStatus(err), done);
+        var name: AttrName = undefined;
+        const attr = exp.attrName(&fh, &name) catch |err| return setattrDone(w, attrStatus(err), done);
+        var buf: [Export.xattr_max]u8 = undefined;
+        const old = v.xattrGet(base, attr, &buf) catch |err| return setattrDone(w, attrStatus(err), done);
+        const n: usize = @intCast(size);
+        if (n > old) @memset(buf[old..n], 0);
+        v.xattrSet(base, attr, buf[0..n], .replace) catch |err| return setattrDone(w, attrStatus(err), done);
         done.set(Attrs.A.size);
     }
     log("  SETATTR named \"{s}\": size {?d}", .{ fh.label(), attrs.size });
@@ -374,8 +418,10 @@ fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dst: Export.Fh, saved: ?Ex
     defer s.changeEnd(change);
     var buf: [Export.xattr_max]u8 = undefined;
     const len = v.xattrGet(base, old, &buf) catch |err| return result(w, .rename, attrStatus(err));
-    v.xattrSet(base, new, buf[0..len], .any) catch |err| return result(w, .rename, attrStatus(err));
-    v.xattrRemove(base, old) catch |err| return result(w, .rename, attrStatus(err));
+    if (!std.mem.eql(u8, old, new)) { // onto itself changes nothing (§18.26.3)
+        v.xattrSet(base, new, buf[0..len], .any) catch |err| return result(w, .rename, attrStatus(err));
+        v.xattrRemove(base, old) catch |err| return result(w, .rename, attrStatus(err));
+    }
     log("  RENAME named \"{s}\" to \"{s}\" in \"{s}\"", .{ old, new, dst.label() });
     _ = try result(w, .rename, .ok);
     const after = baseChange(s, exp, dst);
