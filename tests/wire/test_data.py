@@ -1,5 +1,5 @@
 """READ, WRITE, the NFSv4.2 data operations and the running service: RP, WP, NX and SV in docs/qa/scenarios.md."""
-import contextlib, itertools, os, re, resource, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, unittest
+import contextlib, itertools, os, re, resource, shutil, signal, socket, stat, struct, subprocess, sys, tempfile, threading, time, unittest
 from pathlib import Path
 from nfs4 import (ALLOCATE, ANON, BYPASS, CLAIM_FH, CLAIM_PREVIOUS, CLONE, CLOSE, COMMIT, COPY, CREATE, CURRENT, Channel, Conn,
                   DATA_SYNC, DEALLOCATE, DELEGRETURN, DENY_WRITE, EXCLUSIVE4_1, FILE_SYNC, Ftype, GETATTR, GETFH, GUARDED, LINK, LOOKUP,
@@ -605,6 +605,18 @@ class WritePath(Wire):
             a.close(held)
             f = c.open('f', SHARE_BOTH, create=UNCHECKED, attrs={'mode': 0o600, 'size': 0})
             self.assertEqual((f.attrset, path.read_bytes(), stat.S_IMODE(path.stat().st_mode)), ({'size'}, b'', 0o640))
+
+    @in_vm
+    @unittest.skipUnless(shutil.which('strace'), 'strace')
+    def test_killed_in_an_exclusive_create(self):
+        """WP-17: barge killed as it stores the verifier: no file is left that would refuse the client's repeated OPEN."""
+        with Server() as srv:
+            c = srv.client()
+            c.call([]).ok()
+            with strace(srv, '-e', 'trace=utimensat', '-e', 'inject=utimensat:signal=KILL'), self.assertRaises((ConnectionError, TimeoutError)):
+                c.open('f', SHARE_BOTH, create=EXCLUSIVE4_1, attrs={'mode': 0o600})
+            srv.proc.wait(10)
+            self.assertEqual(os.listdir(srv.export), [])
 
     def test_modes_are_not_masked(self):
         """WP-15: under umask 077, what is made has the mode asked, or the attrset does not claim it."""

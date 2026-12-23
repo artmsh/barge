@@ -27,7 +27,7 @@ command=/usr/local/bin/barge
 command_args="$BARGE_PORT $BARGE_DIR $BARGE_WORKERS $BARGE_SLOTS $BARGE_LEASE $BARGE_WRITABLE $BARGE_BUFFERS $BARGE_SQUASH $BARGE_LOG $BARGE_DELEGATIONS $BARGE_CLIENTS"
 command_background=yes
 pidfile=/run/barge.pid
-# barge.key, barge.clients/ and barge.deny live in the working directory
+# barge.key, barge.numbers, barge.clients/ and barge.deny live in the working directory
 directory="$BARGE_STATE"
 output_log=/var/log/barge.log
 error_log=/var/log/barge.log

@@ -154,6 +154,8 @@ pub fn allocate(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Ex
     defer s.changeEnd(change);
     var file = v.exp.?.openWrite(s.io, fh) catch |err| return result(w, op, status(err));
     defer file.close(s.io);
+    const as = v.enterWrite(fh, file.handle);
+    defer v.leave(as);
     const linux = std.os.linux;
     const rc = linux.fallocate(file.handle, if (op == .deallocate) 3 else 0, @intCast(offset), @intCast(length));
     if (linux.errno(rc) == .OPNOTSUPP or linux.errno(rc) == .NOSYS) return result(w, op, .notsupp);
@@ -244,6 +246,8 @@ pub fn clone(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, sa
     const Range = extern struct { src_fd: i64, src_offset: u64, src_length: u64, dest_offset: u64 };
     var range: Range = .{ .src_fd = input.handle, .src_offset = source_offset, .src_length = length, .dest_offset = target_offset };
     if (length == 0) return result(w, .clone, .ok); // ioctl length=0 means through EOF
+    const as = dst_chk.enterWrite(target, output.handle);
+    defer dst_chk.leave(as);
     const linux = std.os.linux;
     const rc = linux.ioctl(output.handle, 0x4020940d, @intFromPtr(&range)); // Linux FICLONERANGE
     if (linux.errno(rc) == .OPNOTSUPP or linux.errno(rc) == .NOTTY or linux.errno(rc) == .NOSYS) return result(w, .clone, .notsupp);

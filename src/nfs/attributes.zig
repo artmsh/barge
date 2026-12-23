@@ -107,6 +107,7 @@ pub fn readSettable(r: *Xdr.Reader, squash: ?Export.Ids) !Settable {
             A.owner_group => out.gid = try settableId(try v.bytes(), if (squash) |q| q.gid else null, "owner_group"),
             A.time_access_set, A.time_modify_set => { // settime4: SET_TO_SERVER_TIME4 0, SET_TO_CLIENT_TIME4 1 and an nfstime4
                 const t: Export.SetTime = if (try v.word() == 1) .{ .at = .{ .sec = @bitCast(try v.hyper()), .nsec = try v.word() } } else .now;
+                if (t == .at and t.at.nsec >= std.time.ns_per_s) return error.Invalid; // §3.3.1; utimensat gives some of them a meaning
                 if (bit == A.time_access_set) out.atime = t else out.mtime = t;
             },
             else => {
@@ -120,7 +121,13 @@ pub fn readSettable(r: *Xdr.Reader, squash: ?Export.Ids) !Settable {
 
 /// A numeric owner or group, or a named one taken as the squashed id.
 fn settableId(given: []const u8, squashed: ?u32, what: []const u8) !u32 {
-    if (std.fmt.parseInt(u32, given, 10)) |n| return n else |_| {}
+    // digits alone: parseInt takes a sign and underscores as well
+    const digits = for (given) |c| {
+        if (!std.ascii.isDigit(c)) break false;
+    } else true;
+    if (digits) if (std.fmt.parseInt(u32, given, 10)) |n| {
+        if (n != std.math.maxInt(u32)) return n; // chown's "leave it as it is", no id
+    } else |_| {};
     const log = @import("../log.zig").log;
     if (squashed) |q| {
         log("  settable {s} \"{s}\" is not a number: the squashed id {d}", .{ what, given, q });
@@ -142,7 +149,7 @@ pub const Bitmap = struct {
     }
 
     pub fn count(b: Bitmap) u32 {
-        return @popCount(b.w[0]) + @popCount(b.w[1]) + @popCount(b.w[2]);
+        return @as(u32, @popCount(b.w[0])) + @popCount(b.w[1]) + @popCount(b.w[2]);
     }
 
     pub fn write(b: Bitmap, w: *Xdr.Writer) !void {
@@ -212,7 +219,10 @@ pub fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export
             .symlink => @backingInt(Ftype.lnk),
             .attrdir => @backingInt(Ftype.attrdir),
             .named => @backingInt(Ftype.namedattr),
-            .other => @backingInt(Ftype.fifo), // 7 is NF4FIFO (an old comment said NF4SOCK, 6)
+            .block => @backingInt(Ftype.blk),
+            .character => @backingInt(Ftype.chr),
+            .socket => @backingInt(Ftype.sock),
+            .fifo => @backingInt(Ftype.fifo),
         }),
         A.fh_expire_type => try v.word(0), // fh_expire_type: FH4_PERSISTENT
         A.change => try v.hyper(st.change()),
@@ -249,8 +259,8 @@ pub fn value(v: *Xdr.Writer, bit: u8, fh: Export.Fh, st: Export.Stat, fs: Export
         A.owner => try v.bytes(try numeric(st.uid)), // owner
         A.owner_group => try v.bytes(try numeric(st.gid)), // owner_group
         A.rawdev => { // rawdev
-            try v.word(0);
-            try v.word(0);
+            try v.word(st.rdev[0]);
+            try v.word(st.rdev[1]);
         },
         A.space_avail => try v.hyper(fs.space_avail), // space_avail
         A.space_free => try v.hyper(fs.space_free), // space_free

@@ -98,10 +98,7 @@ class Files:
                 if sync: os.fsync(fd)
             finally: os.close(fd)
             return ('wrote', n)
-        replays = self.replays
-        self.both(f'write {len(data)} at {at} of {p}, flags {flags:o}', do, (errno.EEXIST,) if flags & os.O_EXCL else ())
-        if self.replays > replays:  # barge died between making the file and storing the verifier that tells a repeated create from another
-            for top in self.sides: os.unlink(os.path.join(top, p))
+        self.both(f'write {len(data)} at {at} of {p}, flags {flags:o}', do)
     def read(self):
         p = self.path(0)
         self.both(f'read {p}', lambda top, _: Path(top, p).read_bytes())
