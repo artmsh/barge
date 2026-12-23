@@ -201,6 +201,26 @@ class MountAndExports(Case):
             self.assertNotEqual(c.at(c.root, LOOKUP('Media'), LOOKUP('private')).status, Status.OK)
             self.assertEqual([e.name for e in c.readdir(c.walk('Media'))], ['icloud'])
 
+    def test_pseudo_directories_on_the_way(self):
+        """MNT-20: exports inside one another, some closed to this host: a closed one that leads to an open one shows only the way there."""
+        dirs = ['a/b/c/d', 'a/b/private', 'a/plain']
+        def table(**hosts): return ''.join(f'{{export}}/{p} {hosts[p[-1]]}(rw)\n' for p in ('a', 'a/b', 'a/b/c/d') if p[-1] in hosts)
+        def names(c, path): return sorted(e.name for e in c.readdir(c.walk(path)))
+        yes, no = '127.0.0.1', '10.0.0.1'
+        with Server(dirs=dirs, exports=table(a=yes, b=no, d=yes)) as srv:
+            c = srv.client()
+            with self.subTest('closed between two open ones'):
+                self.assertEqual([names(c, p) for p in ('', 'a', 'a/b', 'a/b/c')], [['a'], ['b', 'plain'], ['c'], ['d']])
+                self.assertEqual([e.attrs['fsid'][1] for e in c.readdir(c.walk('a'), ('fsid', 'rdattr_error')) if e.name == 'b'], [0])
+                self.assertEqual(c.at(c.walk('a/b'), LOOKUP('private')).status, Status.NOENT)
+                self.assertEqual(c.at(c.walk('a/b'), CREATE('new')).status, Status.ROFS)
+                up = [c.at(c.walk('a/b/c/d'), *[LOOKUPP()] * n, GETFH()).ok().value for n in (1, 2, 3, 4)]
+                self.assertEqual(up, [c.walk(p) for p in ('a/b/c', 'a/b', 'a', '')])
+        with Server(dirs=dirs, exports='{export} 10.0.0.1(rw)\n' + table(b=yes)) as srv, self.subTest('the root itself closed'):
+            c = srv.client()
+            self.assertEqual([names(c, p) for p in ('', 'a', 'a/b')], [['a'], ['b'], ['c', 'private']])
+            self.assertEqual(c.at(c.walk('a/b'), LOOKUPP(), LOOKUPP(), GETFH()).ok().value, c.root)
+
     def test_filesystem_ids(self):
         """MNT-16: three exports of one filesystem, one inside another."""
         with Server(dirs=['a/in', 'a/sub', 'b'], exports='{export}/a *(rw)\n{export}/b *(rw)\n{export}/a/in *(rw)\n') as srv:
@@ -572,14 +592,47 @@ class FileHandles(Case):
             try:
                 (usb / 'on-usb').write_bytes(b'usb')
                 c = srv.client()
-                r = c.at(c.walk('x'), LOOKUP('usb'), GETFH())
-                if r.status: return  # refusing to cross is an answer
-                listing = c.at(r.value, READDIR())
-                names = {e.name for e in listing.value.entries} if listing.status == 0 else set()
-                self.assertLessEqual(names, {'on-usb', 'lost+found'}, 'the handle of x/usb lists a directory outside the export')
-                r = c.at(c.walk('x'), LOOKUP('usb'), LOOKUP('on-usb'), READ())
-                if r.status == 0: self.assertEqual(r.value.data, b'usb')
-            finally: subprocess.run(['umount', usb], check=True)
+                x = c.walk('x')
+                for op in LOOKUP('usb'), OPEN('usb'), REMOVE('usb'), RENAME('usb', 'moved'):
+                    self.assertEqual(c.call([PUTFH(x), SAVEFH(), op]).status, Status.ACCESS, op)
+                self.assertEqual({e.name: e.attrs['rdattr_error'] for e in c.readdir(x, ('fileid', 'rdattr_error'))}, {'usb': Status.ACCESS})
+                with self.subTest('the handle an older barge gave out'):
+                    kind, body = kernel_handle(usb)
+                    fh = bytes([kind, x[1]]) + body
+                    self.assertEqual(c.at(fh + siphash((srv.state / 'barge.key').read_bytes(), fh), READDIR()).status, Status.STALE)
+                with self.subTest('exported as well'):
+                    srv.restart(exports='{export}/x *(rw)\n{export}/x/usb *(rw)\n')
+                    c.reconnect().mount()
+                    self.assertEqual({e.name for e in c.readdir(c.walk('x/usb'))}, {'on-usb', 'lost+found'})
+                    self.assertEqual(c.at(c.walk('x/usb/on-usb'), READ()).ok().value.data, b'usb')
+            finally:
+                srv.kill()  # it holds the root of an export open
+                subprocess.run(['umount', usb], check=True)
+
+    @needs_vm
+    def test_file_mounted_below(self):
+        """FH-10: a file bind-mounted over one in the export: refused, and an OPEN that truncates does not empty it."""
+        with Server(delegations=0) as srv:
+            (srv.export / 'f').touch()
+            (outside := srv.dir / 'outside').write_bytes(b'data')
+            subprocess.run(['mount', '--bind', outside, srv.export / 'f'], check=True)
+            try:
+                c = srv.client()
+                for op in LOOKUP('f'), OPEN('f'), OPEN('f', SHARE_BOTH, create=UNCHECKED, attrs={'size': 0}):
+                    self.assertEqual(c.at(c.root, op).status, Status.ACCESS)
+                self.assertEqual(outside.read_bytes(), b'data')
+            finally: subprocess.run(['umount', srv.export / 'f'], check=True)
+
+    def test_moved_out(self):
+        """FH-11: a directory moved out of the export is STALE; one in an export that is itself renamed is not (Linux)."""
+        with Server(dirs=['x/d', 'x/e'], exports='{export}/x *(rw)\n') as srv:
+            c = srv.client()
+            d, e = c.walk('x/d'), c.walk('x/e')
+            os.rename(srv.export / 'x/d', srv.export / 'd')
+            self.assertEqual((c.at(d, READDIR()).status, c.at(e, READDIR()).status), (Status.STALE, Status.OK))
+            if linux:
+                os.rename(srv.export / 'x', srv.export / 'y')
+                self.assertEqual(c.at(e, LOOKUPP(), GETFH()).ok().value, c.at(c.root, LOOKUP('x'), GETFH()).ok().value)
 
     def test_hard_links(self):
         """FH-05"""
@@ -636,8 +689,45 @@ class FileHandles(Case):
             a = c.walk('a')
             srv.restart(exports='{export}/b *(rw)\n{export}/a *(ro)\n')
             c.reconnect().mount()
-            self.assertIn(c.at(a, CREATE('new')).status, (Status.STALE, Status.ROFS))
+            self.assertEqual(c.at(a, CREATE('new')).status, Status.ROFS)
             self.assertEqual(os.listdir(srv.export / 'a'), [])
+
+    def test_export_numbers(self):
+        """FH-12: a path keeps its number, in handles and fsid, whatever the table's order; a line that goes takes its handles with it."""
+        def row(*names): return ''.join(f'{{export}}/{n} *(rw)\n' for n in names)
+        with Server(dirs=['a', 'b', 'c/d', 'c/e', 'f/g'], exports=row('a', 'b', 'c/d', 'f/g')) as srv:
+            c = srv.client()
+            def seen(*paths): return {p: (c.walk(p), c.getattr(c.walk(p), 'fsid')['fsid']) for p in paths}
+            def again(*names):
+                srv.restart(exports=row(*names))
+                c.reconnect().mount()
+            first = seen('a', 'b', 'c/d', 'c', 'f', 'f/g')
+            numbers = srv.state / 'barge.numbers'
+            kept = numbers.read_bytes()
+            again('f/g', 'c/d', 'b', 'a')
+            self.assertEqual((seen(*first), numbers.read_bytes()), (first, kept))
+            again('c/e', 'b')  # a's place in the table goes to a new path
+            self.assertEqual([c.at(first[p][0]).status for p in ('a', 'b', 'c/d')], [Status.STALE, Status.OK, Status.STALE])
+            self.assertNotIn(c.walk('c/e')[1], {fh[1] for fh, _ in first.values()})
+            again('a', 'b', 'c/d', 'f/g')
+            self.assertEqual(seen(*first), first)
+            numbers.write_bytes(b'["' + bytes(srv.export) + b'/a')
+            with self.assertRaisesRegex(RuntimeError, 'barge.numbers'): srv.restart()
+            srv.kill()
+            numbers.write_bytes(kept)
+            srv.start()
+
+    def test_first_numbers(self):
+        """FH-13: a state directory from before barge.numbers: the table's order numbers its exports, as their handles do already."""
+        with Server(dirs=['a', 'b'], exports='{export}/a *(rw)\n{export}/b *(rw)\n') as srv:
+            c = srv.client()
+            first = c.walk('a'), c.walk('b')
+            self.assertEqual([fh[1] for fh in first], [0, 1])
+            srv.kill()
+            (srv.state / 'barge.numbers').unlink()
+            srv.start()
+            c.reconnect().mount()
+            self.assertEqual([c.at(fh, GETATTR('type')).status for fh in first], [Status.OK] * 2)
 
 
 @needs_vm
@@ -723,6 +813,16 @@ class AccessControl(Case):
                 sid = c.open(how, SHARE_WRITE).stateid if how == 'open' else BYPASS
                 c.at(fh, WRITE(b'D', sid)).ok()
                 with self.subTest(how): self.assertEqual(oct(f.stat().st_mode & 0o7777), oct(0o775))
+            source = c.open('open', SHARE_READ)
+            for name, op in ('COPY', lambda sid: COPY(source.stateid, sid, 0, 0, 1)), ('ALLOCATE', lambda sid: ALLOCATE(sid, 0, 9)):
+                f = put(srv.export / name, 1002, 1000, 0o6775)
+                target = c.open(name, SHARE_WRITE)
+                c.call(between(source.fh, target.fh, op(target.stateid))).ok()
+                with self.subTest(name): self.assertEqual(oct(f.stat().st_mode & 0o7777), oct(0o775))
+        with Server() as srv:  # root's own write keeps them
+            f, c = put(srv.export / 'f', 1002, 1000, 0o6775), srv.client()
+            c.at(c.walk('f'), WRITE(b'D', BYPASS)).ok()
+            self.assertEqual(oct(f.stat().st_mode & 0o7777), oct(0o6775))
 
     def test_chmod_and_utimes_by_a_writer(self):
         """ACC-06: on another user's file, by the class's write bit; a chown is never widened."""
