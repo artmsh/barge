@@ -192,8 +192,8 @@ class ReadPath(Wire):
         """READs of 1 MiB, the one on slot n at offset n, on a connection nobody reads; returns once barge is stuck sending."""
         fh, conn, seen = c.walk('big'), Deaf(c), srv.log.count('  READ ')
         calls = [c.start([PUTFH(fh), READ(ANON, slot, MIB), *after], slot=slot, conn=conn) for slot in range(reads)]
+        srv.wait_log('  READ ', seen + 1)  # before that, a slow start looks quiet too
         ran = quiet(lambda: srv.log.count('  READ ')) - seen
-        self.assertGreater(ran, 0)
         return conn, calls, ran
 
     def test_file_shrinks_mid_send(self):
@@ -253,8 +253,9 @@ class ReadPath(Wire):
             fh = c.walk(f'{disk}/f')
             subprocess.run(['fsfreeze', '-f', disk], check=True)
             try:
+                seen = srv.log.count('PUTFH "')
                 call = c.start([PUTFH(fh), WRITE(b'new')], slot=1)
-                srv.wait_log('PUTFH "', srv.log.count('PUTFH "') + 1)
+                srv.wait_log('PUTFH "', seen + 1)
                 for _ in range(8): self.assertEqual(c.call([PUTFH(fh), READ(ANON, 0, 3)], timeout=2).ok().value.data, b'old')
                 with self.assertRaises(TimeoutError): c.finish(call, 0.1)
             finally: subprocess.run(['fsfreeze', '-u', disk], check=True)
