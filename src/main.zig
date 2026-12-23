@@ -254,4 +254,5 @@ test {
     _ = @import("tests_state.zig");
     _ = @import("tests_names.zig");
     _ = transport;
+    _ = @import("tests_properties.zig");
 }
