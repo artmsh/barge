@@ -269,6 +269,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                     .fh => result(w, .open, .isdir),
                     .access => result(w, .open, .access),
                     .noent => result(w, .open, .noent),
+                    .nametoolong => result(w, .open, .nametoolong),
                 };
             }
             const exp = sv.exp.?;

@@ -151,7 +151,9 @@ fn loadExports(
     groups: []const u32,
 ) !LoadedExports {
     if (try Exports.loadStartup(io, setting, Exports.default_path, export_path, key, groups)) |loaded| {
-        return .{ .table = loaded.table, .file = loaded.file };
+        var table = loaded.table;
+        try table.keepNumbers(io, .cwd());
+        return .{ .table = table, .file = loaded.file };
     }
     const export_dir = try Io.Dir.cwd().openDir(io, export_path, .{ .iterate = true });
     errdefer export_dir.close(io);
@@ -179,7 +181,7 @@ fn logExports(
         const entry = &exports.entries[i];
         const nfs = exports.nfsPath(idx);
         const disk = exports.diskPath(idx);
-        log("  export[{d}] \"/{s}\" -> \"{s}\" ({d} rule(s))", .{ idx, nfs, disk, entry.rule_len });
+        log("  export[{d}] \"/{s}\" -> \"{s}\" ({d} rule(s))", .{ entry.exp.index, nfs, disk, entry.rule_len });
         for (exports.rules[entry.rule_start..][0..entry.rule_len]) |*rule| {
             if (rule.allow.len == 0) any_open = true;
             if (rule.squash) |q| {
