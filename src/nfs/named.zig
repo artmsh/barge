@@ -297,6 +297,7 @@ fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequ
     const v_opt = s.exports.viewFor(fh, peer) catch null;
     const attrs = Attrs.readSettable(r, if (v_opt) |v| v.squash else null) catch |err| switch (err) {
         error.AttrNotSupp, error.BadOwner => return setattrDone(w, .attrnotsupp, .{}),
+        error.Invalid => return setattrDone(w, .inval, .{}),
         else => return err,
     };
     const v = s.exports.viewFor(fh, peer) catch |err| return setattrDone(w, fsStatus(err), .{});

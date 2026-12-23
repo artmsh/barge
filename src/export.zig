@@ -19,11 +19,15 @@ prefix: [1024]u8 = undefined,
 prefix_len: usize = 0,
 /// macOS: the filesystem the export is on, for fsgetpath.
 fsid: [2]i32 = .{ 0, 0 },
-/// One-byte export table index (0..63), carried in every handle after
-/// the type byte and authenticated by SipHash-2-4 (#27).
+/// The export's number, carried in every handle after the type byte and
+/// authenticated by SipHash-2-4 (#27): its place in the exports table when
+/// barge first saw its path (Exports.keepNumbers).
 index: u8 = 0,
 root_dev: u64 = 0,
 root_ino: u64 = 0,
+/// Linux: the mount the export is on. Another mount below it is not part
+/// of the export (handleAt).
+mount_id: ?i32 = null,
 /// all_squash: every client is this uid and gid. Whatever changes the
 /// export (creates, removes, renames, links) runs with this thread's
 /// filesystem ids set to these (Linux), so the kernel checks permissions
@@ -43,6 +47,9 @@ pub const Fh = struct {
     /// resolved it, for the log only.
     text: [max_label]u8 = undefined,
     text_len: u8 = 0,
+    /// The file may have a set-uid or set-gid bit: false only where
+    /// PUTFH's stat has just shown that it has none (View.enterWrite).
+    set_id: bool = true,
 
     pub const max_len = 128; // NFS4_FHSIZE
     pub const tag_len = 8;
@@ -184,6 +191,14 @@ pub fn sign(e: *const Export, kind: u8, fid: []const u8) Fh {
     return fh;
 }
 
+/// Take the number `index`, which the root's handle then carries.
+pub fn renumber(e: *Export, index: u8) void {
+    e.index = index;
+    var root = e.sign(e.root.buf[0], e.root.buf[2 .. e.root.len - Fh.tag_len]);
+    root.setLabel(e.root.label(), "");
+    e.root = root;
+}
+
 /// Verify and copy a wire filehandle under `key` without tying it to one export yet.
 pub fn decodeWire(key: *const [16]u8, raw: []const u8) error{ BadHandle, Forged }!Fh {
     if (raw.len < 2 + 4 + Fh.tag_len or raw.len > Fh.max_len) return error.BadHandle;
@@ -280,15 +295,29 @@ fn rcCheck(rc: anytype) !void {
     try check(std.posix.errno(rc));
 }
 
+/// name_to_handle_at into `h`; the id of the mount the file is on.
+fn kernelHandle(dirfd: i32, name: [*:0]const u8, h: *KernelHandle) !i32 {
+    const linux = std.os.linux;
+    h.* = .{ .bytes = @sizeOf(@FieldType(KernelHandle, "fid")), .kind = 0, .fid = undefined };
+    var mount_id: i32 = 0;
+    const flags: u32 = if (name[0] == 0) linux.AT.EMPTY_PATH else 0;
+    const errno = linux.errno(linux.name_to_handle_at(dirfd, name, @ptrCast(h), &mount_id, flags));
+    if (errno == .OPNOTSUPP) return error.NoHandles;
+    try check(errno);
+    return mount_id;
+}
+
 /// The handle for `name` in the directory `dirfd`, or for `dirfd`
-/// itself when `name` is "". A symlink gets a handle of its own.
+/// itself when `name` is "". A symlink gets a handle of its own. What is
+/// mounted below the export gets none: a kernel handle does not say which
+/// filesystem it is from, and resolve would look for it in the export's,
+/// where another file, outside the export even, may have the same one.
 pub fn handleAt(e: *const Export, dirfd: i32, name: [*:0]const u8) !Fh {
     if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        var h: KernelHandle = .{ .bytes = @sizeOf(@FieldType(KernelHandle, "fid")), .kind = 0, .fid = undefined };
-        var mount_id: i32 = 0;
-        const flags: u32 = if (name[0] == 0) linux.AT.EMPTY_PATH else 0;
-        try check(linux.errno(linux.name_to_handle_at(dirfd, name, @ptrCast(&h), &mount_id, flags)));
+        var h: KernelHandle = undefined;
+        // NoHandles: a mounted filesystem without any, as proc is
+        const mount_id = kernelHandle(dirfd, name, &h) catch |err| return if (err == error.NoHandles) error.Access else err;
+        if (mount_id != e.mount_id) return error.Access;
         if (h.kind < 0 or h.kind > 255) return error.HandleTooBig;
         return e.sign(@intCast(h.kind), h.fid[0..h.bytes]);
     }
@@ -414,21 +443,50 @@ pub fn pathOf(fd: i32, buf: *[1024]u8) ?[]const u8 {
 /// `path` below the export, "/" for the export itself, or null when it
 /// is not inside the export.
 pub fn below(e: *const Export, path: []const u8) ?[]const u8 {
-    const prefix = e.prefix[0..e.prefix_len];
+    return under(e.prefix[0..e.prefix_len], path);
+}
+
+fn under(prefix: []const u8, path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, prefix, "/")) return path;
     if (!std.mem.startsWith(u8, path, prefix)) return null;
     if (path.len == prefix.len) return "/";
     if (path[prefix.len] != '/') return null;
     return path[prefix.len..];
 }
 
+/// Whether the directory `dirfd` is the export or inside it, by the paths
+/// the kernel has for both now: the export itself may have been renamed.
+fn inside(e: *const Export, dirfd: i32) bool {
+    var own_buf: [1024]u8 = undefined;
+    const own = pathOf(e.dir.handle, &own_buf) orelse return false;
+    var fd = dirfd;
+    defer if (fd != dirfd) close(fd);
+    while (true) {
+        var buf: [1024]u8 = undefined;
+        if (pathOf(fd, &buf)) |path| return under(own, path) != null;
+        if (builtin.os.tag != .linux) return false;
+        // A path over PATH_MAX, which /proc does not show. Eight names up it
+        // still has 2,048 bytes, so that is not above the export.
+        const rc = std.os.linux.openat(fd, "../../../../../../../..", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (std.os.linux.errno(rc) != .SUCCESS) return false;
+        if (fd != dirfd) close(fd);
+        fd = @intCast(rc);
+    }
+}
+
 /// The label for `fh`, from the descriptor `fd` on it. A file the kernel
 /// found by handle with nothing in the dentry cache has no parent, and
 /// /proc/self/fd names it "/"; the label is then its inode number.
-pub fn describe(e: *const Export, fh: *Fh, fd: i32, ino: u64) void {
+/// Returns whether there was a path below the export.
+pub fn describe(e: *const Export, fh: *Fh, fd: i32, ino: u64) bool {
     var buf: [1024]u8 = undefined;
-    if (pathOf(fd, &buf)) |path| if (e.below(path)) |rest| return fh.setLabel(rest, "");
+    if (pathOf(fd, &buf)) |path| if (e.below(path)) |rest| {
+        fh.setLabel(rest, "");
+        return true;
+    };
     var num: [24]u8 = undefined;
     fh.setLabel(std.fmt.bufPrint(&num, "inode {d}", .{ino}) catch "?", "");
+    return false;
 }
 
 /// The export: its handle and the path every other must start with.
@@ -451,6 +509,10 @@ pub fn initAt(dir: Io.Dir, name: []const u8, key: [16]u8, index: u8) !Export {
     const rst = try statAt(dir.handle, "");
     e.root_dev = rst.dev;
     e.root_ino = rst.ino;
+    if (builtin.os.tag == .linux) {
+        var h: KernelHandle = undefined;
+        e.mount_id = try kernelHandle(dir.handle, "", &h);
+    }
     e.root = try e.handleAt(dir.handle, "");
     e.root.setLabel("/", "");
     return e;
@@ -491,10 +553,9 @@ pub fn parent(e: *const Export, fh: Fh) !?Fh {
         break :blk rc;
     };
     defer close(up);
-    var buf: [1024]u8 = undefined;
-    const rest = e.below(pathOf(up, &buf) orelse return error.Stale) orelse return error.Outside;
+    if (!e.inside(up)) return error.Outside;
     var p = try e.handleAt(up, "");
-    p.setLabel(rest, "");
+    if (!e.describe(&p, up, 0)) p.setLabel(fh.label(), "..");
     return p;
 }
 
@@ -502,19 +563,25 @@ pub fn parent(e: *const Export, fh: Fh) !?Fh {
 /// is kept open/delegated by barge (#23). On Linux an unlinked inode
 /// with a held descriptor outlives its last name, and open_by_handle_at
 /// still finds it; otherwise a link count of 0 is NFS4ERR_STALE as
-/// surely as ESTALE is.
+/// surely as ESTALE is. So is a directory outside the export, which one
+/// moved out of it is, and what a handle of something mounted below the
+/// export names, if an older barge gave one out. A file found by handle
+/// may have no path to tell by.
 pub fn find(e: *const Export, fh: *Fh, keep_unlinked: bool) !Stat {
     const fd = try e.resolve(fh, .look);
     defer close(fd);
     const st = try statAt(fd, "");
     if (st.nlink == 0 and !keep_unlinked) return error.Unlinked;
-    e.describe(fh, fd, st.ino);
+    if (!e.describe(fh, fd, st.ino) and st.kind == .directory and !e.inside(fd)) return error.Outside;
+    fh.set_id = st.mode & 0o6000 != 0;
     return st;
 }
 
 pub const Stat = struct {
-    kind: enum { file, directory, symlink, other, attrdir, named },
+    kind: enum { file, directory, symlink, block, character, socket, fifo, attrdir, named },
     dev: u64 = 0,
+    /// A device's major and minor numbers.
+    rdev: [2]u32 = .{ 0, 0 },
     ino: u64,
     /// When non-null (mountpoint entry in READDIR), reported as mounted_on_fileid.
     mounted_ino: ?u64 = null,
@@ -536,82 +603,8 @@ pub const Stat = struct {
     /// The change attribute: the inode's change time in nanoseconds, which
     /// is time_metadata (§5.8.1.4), as Part 2 chose.
     pub fn change(st: Stat) u64 {
-        return @as(u64, @intCast(st.ctime.sec)) * std.time.ns_per_s + st.ctime.nsec;
+        return @as(u64, @bitCast(st.ctime.sec)) *% std.time.ns_per_s +% st.ctime.nsec;
     }
-};
-
-/// The kernel's own stat record. std's File.Stat has no uid or gid, and
-/// the Linux build links no libc, so on Linux this is the layout the
-/// architecture's fstatat64 or newfstatat fills, one per architecture
-/// (the NAS's is the ARM EABI `struct stat64`); elsewhere it is libc's
-/// fstatat.
-pub const Raw = switch (builtin.os.tag) {
-    .linux => switch (builtin.cpu.arch) {
-        .x86_64 => extern struct {
-            dev: u64,
-            ino: u64,
-            nlink: u64,
-            mode: u32,
-            uid: u32,
-            gid: u32,
-            pad0: u32,
-            rdev: u64,
-            size: i64,
-            blksize: i64,
-            blocks: i64,
-            atime: i64,
-            atime_nsec: u64,
-            mtime: i64,
-            mtime_nsec: u64,
-            ctime: i64,
-            ctime_nsec: u64,
-            reserved: [3]i64,
-        },
-        .aarch64, .riscv64 => extern struct {
-            dev: u64,
-            ino: u64,
-            mode: u32,
-            nlink: u32,
-            uid: u32,
-            gid: u32,
-            rdev: u64,
-            pad1: u64,
-            size: i64,
-            blksize: i32,
-            pad2: i32,
-            blocks: i64,
-            atime: i64,
-            atime_nsec: u64,
-            mtime: i64,
-            mtime_nsec: u64,
-            ctime: i64,
-            ctime_nsec: u64,
-            reserved: [2]u32,
-        },
-        .arm => extern struct {
-            dev: u64,
-            pad0: [4]u8,
-            ino_truncated: u32,
-            mode: u32,
-            nlink: u32,
-            uid: u32,
-            gid: u32,
-            rdev: u64,
-            pad3: [4]u8,
-            size: i64,
-            blksize: u32,
-            blocks: u64,
-            atime: u32,
-            atime_nsec: u32,
-            mtime: u32,
-            mtime_nsec: u32,
-            ctime: u32,
-            ctime_nsec: u32,
-            ino: u64,
-        },
-        else => @compileError("no struct stat layout for this architecture"),
-    },
-    else => std.c.Stat,
 };
 
 pub fn stat(e: *const Export, io: Io, fh: Fh) !Stat {
@@ -622,36 +615,62 @@ pub fn stat(e: *const Export, io: Io, fh: Fh) !Stat {
 }
 
 /// `name` in the directory `dirfd`, not following a symlink, or `dirfd`
-/// itself when `name` is "": fstatat64 with AT_EMPTY_PATH, which works
-/// on an O_PATH descriptor.
+/// itself when `name` is "", which works on an O_PATH descriptor. statx,
+/// because its record is the same on every architecture and its times are
+/// 64 bits on the NAS too, where stat64 has 32 without a sign.
 pub fn statAt(dirfd: i32, name: [*:0]const u8) !Stat {
-    var st: Raw = undefined;
-    const rc = if (builtin.os.tag == .linux)
-        std.os.linux.syscall4(if (@hasField(std.os.linux.SYS, "fstatat64")) .fstatat64 else .newfstatat, @as(usize, @bitCast(@as(isize, dirfd))), @intFromPtr(name), @intFromPtr(&st), if (name[0] == 0) 0x1100 else 0x100) // AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW
-    else if (name[0] == 0)
-        std.c.fstat(dirfd, &st)
-    else
-        std.c.fstatat(dirfd, name, &st, std.c.AT.SYMLINK_NOFOLLOW);
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | @as(u32, if (name[0] == 0) linux.AT.EMPTY_PATH else 0);
+        try check(linux.errno(linux.statx(dirfd, name, flags, linux.STATX.BASIC_STATS, &st)));
+        return .{
+            .kind = kindOf(st.mode),
+            .ino = st.ino,
+            .dev = @as(u64, st.dev_major) << 32 | st.dev_minor,
+            .rdev = .{ st.rdev_major, st.rdev_minor },
+            .mode = st.mode & 0o7777,
+            .nlink = st.nlink,
+            .uid = st.uid,
+            .gid = st.gid,
+            .size = st.size,
+            .used = st.blocks * 512,
+            .atime = .{ .sec = st.atime.sec, .nsec = st.atime.nsec },
+            .mtime = .{ .sec = st.mtime.sec, .nsec = st.mtime.nsec },
+            .ctime = .{ .sec = st.ctime.sec, .nsec = st.ctime.nsec },
+        };
+    }
+    var st: std.c.Stat = undefined;
+    const rc = if (name[0] == 0) std.c.fstat(dirfd, &st) else std.c.fstatat(dirfd, name, &st, std.c.AT.SYMLINK_NOFOLLOW);
     try check(std.posix.errno(rc));
-    const mode: u32 = @intCast(st.mode);
+    const rdev: u32 = @bitCast(st.rdev);
     return .{
-        .kind = switch (mode & std.posix.S.IFMT) {
-            std.posix.S.IFREG => .file,
-            std.posix.S.IFDIR => .directory,
-            std.posix.S.IFLNK => .symlink,
-            else => .other,
-        },
-        .ino = @intCast(st.ino),
-        .dev = if (@typeInfo(@TypeOf(st.dev)).int.signedness == .signed) @as(u64, @bitCast(@as(i64, st.dev))) else @intCast(st.dev),
-        .mode = mode & 0o7777,
-        .nlink = @intCast(st.nlink),
-        .uid = @intCast(st.uid),
-        .gid = @intCast(st.gid),
+        .kind = kindOf(st.mode),
+        .ino = st.ino,
+        .dev = @as(u32, @bitCast(st.dev)),
+        .rdev = .{ rdev >> 24, rdev & 0xff_ffff },
+        .mode = @as(u32, st.mode) & 0o7777,
+        .nlink = st.nlink,
+        .uid = st.uid,
+        .gid = st.gid,
         .size = @intCast(st.size),
         .used = @as(u64, @intCast(st.blocks)) * 512,
-        .atime = if (builtin.os.tag == .linux) .{ .sec = st.atime, .nsec = @intCast(st.atime_nsec) } else time(st.atime()),
-        .mtime = if (builtin.os.tag == .linux) .{ .sec = st.mtime, .nsec = @intCast(st.mtime_nsec) } else time(st.mtime()),
-        .ctime = if (builtin.os.tag == .linux) .{ .sec = st.ctime, .nsec = @intCast(st.ctime_nsec) } else time(st.ctime()),
+        .atime = time(st.atime()),
+        .mtime = time(st.mtime()),
+        .ctime = time(st.ctime()),
+    };
+}
+
+fn kindOf(mode: u32) @FieldType(Stat, "kind") {
+    const S = std.posix.S;
+    return switch (mode & S.IFMT) {
+        S.IFREG => .file,
+        S.IFDIR => .directory,
+        S.IFLNK => .symlink,
+        S.IFBLK => .block,
+        S.IFCHR => .character,
+        S.IFSOCK => .socket,
+        else => .fifo,
     };
 }
 
@@ -696,10 +715,8 @@ pub fn createChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, exc
     {
         const as = e.enterIds(ids);
         defer e.leave(as);
-        const created = openAt(dirfd, path, .create, mode);
+        const created = if (verifier) |v| createVerified(dirfd, path, mode, v) else openAt(dirfd, path, .create, mode);
         if (created) |fd| {
-            errdefer close(fd);
-            if (verifier) |v| try setVerifier(fd, v);
             close(fd);
         } else |err| {
             if (err != error.Exist or (exclusive and verifier == null)) return err;
@@ -707,6 +724,7 @@ pub fn createChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, exc
                 if (!matchesVerifier(dirfd, path, v)) return error.Exist;
             } else {
                 existed = true;
+                _ = try e.handleAt(dirfd, path); // refuses a file of another mount before it is emptied
                 if (truncate) close(try openAt(dirfd, path, .truncate, 0));
             }
         }
@@ -714,6 +732,34 @@ pub fn createChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, exc
     var fh = try e.handleAt(dirfd, path);
     fh.setLabel(dir.label(), name);
     return .{ .fh = fh, .existed = existed };
+}
+
+/// `path`, made with the verifier in its times. Where the filesystem has
+/// O_TMPFILE the file gets its name last, so that no crash leaves one
+/// without the verifier, which would refuse the client's repeated create.
+fn createVerified(dirfd: i32, path: [*:0]const u8, mode: u32, verf: [8]u8) !i32 {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        if (statAt(dirfd, path)) |_| return error.Exist else |err| if (err != error.NoEnt) return err;
+        const rc = linux.openat(dirfd, ".", .{ .ACCMODE = .WRONLY, .TMPFILE = true, .DIRECTORY = true, .CLOEXEC = true }, mode);
+        switch (linux.errno(rc)) {
+            .OPNOTSUPP => {},
+            else => |errno| {
+                try check(errno);
+                const fd: i32 = @intCast(rc);
+                errdefer close(fd);
+                try setVerifier(fd, verf);
+                var link: [32]u8 = undefined;
+                const unnamed = std.fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
+                try rcCheck(linux.linkat(linux.AT.FDCWD, unnamed, dirfd, path, linux.AT.SYMLINK_FOLLOW));
+                return fd;
+            },
+        }
+    }
+    const fd = try openAt(dirfd, path, .create, mode);
+    errdefer close(fd);
+    try setVerifier(fd, verf);
+    return fd;
 }
 
 fn verifierTimes(verf: [8]u8) struct { atime: i64, mtime: i64 } {
@@ -791,6 +837,13 @@ pub fn mkdirChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, mode
     }
     var fh = try e.handleAt(dirfd, path);
     fh.setLabel(dir.label(), name);
+    // mkdir leaves out set-gid, and macOS the sticky bit too. One that
+    // chmod is refused as well is missing from CREATE's attrset.
+    if (mode & 0o7000 != 0 and (try statAt(dirfd, path)).mode & 0o7000 != mode & 0o7000) {
+        var setter = try Setter.initAs(e, ids, fh);
+        defer setter.deinit();
+        setter.chmod(mode) catch {};
+    }
     return fh;
 }
 
@@ -956,6 +1009,7 @@ pub const Setter = struct {
     }
 
     pub fn truncate(st: *const Setter, size: u64) !void {
+        if (size > std.math.maxInt(i64)) return error.FileTooBig;
         const as = st.e.enterIds(st.squash);
         defer st.e.leave(as);
         if (builtin.os.tag == .linux) {
@@ -979,7 +1033,7 @@ pub const Setter = struct {
         if (builtin.os.tag == .linux)
             try rcCheck(std.os.linux.fchmodat(std.os.linux.AT.FDCWD, st.z(), mode))
         else
-            try rcCheck(std.c.fchmodat(std.c.AT.FDCWD, st.z(), @intCast(mode), 0));
+            try rcCheck(std.c.fchmodat(std.c.AT.FDCWD, st.z(), @intCast(mode), std.c.AT.SYMLINK_NOFOLLOW));
     }
 
     /// -1 leaves an id as it is.
@@ -990,7 +1044,7 @@ pub const Setter = struct {
         if (builtin.os.tag == .linux)
             try rcCheck(std.os.linux.fchownat(std.os.linux.AT.FDCWD, st.z(), uid orelse keep, gid orelse keep, 0))
         else
-            try rcCheck(std.c.fchownat(std.c.AT.FDCWD, st.z(), uid orelse keep, gid orelse keep, 0));
+            try rcCheck(std.c.fchownat(std.c.AT.FDCWD, st.z(), uid orelse keep, gid orelse keep, std.c.AT.SYMLINK_NOFOLLOW));
     }
 
     pub fn utimes(st: *const Setter, atime: ?SetTime, mtime: ?SetTime) !void {
@@ -998,33 +1052,38 @@ pub const Setter = struct {
         defer st.e.leave(as);
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
-            const times = [2]linux.timespec{ spec(linux.timespec, linux.UTIME, atime), spec(linux.timespec, linux.UTIME, mtime) };
-            try rcCheck(linux.utimensat(linux.AT.FDCWD, st.z(), &times, 0));
+            // 64-bit times on the NAS too, whose own timespec ends in 2038
+            const times = [2]linux.kernel_timespec{ spec(linux.kernel_timespec, linux.UTIME, atime), spec(linux.kernel_timespec, linux.UTIME, mtime) };
+            const number: linux.SYS = if (@hasField(linux.SYS, "utimensat_time64")) .utimensat_time64 else .utimensat;
+            try rcCheck(linux.syscall4(number, @as(u32, @bitCast(@as(i32, linux.AT.FDCWD))), @intFromPtr(st.z()), @intFromPtr(&times), 0));
         } else {
             const times = [2]std.c.timespec{ spec(std.c.timespec, std.c.UTIME, atime), spec(std.c.timespec, std.c.UTIME, mtime) };
-            try rcCheck(std.c.utimensat(std.c.AT.FDCWD, st.z(), &times, 0));
+            try rcCheck(std.c.utimensat(std.c.AT.FDCWD, st.z(), &times, std.c.AT.SYMLINK_NOFOLLOW));
         }
     }
 
     fn spec(comptime T: type, comptime U: type, t: ?SetTime) T {
-        const v = t orelse return U.OMIT;
+        const v = t orelse return .{ .sec = 0, .nsec = U.OMIT.nsec };
         return switch (v) {
-            .now => U.NOW,
-            .at => |at| .{ .sec = @intCast(at.sec), .nsec = @intCast(at.nsec) },
+            .now => .{ .sec = 0, .nsec = U.NOW.nsec },
+            .at => |at| .{ .sec = at.sec, .nsec = @intCast(at.nsec) }, // readSettable has checked nsec
         };
     }
 };
 
 /// What the squashed client may do to a file of this mode and owner, by
 /// the mode bits of its class: owner, group, or other. With no squash,
-/// barge's own ids decide, and root may do anything a mode bit allows
-/// someone. Returns the r, w and x bits (4, 2, 1).
+/// barge's own ids decide, and root may do anything but execute a file
+/// that nobody may. Returns the r, w and x bits (4, 2, 1).
 pub fn rights(e: *const Export, st: Stat) u32 {
     return rightsFor(e.squash, st);
 }
 
 pub fn rightsFor(squash_ids: ?Ids, st: Stat) u32 {
-    const ids = squash_ids orelse return @as(u32, if (st.mode & 0o444 != 0) 4 else 0) | 2 | @as(u32, if (st.mode & 0o111 != 0) 1 else 0);
+    const ids = squash_ids orelse {
+        const directory = st.kind == .directory or st.kind == .attrdir;
+        return if (directory or st.mode & 0o111 != 0) 7 else 6;
+    };
     if (st.uid == ids.uid) return (st.mode >> 6) & 7;
     if (st.gid == ids.gid) return (st.mode >> 3) & 7;
     return st.mode & 7;
