@@ -28,9 +28,10 @@ hello from barge
 > [!WARNING]
 > **Beta.** A Mac that holds a file open while barge restarts can loop on reclaim until it
 > reboots (#7 (barge#7)), so unmount the Macs before a restart.
-> barge has served one NAS on port 2049 since 2026-11-09; 43 regression tests run in CI on
-> macOS, and the Linux-only paths are checked by the probes in `tools/`. Beta ends when #7 has
-> a restart policy and the open protocol defects (#18, #19, #23) are fixed.
+> barge has served one NAS on port 2049 since 2026-11-09. `main` moves
+> only to a commit that passes the tests on macOS and in a Linux guest, there also as the NAS's
+> 32-bit ARM build under emulation. Beta ends when #7 has a restart policy and the open
+> protocol defects (#18, #19, #23) are fixed.
 
 ## Rationale
 
