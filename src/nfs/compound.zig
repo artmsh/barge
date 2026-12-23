@@ -343,6 +343,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
                     error.NameTooLong => .nametoolong,
                     error.NotDir => .notdir,
                     error.Stale => .stale,
+                    error.Access => .access, // another filesystem mounted there
                     error.HandleTooBig => .serverfault,
                     else => .noent,
                 };

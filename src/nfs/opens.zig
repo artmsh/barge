@@ -309,7 +309,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 return result(w, .open, .isdir);
             }
             break :blk exp.child(start, name) catch |err|
-                return result(w, .open, if (err == error.NameTooLong) .nametoolong else .noent);
+                return result(w, .open, if (err == error.NameTooLong) .nametoolong else if (err == error.Access) .access else .noent);
         },
         1 => blk: { // CLAIM_PREVIOUS: the current filehandle is the file the client had open
             reclaim_deleg = try r.word(); // the delegation it had on it: 0 none, 1 read
