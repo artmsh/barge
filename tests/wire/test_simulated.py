@@ -92,7 +92,7 @@ class Files(unittest.TestCase):
                 self.assertEqual((r.data, r.eof), (b'', False), offset)
                 self.assertEqual(c.at(fh, READ(ANON, offset, 1)).ok().value.data, b'x', offset)
 
-    @(unittest.expectedFailure if linux else lambda test: test)  # a known limit (docs/features.md): Linux 6.12 moves ctime once a clock tick, and barge has no other source
+    @unittest.skipIf(linux, 'a known limit (docs/features.md): Linux 6.12 moves ctime once a clock tick, and barge has no other source')
     def test_change_within_a_tick(self):
         """ATT-04: every change moves the change attribute, however soon after the last (RFC 8881 5.8.1.4)."""
         with Server() as srv:
