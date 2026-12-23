@@ -110,11 +110,16 @@ While a revoked delegation is kept, SEQUENCE SHALL set `SEQ4_STATUS_RECALLABLE_S
 - **THEN** SEQUENCE carries `0x40`, TEST_STATEID reports DELEG_REVOKED, and after FREE_STATEID the flag clears
 
 ### Requirement: Stale-session recall rejections free immediately
-A CB_RECALL rejected with BADHANDLE or BAD_STATEID after the granting OPEN's session slot has moved on SHALL be freed, not kept as revoked, when it is revoked a lease later. A BADHANDLE for an inode with no links left SHALL free it at once.
+A CB_RECALL rejected with BADHANDLE or BAD_STATEID after the granting OPEN's session slot has moved on SHALL be freed, not kept as revoked, when it is revoked a lease later. A BADHANDLE for an inode with no links left SHALL free the delegation it answers for at once, and no other.
 
 #### Scenario: Client already forgot the delegation
 - **WHEN** the client answers CB_RECALL with BAD_STATEID after a later request on the OPEN's slot
 - **THEN** a lease later the delegation is freed rather than parked, and no `0x40` is announced for it
+
+#### Scenario: Two recalls, one rejected
+- **GIVEN** a client accepted the recall for a file that has been removed, and has not returned the delegation yet
+- **WHEN** it answers the recall for another file with BADHANDLE
+- **THEN** its DELEGRETURN for the first still succeeds
 
 ### Requirement: Revocation keeps courtesy state
 Revoking a delegation SHALL NOT release the client's other courtesy state.
@@ -131,11 +136,15 @@ When the back-channel connection closes, or a CB_RECALL write on it fails, barge
 - **THEN** its SEQUENCE replies carry CB_PATH_DOWN until it binds a back channel
 
 ### Requirement: Pending recalls resume after BIND_CONN_TO_SESSION
-A recall waiting for a back channel SHALL be sent over the connection the client binds with BIND_CONN_TO_SESSION, starting 20 ms after the bind. A recall still unanswered one lease after it began SHALL be revoked.
+A recall waiting for a back channel SHALL be sent over the connection the client binds with BIND_CONN_TO_SESSION, starting 20 ms after the bind. It SHALL be sent in the same way over the back channel of a new session the client creates, also when the session it was first sent on is destroyed or replaced before the reply. A recall still unanswered one lease after it began SHALL be revoked.
 
 #### Scenario: Recall after rebind
 - **WHEN** a recall is pending and the client binds a new back channel
 - **THEN** the recall is sent on it about 20 ms later, and the client returns the delegation
+
+#### Scenario: New session instead of a rebind
+- **WHEN** a recall is pending and the client creates a new session with a back channel
+- **THEN** the recall is sent on that session
 
 ### Requirement: Callback DELAY is retried
 A callback answered NFS4ERR_DELAY SHALL be retried after 100 ms, doubling up to 2 s. The retry SHALL reuse the CB_SEQUENCE sequence id when CB_SEQUENCE did not run or failed with an error other than RETRY_UNCACHED_REP or SEQ_FALSE_RETRY. A recall whose connection closed before its reply SHALL also reuse it.
@@ -188,7 +197,7 @@ A change to the named attributes of a delegated file that the holder makes throu
 - **THEN** no CB_RECALL is sent and the delegation stays held
 
 ### Requirement: Another client's change recalls first
-A change through barge to a delegated file, by a client that does not hold the delegation, SHALL be answered NFS4ERR_DELAY and SHALL recall the delegation, also when the change breaks no lease (RENAME, LINK, REMOVE, SETATTR of mode or times, a named-attribute change). OPEN SHALL grant no delegation while any client's change to the file runs, nor for a while after a recall for another's change. Linux builds only.
+A change through barge to a delegated file, by a client that does not hold the delegation, SHALL be answered NFS4ERR_DELAY and SHALL recall the delegation, also when the change breaks no lease (RENAME, LINK, REMOVE, SETATTR of mode or times, a named-attribute change). OPEN SHALL grant no delegation while any client's change to the file runs, nor for a while after a recall for another's change or OPEN. Linux builds only.
 
 #### Scenario: Another client renames the file
 - **GIVEN** client A holds a read delegation on a file and is not changing it
@@ -196,9 +205,9 @@ A change through barge to a delegated file, by a client that does not hold the d
 - **THEN** B's RENAME gets NFS4ERR_DELAY, barge recalls A's delegation, and B's retry succeeds once A has returned it
 
 #### Scenario: Two holders
-- **GIVEN** clients A and C each hold a read delegation on a file, and A has it open for writing
-- **WHEN** A sends WRITE
-- **THEN** the WRITE gets NFS4ERR_DELAY and barge recalls C's delegation; once C has returned it, A's retry succeeds and A keeps its delegation
+- **GIVEN** clients A and C each hold a read delegation on a file
+- **WHEN** A opens it for writing
+- **THEN** the OPEN gets NFS4ERR_DELAY and barge recalls C's delegation; once C has returned it, A's retry succeeds and A keeps its delegation
 
 #### Scenario: Read open during a write-back
 - **GIVEN** a client's WRITE with the bypass stateid to a file is running
@@ -211,7 +220,7 @@ A change through barge to a delegated file, by a client that does not hold the d
 - **THEN** A's new OPEN gets no delegation, and B's retried REMOVE succeeds
 
 ### Requirement: Only real changes recall
-COMMIT SHALL recall no delegation: it changes no data. A REMOVE, RENAME or LINK that the directory's mode bits refuse the client SHALL get NFS4ERR_ACCESS, and one whose directory handle is no directory NFS4ERR_NOTDIR, before any recall; the sticky bit and ACLs are left to the kernel, after the recall. The NFS4ERR_ACCESS answer applies to both builds; delegations exist in Linux builds only.
+COMMIT SHALL recall no delegation: it changes no data. A REMOVE, RENAME or LINK that the directory's mode bits refuse the client SHALL get NFS4ERR_ACCESS, and one whose directory handle is no directory NFS4ERR_NOTDIR, before any recall; so SHALL a RENAME of a name that does not exist get NFS4ERR_NOENT. The sticky bit and ACLs are left to the kernel, after the recall. The NFS4ERR_ACCESS answer applies to both builds; delegations exist in Linux builds only.
 
 #### Scenario: Another client's COMMIT
 - **WHEN** client B sends COMMIT for a file client A holds a delegation on
@@ -222,6 +231,11 @@ COMMIT SHALL recall no delegation: it changes no data. A REMOVE, RENAME or LINK 
 - **WHEN** B removes the file
 - **THEN** B gets NFS4ERR_ACCESS and A's delegation stays held
 
+#### Scenario: RENAME of nothing
+- **GIVEN** client A holds a delegation on `f`
+- **WHEN** client B renames `missing` to `f`
+- **THEN** B gets NFS4ERR_NOENT and A's delegation stays held
+
 ### Requirement: The holder writes back during its recall
 While a delegation is being recalled, its holder's WRITE and other changes to the file SHALL go ahead rather than get NFS4ERR_DELAY, so that the holder can flush its cached data and return the delegation. From the holder's first such write to the return, a process on the NAS that opens the file for writing SHALL no longer be held up. Linux builds only.
 
@@ -229,3 +243,32 @@ While a delegation is being recalled, its holder's WRITE and other changes to th
 - **GIVEN** client A's delegation on a file is being recalled because client B renamed it
 - **WHEN** A sends WRITE to the file before DELEGRETURN
 - **THEN** the WRITE succeeds
+
+### Requirement: A callback holds up nobody
+Sending a callback SHALL NOT delay any request of another client, however long the callback's receiver leaves its connection unread. A callback not answered within one lease SHALL be given up: later recalls to that client SHALL be sent, and a reply that still comes SHALL be ignored. Linux builds only.
+
+#### Scenario: Holder stops reading
+- **GIVEN** client A holds a delegation and reads nothing from its connection, whose buffers are full
+- **WHEN** a process on the NAS opens the file for writing
+- **THEN** client B's requests are answered as before, and the process goes on when A's delegation is revoked
+
+#### Scenario: Recall after an unanswered one
+- **GIVEN** a client that did not answer a CB_RECALL for a lease, and holds a delegation on another file
+- **WHEN** that other file is opened for writing on the NAS
+- **THEN** the client is sent a CB_RECALL for it
+
+### Requirement: Another client's OPEN recalls first
+An OPEN for writing, or with deny READ, of a file another client holds a delegation on SHALL be answered NFS4ERR_DELAY and SHALL recall the delegation (RFC 8881 §10.4). The holder's own OPEN SHALL NOT recall its delegation, and a reclaim (CLAIM_PREVIOUS) SHALL recall none. Linux builds only.
+
+#### Scenario: Another client opens the file for writing
+- **GIVEN** client A holds a read delegation on a file
+- **WHEN** client B opens the file for writing, or for reading with deny READ
+- **THEN** B's OPEN gets NFS4ERR_DELAY, barge recalls A's delegation, and B's retry succeeds once A has returned it and has no open that conflicts
+
+### Requirement: Every name of a file counts
+A delegation, a share reservation, a lock and a change SHALL concern the file, through any of its names and any export of its filesystem.
+
+#### Scenario: Hard link in a nested export
+- **GIVEN** `/share` and `/share/sub` are exports of one filesystem, and `sub/link` is a hard link to `file`
+- **WHEN** client A holds a delegation on `file` and client B changes the mode of `sub/link`
+- **THEN** B gets NFS4ERR_DELAY and barge recalls A's delegation

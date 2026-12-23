@@ -43,14 +43,14 @@ WRITE, COPY and COMMIT SHALL answer NFS4ERR_NOSPC, NFS4ERR_DQUOT, NFS4ERR_FBIG o
 - **THEN** WRITE answers NFS4ERR_NOSPC
 
 ### Requirement: Write verifier moves on failure
-Any failed write, copy or sync, other than one failing with DELAY or STALE, SHALL change the write verifier's failure half and keep its boot half. Clients then resend UNSTABLE data instead of trusting a later COMMIT.
+Any failed write, copy or sync, other than one failing with DELAY or STALE, or refused before it reached the file, SHALL change the write verifier's failure half and keep its boot half. Clients then resend UNSTABLE data instead of trusting a later COMMIT.
 
 #### Scenario: Failed fsync
 - **WHEN** a COMMIT's fsync fails and the client retries COMMIT
 - **THEN** the verifier differs from the one returned by its earlier UNSTABLE WRITEs
 
 ### Requirement: OPEN create modes
-OPEN SHALL create files under UNCHECKED4, GUARDED4, EXCLUSIVE4 and EXCLUSIVE4_1, and SHALL check the grace period before creating. For the exclusive modes, the 8-byte verifier SHALL be kept in the file's atime and mtime, so that a retry past the slot cache succeeds.
+OPEN SHALL create files under UNCHECKED4, GUARDED4, EXCLUSIVE4 and EXCLUSIVE4_1, and SHALL check the grace period before creating. For the exclusive modes, the 8-byte verifier SHALL be kept in the file's atime and mtime, so that a retry past the slot cache succeeds. On a Linux filesystem that has unnamed temporary files, the file SHALL get its name only once the verifier is stored.
 
 #### Scenario: O_EXCL create
 - **WHEN** a 4.1 or 4.2 client creates a file with `O_EXCL`
@@ -60,12 +60,20 @@ OPEN SHALL create files under UNCHECKED4, GUARDED4, EXCLUSIVE4 and EXCLUSIVE4_1,
 - **WHEN** the same EXCLUSIVE4_1 OPEN is retried after its slot reply was lost
 - **THEN** the retry succeeds on the file it already created
 
+#### Scenario: Killed during an exclusive create
+- **WHEN** barge is killed on ext4 while it stores the verifier, and the client repeats the OPEN after the restart
+- **THEN** the OPEN creates the file
+
 ### Requirement: Client-supplied modes are not masked
-barge SHALL run with umask 0, so a created object has exactly the mode the client sent.
+barge SHALL run with umask 0, so a created object has exactly the mode the client sent. When the kernel withholds a new directory's set-uid, set-gid or sticky bit from the squashed identity, the reply's attrset SHALL leave `mode` out.
 
 #### Scenario: Mode 0644
 - **WHEN** a client creates a file with mode 0644
 - **THEN** the file on disk has mode 0644
+
+#### Scenario: Sticky directory
+- **WHEN** a client creates a directory with mode 01777
+- **THEN** the directory has that mode, or the reply's attrset does not name `mode`
 
 ### Requirement: CREATE makes directories and symlinks
 CREATE SHALL make directories (NF4DIR) and symbolic links (NF4LNK). Any other type SHALL get NFS4ERR_BADTYPE.
@@ -73,3 +81,18 @@ CREATE SHALL make directories (NF4DIR) and symbolic links (NF4LNK). Any other ty
 #### Scenario: mkdir
 - **WHEN** a client runs `mkdir`
 - **THEN** the directory exists on the NAS with the requested mode
+
+### Requirement: Largest offset
+A WRITE or COPY that would end past offset 2^63 - 1 SHALL answer NFS4ERR_FBIG and SHALL write nothing.
+
+#### Scenario: WRITE at 2^64 - 1
+- **WHEN** a client WRITEs five bytes at offset 2^63 - 1, 2^63 or 2^64 - 1
+- **THEN** barge answers NFS4ERR_FBIG, and the file and the write verifier are unchanged
+
+### Requirement: A refused OPEN changes nothing
+An OPEN of an existing file with size 0 SHALL truncate it only when the OPEN succeeds. One that is answered with an error, NFS4ERR_DELAY included, SHALL leave the file's data and the owner's open as they were. The same holds for a named attribute.
+
+#### Scenario: Truncating OPEN against a deny reservation
+- **GIVEN** client A has a file open with deny WRITE
+- **WHEN** client B opens it for writing with size 0
+- **THEN** B gets NFS4ERR_SHARE_DENIED and the file keeps its data
