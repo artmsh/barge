@@ -137,10 +137,10 @@ class ClientState(unittest.TestCase):
             until(lambda: alive(b) and alive(live) and 'idle: courtesy' in srv.log, 5, 'a courtesy client')
             last, end = {}, time.monotonic() + 3  # a lease, a sweep, and one second more
             while time.monotonic() < end and set(last.values()) != {Status.OK}:
-                for n in fs:
+                for n in 'live', 'courtesy':
                     if last.get(n) != Status.OK: last[n] = b.at(b.root, OPEN(n, SHARE_READ, DENY_READ, owner=n)).status
                 live.call([]).ok()
-                if live.callbacks and fs['live']: give_back(live, fs.pop('live'))
+                if live.callbacks and 'live' in fs: give_back(live, fs.pop('live'))
                 time.sleep(0.05)
             for n, c in ('live', live), ('courtesy', asleep):
                 with self.subTest(n): self.assertEqual((last[n], len(c.callbacks)), (Status.OK, 1), '(status, recalls)')
@@ -322,7 +322,7 @@ class Restart(unittest.TestCase):
                 key = (srv.state / 'barge.key').read_bytes()
                 self.assertEqual((len(key), stat.S_IMODE((srv.state / 'barge.key').stat().st_mode)), (16, 0o600))
                 srv.client().open('f', deny=DENY_READ)
-                self.assertEqual({p.name for p in srv.state.iterdir()}, {'log', 'barge.key', 'barge.clients', 'barge.deny'})
+                self.assertEqual({p.name for p in srv.state.iterdir()}, {'log', 'barge.key', 'barge.boot', 'barge.clients', 'barge.deny'})
                 self.assertEqual(os.listdir(srv.export), ['f'])
                 srv.restart()
                 self.assertEqual((srv.state / 'barge.key').read_bytes(), key)
@@ -827,17 +827,20 @@ class Delegations(unittest.TestCase):
             source = b.open('source', SHARE_BOTH)
             root, copying = [PUTROOTFH(), SAVEFH()], [PUTFH(source.fh), SAVEFH()]
             def attr(f, *ops): return [PUTFH(f.fh), OPENATTR(), *ops]
+            # a file is written by an open, which is what waits then, or by a special stateid
+            def opened(n, *ops): return [PUTROOTFH(), OPEN(n, SHARE_BOTH), *ops]
             changes = {
-                'rename': lambda n, f, w: [*root, RENAME(n, n + '.moved')], 'rename over': lambda n, f, w: [*root, RENAME('over', n)],
-                'link': lambda n, f, w: [PUTFH(f.fh), SAVEFH(), PUTROOTFH(), LINK(n + '.link')], 'remove': lambda n, f, w: [PUTROOTFH(), REMOVE(n)],
-                'mode': lambda n, f, w: [PUTFH(f.fh), SETATTR({'mode': 0o600})], 'mtime': lambda n, f, w: [PUTFH(f.fh), SETATTR({'time_modify_set': 5})],
-                'size': lambda n, f, w: [PUTFH(f.fh), SETATTR({'size': 1}, w)], 'write': lambda n, f, w: [PUTFH(f.fh), WRITE(b'x', w)],
-                'copy': lambda n, f, w: [*copying, PUTFH(f.fh), COPY(source.stateid, w)],
-                'clone': lambda n, f, w: [*copying, PUTFH(f.fh), CLONE(source.stateid, w)],
-                'allocate': lambda n, f, w: [PUTFH(f.fh), ALLOCATE(w, 0, 8192)], 'deallocate': lambda n, f, w: [PUTFH(f.fh), DEALLOCATE(w, 0, 2)],
-                'truncating open': lambda n, f, w: [PUTROOTFH(), OPEN(n, SHARE_BOTH, create=UNCHECKED, attrs={'size': 0})],
-                'named create': lambda n, f, w: attr(f, OPEN('new', SHARE_BOTH, create=UNCHECKED)), 'named write': lambda n, f, w: attr(f, LOOKUP('attr'), WRITE(b'xy')),
-                'named remove': lambda n, f, w: attr(f, REMOVE('attr')), 'named rename': lambda n, f, w: [*attr(f, SAVEFH()), RENAME('attr', 'other')]}
+                'rename': lambda n, f: [*root, RENAME(n, n + '.moved')], 'rename over': lambda n, f: [*root, RENAME('over', n)],
+                'link': lambda n, f: [PUTFH(f.fh), SAVEFH(), PUTROOTFH(), LINK(n + '.link')], 'remove': lambda n, f: [PUTROOTFH(), REMOVE(n)],
+                'mode': lambda n, f: [PUTFH(f.fh), SETATTR({'mode': 0o600})], 'mtime': lambda n, f: [PUTFH(f.fh), SETATTR({'time_modify_set': 5})],
+                'size': lambda n, f: [PUTFH(f.fh), SETATTR({'size': 1}, ANON)], 'write': lambda n, f: [PUTFH(f.fh), WRITE(b'x', BYPASS)],
+                'open, size': lambda n, f: opened(n, SETATTR({'size': 1}, CURRENT)), 'open, write': lambda n, f: opened(n, WRITE(b'x', CURRENT)),
+                'open, copy': lambda n, f: [*copying, *opened(n, COPY(source.stateid, CURRENT))],
+                'open, clone': lambda n, f: [*copying, *opened(n, CLONE(source.stateid, CURRENT))],
+                'open, allocate': lambda n, f: opened(n, ALLOCATE(CURRENT, 0, 8192)), 'open, deallocate': lambda n, f: opened(n, DEALLOCATE(CURRENT, 0, 2)),
+                'truncating open': lambda n, f: [PUTROOTFH(), OPEN(n, SHARE_BOTH, create=UNCHECKED, attrs={'size': 0})],
+                'named create': lambda n, f: attr(f, OPEN('new', SHARE_BOTH, create=UNCHECKED)), 'named write': lambda n, f: attr(f, LOOKUP('attr'), WRITE(b'xy')),
+                'named remove': lambda n, f: attr(f, REMOVE('attr')), 'named rename': lambda n, f: [*attr(f, SAVEFH()), RENAME('attr', 'other')]}
             def seen(n):
                 p, st = srv.export / n, os.stat(srv.export / n)
                 return (p.read_bytes(), {x: os.getxattr(p, x) for x in os.listxattr(p)}, st.st_mode, st.st_nlink, st.st_ctime_ns, sorted(os.listdir(srv.export)))
@@ -846,27 +849,25 @@ class Delegations(unittest.TestCase):
                     put(srv, n)
                     os.setxattr(srv.export / n, 'user.attr', b'value')
                     f = held(a, n)
-                    w = b.open(n, SHARE_BOTH).stateid
                     a.callbacks.clear()
                     before = seen(n)
-                    self.assertEqual(b.call(ops(n, f, w)).status, Status.DELAY)
+                    self.assertEqual(b.call(ops(n, f)).status, Status.DELAY)
                     self.assertEqual(a.recall().stateid, f.delegation.stateid)
-                    self.assertEqual(b.call(ops(n, f, w)).status, Status.DELAY)
+                    self.assertEqual(b.call(ops(n, f)).status, Status.DELAY)
                     self.assertEqual((seen(n), len(a.callbacks)), (before, 1))
                     give_back(a, f)
-                    r = b.call(ops(n, f, w))
-                    if n == 'clone' and r.status == Status.NOTSUPP: continue
+                    r = b.call(ops(n, f))
+                    if n == 'open, clone' and r.status == Status.NOTSUPP: continue
                     self.assertEqual(r.status, Status.OK)
                     self.assertNotEqual(seen(n) if n not in ('rename', 'remove') else None, before)
 
             put(srv, 'two')
             f, theirs = held(a, 'two'), held(b, 'two')
-            w = a.open('two', SHARE_BOTH)
             a.callbacks.clear()
-            self.assertEqual(a.at(w.fh, WRITE(b'x', w.stateid)).status, Status.DELAY)
+            self.assertEqual(a.call([PUTROOTFH(), OPEN('two', SHARE_BOTH)]).status, Status.DELAY)
             self.assertEqual(b.recall().stateid, theirs.delegation.stateid)
             give_back(b, theirs)
-            a.write(w, b'x')
+            a.write(a.open('two', SHARE_BOTH), b'x')
             self.assertEqual((test(a, f.delegation.stateid), a.callbacks), ([Status.OK], []))
 
     def test_reader_that_keeps_reopening(self):

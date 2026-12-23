@@ -19,8 +19,8 @@ const fsStatus = compound.fsStatus;
 /// protects reclaimed deny reservations and is refused by a deny-read open;
 /// the bypass value (all ones) reads past both. Null for any other stateid.
 /// READ, READ_PLUS, SEEK and the COPY source all ask here (#14).
-pub fn specialRead(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?Status {
-    return specialIo(s, sid, fh, clientid, false);
+pub fn specialRead(s: *Server, sid: Stateid, fh: Export.Fh, _: u64) ?Status {
+    return specialIo(s, sid, fh, false);
 }
 
 /// A write with a special stateid: WRITE, a SETATTR of size, a WRITE of a
@@ -31,8 +31,8 @@ pub fn specialRead(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?Stat
 /// cached after its last CLOSE of a file with the bypass value (dk 1879).
 /// No open checked the caller's access, so the caller asks the mode as
 /// well. Null for any other stateid.
-pub fn specialWrite(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64) ?Status {
-    return specialIo(s, sid, fh, clientid, true);
+pub fn specialWrite(s: *Server, sid: Stateid, fh: Export.Fh, _: u64) ?Status {
+    return specialIo(s, sid, fh, true);
 }
 
 pub fn isSpecial(sid: Stateid) bool {
@@ -40,13 +40,13 @@ pub fn isSpecial(sid: Stateid) bool {
         (sid.seqid == 0xffffffff and std.mem.allEqual(u8, &sid.other, 0xff));
 }
 
-fn specialIo(s: *Server, sid: Stateid, fh: Export.Fh, clientid: u64, write: bool) ?Status {
+fn specialIo(s: *Server, sid: Stateid, fh: Export.Fh, write: bool) ?Status {
     if (!isSpecial(sid)) return null;
     if (sid.seqid == 0xffffffff and !write) return .ok;
     s.hold();
     defer s.release();
     if (s.inGrace() and s.deny_grace) return .grace;
-    if (s.shareConflict(fh, if (write) 2 else 1, 0, clientid)) return .share_denied;
+    if (s.shareConflict(fh, if (write) 2 else 1, 0)) return .share_denied;
     return .ok;
 }
 

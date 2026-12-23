@@ -673,7 +673,7 @@ test "a courtesy client gives way: another client's conflicting LOCK or OPEN rel
             testClient(srv, 1, 2, idle);
             const open = srv.allocOpen(.{}, 3, 0, 2, "sleeper").?;
             srv.locks[0] = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = open, .seqid = 1 };
-            srv.ranges[0] = .{ .state = 0, .start = 0, .end = std.math.maxInt(u64), .write = true };
+            srv.ranges[0] = .{ .state = 0, .start = 0, .last = std.math.maxInt(u64), .write = true };
         }
     };
 
@@ -691,15 +691,15 @@ test "a courtesy client gives way: another client's conflicting LOCK or OPEN rel
     // OPEN: a courtesy client's read open with deny read refuses a reader until it is released
     testClient(server, 1, 2, 4);
     const deny_open = server.allocOpen(.{}, 1, 1, 2, "sleeper").?;
-    try std.testing.expect(server.shareConflict(fh, 1, 0, 1));
+    try std.testing.expect(server.shareConflict(fh, 1, 0));
     server.releaseCourtesyShares(fh, 1, 0, 1);
     try std.testing.expect(server.clients[1] == null and server.opens[deny_open] == null);
-    try std.testing.expect(!server.shareConflict(fh, 1, 0, 1));
+    try std.testing.expect(!server.shareConflict(fh, 1, 0));
     // a live one keeps its reservation
     testClient(server, 1, 2, 0);
     _ = server.allocOpen(.{}, 1, 1, 2, "awake").?;
     server.releaseCourtesyShares(fh, 1, 0, 1);
-    try std.testing.expect(server.clients[1] != null and server.shareConflict(fh, 1, 0, 1));
+    try std.testing.expect(server.clients[1] != null and server.shareConflict(fh, 1, 0));
 }
 
 test "a full open, lock or range table releases the courtesy client idle longest that holds a slot in it; with only live clients OPEN is RESOURCE and LOCK SERVERFAULT (#7)" {
@@ -745,7 +745,7 @@ test "a full open, lock or range table releases the courtesy client idle longest
     testClient(server, 1, 2, 5);
     const other = server.allocOpen(.{}, 1, 0, 2, "z").?;
     server.locks[0] = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = other, .seqid = 1 };
-    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .end = 2 * i + 1, .write = true };
+    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .last = 2 * i, .write = true };
     try std.testing.expectEqual(0, (try lockNew(&c, server, &conn, "f", mine.sid, "lo2", true, 20, 10)).status);
     try std.testing.expect(server.clients[1] == null);
     // a live holder keeps its ranges: SERVERFAULT
@@ -753,7 +753,7 @@ test "a full open, lock or range table releases the courtesy client idle longest
     server.ranges = @splat(null);
     testClient(server, 1, 2, 0);
     server.locks[0] = .{ .fh = .{}, .gen = 1, .clientid = 2, .owner = undefined, .owner_len = 0, .open = other, .seqid = 1 };
-    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .end = 2 * i + 1, .write = true };
+    for (&server.ranges, 0..) |*r, i| r.* = .{ .state = 0, .start = 2 * i, .last = 2 * i, .write = true };
     try std.testing.expectEqual(@backingInt(Nfs4.Status.serverfault), (try lockNew(&c, server, &conn, "f", mine.sid, "lo3", true, 40, 10)).status);
     try std.testing.expect(server.clients[1] != null);
 }
@@ -2566,7 +2566,7 @@ test "a recall that lost its connection waits for the rebind with the same CB_SE
     const session = &server.clients[0].?.session.?;
     session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
     // CB_RECALL with sequence id 5 is out on `conn`, delegation 3 of generation 11
-    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 3, .pending_gen = 11 };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .xid = 0x62000001, .pending = 3, .pending_gen = 11 };
     server.delegs[3] = .{ .fh = server.rootExport().root, .gen = 11, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
     server.forget(&conn);
     try std.testing.expectEqual(.breaking, server.delegs[3].?.state);
@@ -2585,7 +2585,7 @@ test "a recall that lost its connection waits for the rebind with the same CB_SE
     try std.testing.expectEqual(0, try sequenceFlags(server, &conn));
     server.freeDeleg(3);
     // a pending slot reused by another delegation is not touched
-    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 3, .pending_gen = 11 };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .xid = 0x62000001, .pending = 3, .pending_gen = 11 };
     server.delegs[3] = .{ .fh = server.rootExport().root, .gen = 12, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
     server.forget(&conn);
     try std.testing.expectEqual(.recalled, server.delegs[3].?.state);
@@ -2624,7 +2624,7 @@ test "a CB_RECALL answered NFS4ERR_DELAY goes again later with the same CB_SEQUE
     session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
     var buf: [128]u8 = undefined;
     // CB_RECALL with sequence id 5 out: Linux mid BIND_CONN_TO_SESSION says DELAY at CB_SEQUENCE
-    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 2, .pending_gen = 11 };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .xid = 0x62000001, .pending = 2, .pending_gen = 11 };
     server.delegs[2] = .{ .fh = server.rootExport().root, .gen = 11, .clientid = 1, .file = try tmp.dir.openFile(server.io, "f", .{}), .state = .recalled, .since = server.millis() };
     server.callbackReply(&conn, try callbackReplyRecord(&buf, .delay, .delay));
     try std.testing.expectEqual(.breaking, server.delegs[2].?.state);
@@ -2642,14 +2642,14 @@ test "a CB_RECALL answered NFS4ERR_DELAY goes again later with the same CB_SEQUE
     server.callbackReply(&conn, try callbackReplyRecord(&buf, .delay, .delay));
     try std.testing.expectEqual(200, session.back.backoff);
     // the client had it already: the slot moved, the recall is not sent again
-    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 2, .pending_gen = 11, .backoff = 200 };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .xid = 0x62000001, .pending = 2, .pending_gen = 11, .backoff = 200 };
     server.delegs[2].?.state = .recalled;
     server.callbackReply(&conn, try callbackReplyRecord(&buf, .retry_uncached_rep, .retry_uncached_rep));
     try std.testing.expectEqual(5, session.back.seq);
     try std.testing.expectEqual(.recalled, server.delegs[2].?.state);
     try std.testing.expectEqual(0, session.back.backoff);
     // CB_SEQUENCE fine, CB_RECALL DELAY: the slot moved, the recall waits
-    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 6, .busy = true, .pending = 2, .pending_gen = 11 };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 6, .busy = true, .xid = 0x62000001, .pending = 2, .pending_gen = 11 };
     server.callbackReply(&conn, try callbackReplyRecord(&buf, .delay, .ok));
     try std.testing.expectEqual(6, session.back.seq);
     try std.testing.expectEqual(.breaking, server.delegs[2].?.state);
@@ -3480,7 +3480,7 @@ test "a parked revoked delegation does not block shareConflict or a new grant on
     const fh = try server.rootExport().child(server.rootExport().root, "f");
 
     server.delegs[0] = .{ .fh = fh, .gen = 11, .clientid = 1, .state = .revoked, .revoked_at = server.millis() };
-    try std.testing.expect(!server.shareConflict(fh, 0x1, Nfs4.Server.deny_read, 2));
+    try std.testing.expect(!server.shareConflict(fh, 0x1, Nfs4.Server.deny_read));
 
     if (Nfs4.delegations) {
         const linux = std.os.linux;
@@ -3525,7 +3525,7 @@ test "CB_RECALL rejected with BADHANDLE or BAD_STATEID frees on revocation only 
     // Case 1: granting slot already moved on before BADHANDLE -> freed instead of parked
     session.slots[0].seq = 2;
     server.delegs[0] = .{ .fh = fh, .gen = 11, .clientid = 1, .state = .recalled, .since = server.millis(), .open_slot = 0, .open_seq = 1 };
-    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .pending = 0, .pending_gen = 11 };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5, .busy = true, .xid = 0x62000001, .pending = 0, .pending_gen = 11 };
     server.callbackReply(&conn, try callbackReplyRecord(&buf, .badhandle, .ok));
     server.delegs[0].?.since -= 4000;
     server.sweepDelegs();
@@ -3535,7 +3535,7 @@ test "CB_RECALL rejected with BADHANDLE or BAD_STATEID frees on revocation only 
     // Case 2: granting slot had NOT moved on when BADHANDLE arrived -> parked even if slot moves later
     const seq_before = session.slots[0].seq;
     server.delegs[0] = .{ .fh = fh, .gen = 12, .clientid = 1, .state = .recalled, .since = server.millis(), .open_slot = 0, .open_seq = seq_before };
-    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 6, .busy = true, .pending = 0, .pending_gen = 12 };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 6, .busy = true, .xid = 0x62000001, .pending = 0, .pending_gen = 12 };
     server.callbackReply(&conn, try callbackReplyRecord(&buf, .badhandle, .ok));
     _ = try sequenceFlags(server, &conn); // slot moves on after the reply
     server.delegs[0].?.since -= 4000;
@@ -3549,7 +3549,7 @@ test "CB_RECALL rejected with BADHANDLE or BAD_STATEID frees on revocation only 
     const open_seq = session.slots[0].seq;
     _ = try sequenceFlags(server, &conn);
     server.delegs[0] = .{ .fh = fh, .gen = 13, .clientid = 1, .state = .recalled, .since = server.millis(), .open_slot = 0, .open_seq = open_seq };
-    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 7, .busy = true, .pending = 0, .pending_gen = 13 };
+    session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 7, .busy = true, .xid = 0x62000001, .pending = 0, .pending_gen = 13 };
     server.callbackReply(&conn, try callbackReplyRecord(&buf, .bad_stateid, .ok));
     server.delegs[0].?.since -= 4000;
     server.sweepDelegs();
@@ -3619,7 +3619,7 @@ test "revoking a courtesy client's delegation preserves courtesy state and expos
     }
 }
 
-test "CB_RECALL write failure calls loseBackchannel and leaves delegation breaking with CB_PATH_DOWN (#18)" {
+test "a CB_RECALL is left to the connection's thread; its write failure calls loseBackchannel and leaves delegation breaking with CB_PATH_DOWN (#18)" {
     const server = try std.testing.allocator.create(Nfs4.Server);
     defer std.testing.allocator.destroy(server);
     var tmp = std.testing.tmpDir(.{ .iterate = true });
@@ -3628,7 +3628,6 @@ test "CB_RECALL write failure calls loseBackchannel and leaves delegation breaki
     server.* = .{ .boot = 7, .io = std.testing.io, .state_dir = tmp.dir, .exports = Exports.single(try testExport(tmp.dir), false), .limits = .{ .lease = 3 } };
     testSession(server, @splat(0xab), 16);
     var conn = testConn(server);
-    conn.writer.interface = .failing;
     const session = &server.clients[0].?.session.?;
     session.csr_flags = Nfs4.nfs4.create_session4_flag_conn_back_chan;
     session.back = .{ .conn = &conn, .program = 0x40000000, .seq = 5 };
@@ -3643,6 +3642,10 @@ test "CB_RECALL write failure calls loseBackchannel and leaves delegation breaki
         .since = server.millis(),
     };
     server.sendRecalls(1);
+    try std.testing.expect(session.back.busy and session.back.call_len != 0 and conn.calls.isSet());
+    try std.testing.expectEqual(6, session.back.seq);
+    server.callFailed(&conn, error.WriteFailed);
+    try std.testing.expectEqual(5, session.back.seq);
     try std.testing.expectEqual(@as(?*Connection, null), session.back.conn);
     try std.testing.expect(!session.back.busy);
     try std.testing.expect(server.delegs[0] != null);

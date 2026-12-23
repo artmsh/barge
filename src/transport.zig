@@ -262,6 +262,9 @@ pub const Connection = struct {
     writer: Writer,
     read_mutex: Io.Mutex = .init,
     write_mutex: Io.Mutex = .init,
+    /// Set when a callback waits to be written, or the connection is closing (delegations.sendCalls).
+    calls: Io.Event = .unset,
+    closing: std.atomic.Value(bool) = .init(false),
     read_buf: [4096]u8 = undefined,
     write_buf: [4096]u8 = undefined,
 
@@ -451,6 +454,8 @@ pub const Connection = struct {
     pub fn fail(c: *Connection, err: anyerror) void {
         if (err != error.EndOfStream) log("connection error: {t}", .{err});
         c.stream.shutdown(c.io, .both) catch {};
+        c.closing.store(true, .release);
+        c.calls.set(c.io);
     }
 };
 
@@ -492,6 +497,8 @@ pub fn connection(io: Io, server: *Nfs4.Server, pool: *Pool, stream: Io.net.Stre
             break;
         };
     }
+    // this thread has nothing else to do while they run
+    if (Nfs4.delegations and id > 1) server.sendCalls(&c);
     group.await(io) catch {};
     server.hold();
     server.forget(&c);
