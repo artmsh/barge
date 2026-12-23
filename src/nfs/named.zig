@@ -283,7 +283,7 @@ fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenc
     return .ok;
 }
 
-fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenced) !Status {
+pub fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenced) !Status {
     const given = try readStateid(r);
     const offset = try r.hyper();
     _ = try r.word(); // stable: an xattr is written whole and synchronously
