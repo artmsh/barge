@@ -1135,6 +1135,15 @@ pub fn nestedChild(exports: *const Exports, exp: *const Export, dir: Export.Fh, 
     return exports.nestedAt(exp.index, cst);
 }
 
+/// Resolve `..` at a pseudo-directory. One in the place of an export this
+/// host may not use has the parent that export's root would have: inside an
+/// export that admits the host that is a real directory, the one it came by.
+pub fn parentOfNode(exports: *const Exports, node_id: u16, peer: ?Io.net.IpAddress) error{ NoEnt, Stale }!?Export.Fh {
+    const node = exports.nodes[node_id];
+    if (node.exp) |slot| return exports.parentOfExportRoot(exports.entries[slot].exp.index, peer);
+    return exports.nodeFh(node.parent orelse return null, peer);
+}
+
 /// Resolve `..` when `fh` is the root handle of export `number`. Returns `null` at server root `/`.
 pub fn parentOfExportRoot(exports: *const Exports, number: u8, peer: ?Io.net.IpAddress) error{ NoEnt, Stale }!?Export.Fh {
     const entry = &exports.entries[exports.slotOf(number) orelse return error.Stale];
