@@ -51,7 +51,9 @@ cover (issues #1-#9: squash, SETATTR, locks, named attributes, NFSv4.2 extras, C
 pass; [qa/scenarios.md](qa/scenarios.md) says what each covers. `zig build test` drives `compound()` against a
 temporary directory. On macOS that leaves out delegations, kernel handles, squash, xattrs, allocation, CLONE
 and `copy_file_range`: for those, build `zig build test-build -Dtarget=aarch64-linux-musl` and run
-`tools/vm/run.py . 'cd /ext4 && /host/zig-out/bin/test'`. The probes and benchmarks that
+`tools/vm/run.py . 'cd /ext4 && /host/zig-out/bin/test'`. The property tests (src/tests_properties.zig) take
+`BARGE_PROP_SEED=N`, one more seed, such as the one a failure printed, and `BARGE_PROP_RUNS=N`, the N seeds after
+it as well: `zig build test-build && BARGE_PROP_RUNS=1000 zig-out/bin/test`. The probes and benchmarks that
 reproduce each measurement in [features.md](features.md) are grouped by topic in the
 [tools guide](../tools/README.md); the `tools/protocol/*acceptance.py` probes need a disposable export.
 Branch `part-13` holds the tutorial's own tree for each of Parts 6–13, so a regression can be bisected

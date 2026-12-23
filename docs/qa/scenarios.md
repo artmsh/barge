@@ -289,3 +289,25 @@ No spec names these; RFC 8881 decides, and always: the process lives, another cl
 | HX-13 | Argument checks | OPEN with share_access 0 and 4, operation 10044, owner 4294967295, a session with 0-byte replies -> INVAL, OP_ILLEGAL, INVAL or BADOWNER, TOOSMALL | wire | yes: wire:test_invalid_arguments |
 | HX-14 | File attributes | GETATTR type and rawdev of a socket, a character and a block device, a FIFO | wire/vm | yes: wire:test_types |
 | HX-15 | whole protocol | simulate.py, fixed seeds: three clients, local changes and restarts at random -> every status, stateid, recall, byte, name and change attribute as its model of the RFC says, nothing left open at the end; the gaps it avoids are named in AVOID | wire | yes: wire:test_seeds |
+
+## Properties
+
+src/tests_properties.zig makes random steps from fixed seeds and compares every reply and table with a small model; a failure prints
+the seed and the shortest list of steps that still fails. [GUIDE](../GUIDE.md#tests-and-probes) says how to run more seeds.
+
+| id | requirement | check | level | covered by |
+|---|---|---|---|---|
+| PROP-01 | Byte-range locks | LOCK, LOCKT, LOCKU, CLOSE by three owners with two opens each, bytes 0 to 16 and the last three, any type, length and seqid -> OK, DENIED naming a lock in the way, INVAL, OLD_ or BAD_STATEID as a table with one lock a byte says; same bytes held | unit | yes: "PROP-01" |
+| PROP-02 | Sessions | four slots, two about to wrap: next, repeated, changed, skipped and old ids, cached or not -> a CREATE runs once; the same reply, RETRY_UNCACHED_REP, SEQ_FALSE_RETRY or SEQ_MISORDERED, byte for byte | unit | yes: "PROP-02" |
+| PROP-03 | Share reservations | OPEN, upgrade, OPEN_DOWNGRADE, CLOSE by four owners of two files, any access, deny and seqid -> status, seqids over the wrap and what stays open as a table says | unit | yes: "PROP-03" |
+| PROP-04 | Directory paging | random names, attributes and maxcounts; on Linux what is listed is removed between pages -> each name once, pages within maxcount and with no room for the next entry, TOOSMALL only when one does not fit, eof at the end | unit | yes: "PROP-04" |
+| PROP-05 | Named attribute cookies | attributes added and removed between pages -> those there throughout listed once, none after its removal | unit | yes: "PROP-05" |
+| PROP-06 | Exports-table mode | random tables with quotes, escapes, comments, continued lines and repeated paths -> the same paths and rules; the longest prefix is a host's rule, the first of equals; a changed byte -> a table or an error | unit | yes: "PROP-06" |
+| PROP-07 | Host-specific visibility of the pseudo-root; Nested exports | exports at random places of a tree, each for some of three hosts, every path -> LOOKUP, READDIR and LOOKUPP agree on what a host sees there | unit | yes: "PROP-07"; fails: LOOKUPP from a closed export's pseudo-directory to a plain directory of the export around it |
+| PROP-08 | whole protocol | random bytes, random compounds and compounds with bytes changed, small sessions -> a COMPOUND4res that decodes to its last byte, stops at the first error and fits the session; GARBAGE_ARGS only for changed ones | unit | yes: "PROP-08"; fails: an unnamed operation where the reply is nearly full |
+| PROP-09 | SETATTR of size, mode, owner, group and times | any subset and values, on a file and a directory -> GETATTR gives them back and all else as it was; a bad time INVAL, one barge does not set ATTRNOTSUPP, nothing changed | unit | yes: "PROP-09"; ids and set-id bits only as root, in the guest |
+| PROP-10 | Attribute bitmaps | GETATTR with none to six words of any density -> just the supported ones asked for, values that fill the reply | unit | yes: "PROP-10" |
+| PROP-11 | Handles are authenticated | any handle with each bit changed, a byte short, or under another key -> refused | unit | yes: "PROP-11" |
+| PROP-12 | Exports-table mode | lists of networks, hosts one bit away -> permitted when they share a prefix; the same after printing and parsing | unit | yes: "PROP-12" |
+| PROP-13 | Access checks | every mode, owner, group and other -> the first class that fits decides; data is the owner's whatever the mode | unit | yes: "PROP-13" |
+| PROP-14 | Every request gets an answer | random values, cut into random fragments -> read back as written, padded with zeros; short or too long -> an error | unit | yes: "PROP-14" |
