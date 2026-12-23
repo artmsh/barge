@@ -19,8 +19,9 @@ prefix: [1024]u8 = undefined,
 prefix_len: usize = 0,
 /// macOS: the filesystem the export is on, for fsgetpath.
 fsid: [2]i32 = .{ 0, 0 },
-/// One-byte export table index (0..63), carried in every handle after
-/// the type byte and authenticated by SipHash-2-4 (#27).
+/// The export's number, carried in every handle after the type byte and
+/// authenticated by SipHash-2-4 (#27): its place in the exports table when
+/// barge first saw its path (Exports.keepNumbers).
 index: u8 = 0,
 root_dev: u64 = 0,
 root_ino: u64 = 0,
@@ -188,6 +189,14 @@ pub fn sign(e: *const Export, kind: u8, fid: []const u8) Fh {
     @memcpy(fh.buf[2..][0..fid.len], fid);
     Tag.create(fh.buf[2 + fid.len ..][0..Fh.tag_len], fh.buf[0 .. 2 + fid.len], &e.key);
     return fh;
+}
+
+/// Take the number `index`, which the root's handle then carries.
+pub fn renumber(e: *Export, index: u8) void {
+    e.index = index;
+    var root = e.sign(e.root.buf[0], e.root.buf[2 .. e.root.len - Fh.tag_len]);
+    root.setLabel(e.root.label(), "");
+    e.root = root;
 }
 
 /// Verify and copy a wire filehandle under `key` without tying it to one export yet.

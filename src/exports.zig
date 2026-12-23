@@ -9,21 +9,27 @@ const Exports = @This();
 
 pub const max_exports = 64;
 pub const max_rules = 128;
-pub const max_nodes = 128;
-pub const max_children = 128;
+pub const max_nodes = 256;
+pub const max_children = 256;
+/// No export has this table slot, or this number (it is Fh.pseudo_export).
+const none: u8 = 0xff;
 pub const default_anon: Export.Ids = .{ .uid = 65534, .gid = 65534 };
 
 key: [16]u8 = @splat(0),
 count: u8 = 0,
 entries: [max_exports]Entry = undefined,
+/// The table slot of each export number (Export.index), or `none`.
+slots: [256]u8 = @splat(none),
 rules: [max_rules]Rule = undefined,
 rules_len: u16 = 0,
 nodes: [max_nodes]PseudoNode = undefined,
 nodes_len: u16 = 0,
 children: [max_children]PseudoChild = undefined,
 children_len: u16 = 0,
-buf: [8192]u8 = undefined,
+buf: [16384]u8 = undefined,
 buf_len: u16 = 0,
+/// Where the names buildTree interns begin in `buf`.
+tree_start: u16 = 0,
 root_is_pseudo: bool = false,
 root_export: u8 = 0,
 has_nested: bool = false,
@@ -66,6 +72,12 @@ pub const Entry = struct {
     rule_start: u16 = 0,
     rule_len: u16 = 0,
     parent: ParentLink = .none,
+    /// A nested export's pseudo-directory above, for a host that the export
+    /// around it does not admit.
+    above: u16 = 0,
+    /// The pseudo-directory in this export's place, for a host that only
+    /// the exports nested in it admit.
+    node: ?u16 = null,
 
     pub fn ruleFor(e: *const Entry, all_rules: []const Rule, peer: ?Io.net.IpAddress) ?Rule {
         const slice = all_rules[e.rule_start..][0..e.rule_len];
@@ -101,6 +113,9 @@ pub const PseudoNode = struct {
     path_len: u16 = 1,
     first_child: ?u16 = null,
     last_child: ?u16 = null,
+    /// The table slot of the export at this very path: a host it admits
+    /// sees that and not this directory.
+    exp: ?u8 = null,
 };
 
 /// Resolved export (or pseudo-directory) and effective per-client permissions for one request.
@@ -209,6 +224,7 @@ pub fn singleWithAllow(exp: Export, writable: bool, allow: Allow) Exports {
     };
     var e = exp;
     e.index = 0;
+    table.slots[0] = 0;
     table.entries[0] = .{
         .exp = e,
         .rule_start = 0,
@@ -381,7 +397,10 @@ fn parseLogicalLine(spec: *ParsedSpec, raw_line: []const u8) !void {
     const raw_path = try readPathToken(raw_line, &i, &raw_path_buf);
     var norm_buf: [1024]u8 = undefined;
     const disk_path = normalizePath(raw_path, &norm_buf);
-    if (disk_path.len == 0) return error.BadPath;
+    if (disk_path.len == 0 or disk_path[0] != '/') {
+        log("exports: \"{s}\" is not an absolute path", .{disk_path});
+        return error.BadPath;
+    }
 
     var line_rules: [32]Rule = undefined;
     var line_rules_len: usize = 0;
@@ -610,6 +629,7 @@ pub fn fromText(io: Io, content: []const u8, served_tree: []const u8, key: [16]u
         const r0 = spec.rules[spec.exports[i].rule_start];
         exp.squash = r0.squash;
 
+        table.slots[idx] = idx;
         table.entries[i] = .{
             .exp = exp,
             .nfs_start = nfs_slice.start,
@@ -622,8 +642,61 @@ pub fn fromText(io: Io, content: []const u8, served_tree: []const u8, key: [16]u
         table.count += 1;
     }
 
+    table.tree_start = table.buf_len;
     try table.buildTree();
     return table;
+}
+
+/// The export paths by number, a JSON array, beside barge.key.
+pub const numbers_file = "barge.numbers";
+
+/// Give every export the number its path has had since barge first saw it,
+/// so that a handle never comes under another export when the table is
+/// reordered or loses a line. The file starts as the table's order, which
+/// is what handles carried before there was one (dk 2088).
+pub fn keepNumbers(exports: *Exports, io: Io, state: Io.Dir) !void {
+    var arena: std.heap.ArenaAllocator = .init(std.heap.page_allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var paths: std.ArrayList([]const u8) = .empty;
+    if (state.readFileAlloc(io, numbers_file, a, .limited(1 << 20))) |text| {
+        // Guessing would give clients' handles to the wrong exports.
+        const kept = std.json.parseFromSliceLeaky([]const []const u8, a, text, .{}) catch |err| {
+            log("{s} is not a JSON array of export paths: {t}", .{ numbers_file, err });
+            return error.BadNumbersFile;
+        };
+        try paths.appendSlice(a, kept);
+    } else |err| if (err != error.FileNotFound) return err;
+
+    const known = paths.items.len;
+    exports.slots = @splat(none);
+    for (exports.entries[0..exports.count], 0..) |*entry, slot| {
+        const path = exports.diskPath(@intCast(slot));
+        const number = for (paths.items, 0..) |p, n| {
+            if (std.mem.eql(u8, p, path)) break n;
+        } else new: {
+            try paths.append(a, path);
+            break :new paths.items.len - 1;
+        };
+        if (number >= none) {
+            log("{s} has {d} paths, and a handle has room for no more: remove it and barge.key, which makes clients' handles stale", .{ numbers_file, none });
+            return error.TooManyExports;
+        }
+        exports.slots[number] = @intCast(slot);
+        entry.exp.renumber(@intCast(number));
+    }
+    if (paths.items.len > known) {
+        const staging = numbers_file ++ ".tmp";
+        const file = try state.createFile(io, staging, .{});
+        defer file.close(io);
+        try file.writePositionalAll(io, try std.json.Stringify.valueAlloc(a, paths.items, .{}), 0);
+        try file.sync(io);
+        try state.rename(staging, state, numbers_file, io);
+        const dir = try state.openDir(io, ".", .{ .iterate = true });
+        defer dir.close(io);
+        try (Io.File{ .handle = dir.handle, .flags = .{ .nonblocking = false } }).sync(io);
+    }
+    try exports.buildTree(); // it goes by the numbers
 }
 
 pub fn deinit(exports: *Exports, io: Io) void {
@@ -672,9 +745,11 @@ pub fn childName(exports: *const Exports, child_idx: u16) []const u8 {
 }
 
 fn buildTree(exports: *Exports) !void {
+    exports.buf_len = exports.tree_start;
     exports.nodes_len = 0;
     exports.children_len = 0;
     exports.has_nested = false;
+    for (exports.entries[0..exports.count]) |*entry| entry.node = null;
 
     var found_root: ?u8 = null;
     for (0..exports.count) |i| {
@@ -689,14 +764,19 @@ fn buildTree(exports: *Exports) !void {
     } else {
         exports.root_is_pseudo = true;
         exports.root_export = 0;
-        const slash = try exports.intern("/");
-        exports.nodes[0] = .{ .id = 0, .parent = null, .path_start = slash.start, .path_len = slash.len };
-        exports.nodes_len = 1;
     }
+    const top = try exports.intern("/");
+    exports.nodes[0] = .{ .id = 0, .parent = null, .path_start = top.start, .path_len = top.len, .exp = found_root };
+    exports.nodes_len = 1;
+    if (found_root) |ri| exports.entries[ri].node = 0;
 
     // Build shortest NFS paths first so parent exports exist before nested sub-exports.
     var order: [max_exports]u8 = undefined;
-    for (0..exports.count) |i| order[i] = @intCast(i);
+    var ordered: usize = 0;
+    for (exports.slots) |slot| if (slot != none) { // by number: pseudo-directories keep their ids when the table is reordered
+        order[ordered] = slot;
+        ordered += 1;
+    };
     for (0..exports.count) |i| {
         var j = i + 1;
         while (j < exports.count) : (j += 1) {
@@ -742,6 +822,20 @@ fn buildTree(exports: *Exports) !void {
             }
         }
     }
+    // The same for the nested exports, for the hosts that see only pseudo-
+    // directories on the way to them. Last, so that every other directory
+    // keeps the id its handles carry.
+    for (order[0..exports.count]) |idx| {
+        if (exports.entries[idx].parent != .@"export") continue;
+        var node: u16 = 0;
+        var it = std.mem.splitScalar(u8, exports.nfsPath(idx), '/');
+        while (it.next()) |comp| {
+            if (it.peek() != null) {
+                node = try exports.ensurePseudoChild(node, comp);
+            } else try exports.appendChild(node, comp, .{ .exp = idx });
+        }
+        exports.entries[idx].above = node;
+    }
 }
 
 fn ensurePseudoChild(exports: *Exports, parent_id: u16, name: []const u8) !u16 {
@@ -750,7 +844,7 @@ fn ensurePseudoChild(exports: *Exports, parent_id: u16, name: []const u8) !u16 {
         const ch = exports.children[i];
         if (std.mem.eql(u8, exports.childName(i), name)) switch (ch.target) {
             .node => |nid| return nid,
-            .exp => return error.BadExportTree,
+            .exp => {}, // the directory in its place comes beside it
         };
         cid = ch.next;
     }
@@ -775,6 +869,11 @@ fn ensurePseudoChild(exports: *Exports, parent_id: u16, name: []const u8) !u16 {
         .path_len = exports.buf_len - pstart,
     };
     exports.nodes_len += 1;
+    for (exports.entries[0..exports.count], 0..) |*entry, slot| {
+        if (!std.mem.eql(u8, exports.nfsPath(@intCast(slot)), exports.nodePath(nid)[1..])) continue;
+        exports.nodes[nid].exp = @intCast(slot);
+        entry.node = nid;
+    }
     try exports.appendChild(parent_id, name, .{ .node = nid });
     return nid;
 }
@@ -812,9 +911,38 @@ pub fn rootExport(exports: *Exports) *Export {
 }
 
 /// The root filehandle returned by `PUTROOTFH`.
-pub fn rootFh(exports: *const Exports) Export.Fh {
-    if (!exports.root_is_pseudo) return exports.entries[exports.root_export].exp.root;
-    return exports.pseudoFh(0);
+pub fn rootFh(exports: *const Exports, peer: ?Io.net.IpAddress) Export.Fh {
+    const root = exports.entries[exports.root_export].exp.root;
+    if (exports.root_is_pseudo) return exports.pseudoFh(0);
+    if (exports.nodes_len == 0) return root; // single-tree mode has no tree
+    return exports.nestedFh(&exports.entries[exports.root_export], peer) orelse root;
+}
+
+/// The handle this host gets for pseudo-directory `node_id`: the root of
+/// the export in its place, when that admits the host.
+pub fn nodeFh(exports: *const Exports, node_id: u16, peer: ?Io.net.IpAddress) Export.Fh {
+    if (exports.nodes[node_id].exp) |slot| if (exports.admits(slot, peer)) return exports.entries[slot].exp.root;
+    return exports.pseudoFh(node_id);
+}
+
+/// The handle this host gets where it meets the export `entry`: the
+/// export's root, or the pseudo-directory in its place when only an export
+/// nested in it admits the host; null when none does.
+pub fn nestedFh(exports: *const Exports, entry: *const Entry, peer: ?Io.net.IpAddress) ?Export.Fh {
+    if (entry.ruleFor(exports.rules[0..exports.rules_len], peer) != null) return entry.exp.root;
+    const node = entry.node orelse return null;
+    return if (exports.hasAllowedDescendant(node, peer)) exports.pseudoFh(node) else null;
+}
+
+fn admits(exports: *const Exports, slot: u8, peer: ?Io.net.IpAddress) bool {
+    return exports.entries[slot].ruleFor(exports.rules[0..exports.rules_len], peer) != null;
+}
+
+/// The table slot of the export a handle names; null when its number has
+/// no export in the table any more.
+fn slotOf(exports: *const Exports, number: u8) ?u8 {
+    const slot = exports.slots[number];
+    return if (slot == none) null else slot;
 }
 
 pub fn pseudoFh(exports: *const Exports, node_id: u16) Export.Fh {
@@ -836,9 +964,7 @@ pub fn pseudoNode(exports: *const Exports, fh: Export.Fh) ?u16 {
 
 pub fn byHandle(exports: *const Exports, fh: Export.Fh) ?*const Export {
     if (fh.isPseudo()) return null;
-    const idx = fh.exportIndex();
-    if (idx >= exports.count) return null;
-    return &exports.entries[idx].exp;
+    return &exports.entries[exports.slotOf(fh.exportIndex()) orelse return null].exp;
 }
 
 /// Resolve the export (or pseudo-node) and check whether `peer` is allowed access.
@@ -848,9 +974,7 @@ pub fn viewFor(exports: *const Exports, fh: Export.Fh, peer: ?Io.net.IpAddress) 
         if (!exports.isNodeVisible(nid, peer)) return error.Access;
         return .{ .pseudo_node = nid, .writable = false, .squash = null };
     }
-    const idx = fh.exportIndex();
-    if (idx >= exports.count) return error.Stale;
-    const entry = &exports.entries[idx];
+    const entry = &exports.entries[exports.slotOf(fh.exportIndex()) orelse return error.Stale];
     const rule = entry.ruleFor(exports.rules[0..exports.rules_len], peer) orelse return error.Access;
     return .{
         .exp = &entry.exp,
@@ -866,6 +990,12 @@ pub fn pseudoFileId(node_id: u16) u64 {
 
 pub fn pseudoChildMountedId(node_id: u16, pos: u64) u64 {
     return (@as(u64, 1) << 62) | ((@as(u64, node_id) + 1) << 24) | pos;
+}
+
+/// The same for the root of export `number` nested in another, which has
+/// the inode number of the directory it is.
+pub fn nestedMountedId(number: u8) u64 {
+    return (@as(u64, 1) << 62) | (@as(u64, 1) << 48) | number;
 }
 
 pub fn pseudoStat(exports: *const Exports, node_id: u16, peer: ?Io.net.IpAddress, boot: u64) Export.Stat {
@@ -903,9 +1033,7 @@ fn hasAllowedDescendant(exports: *const Exports, node_id: u16, peer: ?Io.net.IpA
         while (cid) |i| {
             const ch = exports.children[i];
             switch (ch.target) {
-                .exp => |ei| {
-                    if (exports.entries[ei].ruleFor(exports.rules[0..exports.rules_len], peer) != null) return true;
-                },
+                .exp => |ei| if (exports.admits(ei, peer)) return true,
                 .node => |sub| {
                     if (sp < stack.len) {
                         stack[sp] = sub;
@@ -919,17 +1047,25 @@ fn hasAllowedDescendant(exports: *const Exports, node_id: u16, peer: ?Io.net.IpA
     return false;
 }
 
+/// Whether `peer` sees this entry of a pseudo-directory: an export that
+/// admits it, or a directory that leads to one and does not stand in the
+/// place of such an export.
+pub fn childVisible(exports: *const Exports, child_idx: u16, peer: ?Io.net.IpAddress) bool {
+    switch (exports.children[child_idx].target) {
+        .exp => |slot| return exports.admits(slot, peer),
+        .node => |sub| {
+            if (exports.nodes[sub].exp) |slot| if (exports.admits(slot, peer)) return false;
+            return exports.hasAllowedDescendant(sub, peer);
+        },
+    }
+}
+
 pub fn countVisible(exports: *const Exports, node_id: u16, peer: ?Io.net.IpAddress) u32 {
     var total: u32 = 0;
     var cid = exports.nodes[node_id].first_child;
     while (cid) |i| {
-        const ch = exports.children[i];
-        const ok = switch (ch.target) {
-            .exp => |ei| exports.entries[ei].ruleFor(exports.rules[0..exports.rules_len], peer) != null,
-            .node => |sub| exports.hasAllowedDescendant(sub, peer),
-        };
-        if (ok) total += 1;
-        cid = ch.next;
+        if (exports.childVisible(i, peer)) total += 1;
+        cid = exports.children[i].next;
     }
     return total;
 }
@@ -938,35 +1074,33 @@ pub const LookupResult = union(enum) {
     fh: Export.Fh,
     noent,
     access,
+    nametoolong,
 };
 
 pub fn pseudoLookup(exports: *const Exports, node_id: u16, name: []const u8, peer: ?Io.net.IpAddress) LookupResult {
+    if (name.len > 255) return .nametoolong; // as inside an export (Export.child)
+    var hidden = false;
     var cid = exports.nodes[node_id].first_child;
     while (cid) |i| {
         const ch = exports.children[i];
         if (std.mem.eql(u8, exports.childName(i), name)) {
-            return switch (ch.target) {
-                .exp => |ei| {
-                    if (exports.entries[ei].ruleFor(exports.rules[0..exports.rules_len], peer) == null) return .access;
-                    return .{ .fh = exports.entries[ei].exp.root };
-                },
-                .node => |sub| {
-                    if (!exports.hasAllowedDescendant(sub, peer)) return .access;
-                    return .{ .fh = exports.pseudoFh(sub) };
-                },
-            };
+            if (exports.childVisible(i, peer)) return .{ .fh = switch (ch.target) {
+                .exp => |ei| exports.entries[ei].exp.root,
+                .node => |sub| exports.pseudoFh(sub),
+            } };
+            hidden = true;
         }
         cid = ch.next;
     }
-    return .noent;
+    return if (hidden) .access else .noent;
 }
 
 /// Check if `(dev, ino)` in a parent export crosses into a nested sub-export.
-pub fn nestedAt(exports: *const Exports, parent_idx: u8, st: Export.Stat) ?*const Entry {
+pub fn nestedAt(exports: *const Exports, parent_number: u8, st: Export.Stat) ?*const Entry {
     if (!exports.has_nested or st.kind != .directory) return null;
     for (0..exports.count) |i| {
-        if (i == parent_idx) continue;
         const entry = &exports.entries[i];
+        if (entry.exp.index == parent_number) continue;
         if (entry.exp.root_dev == st.dev and entry.exp.root_ino == st.ino) return entry;
     }
     return null;
@@ -987,15 +1121,15 @@ pub fn nestedChild(exports: *const Exports, exp: *const Export, dir: Export.Fh, 
     return exports.nestedAt(exp.index, cst);
 }
 
-/// Resolve `..` when `fh` is the root handle of export `idx`. Returns `null` at server root `/`.
-pub fn parentOfExportRoot(exports: *const Exports, idx: u8, peer: ?Io.net.IpAddress) error{ Access, NoEnt, Stale }!?Export.Fh {
-    const entry = &exports.entries[idx];
+/// Resolve `..` when `fh` is the root handle of export `number`. Returns `null` at server root `/`.
+pub fn parentOfExportRoot(exports: *const Exports, number: u8, peer: ?Io.net.IpAddress) error{ NoEnt, Stale }!?Export.Fh {
+    const entry = &exports.entries[exports.slotOf(number) orelse return error.Stale];
     switch (entry.parent) {
         .none => return null,
         .pseudo => |nid| return exports.pseudoFh(nid),
         .@"export" => |pinfo| {
             const p = &exports.entries[pinfo.index];
-            if (p.ruleFor(exports.rules[0..exports.rules_len], peer) == null) return error.Access;
+            if (!exports.admits(pinfo.index, peer)) return exports.pseudoFh(entry.above);
             var cur = p.exp.root;
             const rel = exports.buf[pinfo.rel_start..][0..pinfo.rel_len];
             if (rel.len == 0) return cur;

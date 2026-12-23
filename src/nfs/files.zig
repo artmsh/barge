@@ -215,7 +215,7 @@ fn readdirPseudo(
         cid = ch.next;
         const entry_cookie = 3 + pos;
         pos += 1;
-        if (entry_cookie <= cookie) continue;
+        if (entry_cookie <= cookie or !s.exports.childVisible(i, peer)) continue;
         const name = s.exports.childName(i);
         var child_fh: Export.Fh = undefined;
         var described: Export.Stat = undefined;
@@ -223,13 +223,11 @@ fn readdirPseudo(
         var err_status: ?Status = null;
         switch (ch.target) {
             .node => |sub| {
-                if (!s.exports.isNodeVisible(sub, peer)) continue;
                 child_fh = s.exports.pseudoFh(sub);
                 described = s.exports.pseudoStat(sub, peer, s.boot);
             },
             .exp => |ei| {
                 const entry = &s.exports.entries[ei];
-                if (entry.ruleFor(s.exports.rules[0..s.exports.rules_len], peer) == null) continue;
                 child_fh = entry.exp.root;
                 child_fh.setLabel(fh.label(), name);
                 if (entry.exp.stat(s.io, entry.exp.root)) |st| {
@@ -321,8 +319,11 @@ const Lister = struct {
             var child: Export.Fh = undefined;
             var described = st;
             if (l.s.exports.nestedAt(exp.index, st)) |sub| {
-                _ = sub.ruleFor(l.s.exports.rules[0..l.s.exports.rules_len], l.peer) orelse break :entry .access;
-                described = sub.exp.stat(l.s.io, sub.exp.root) catch |err| switch (err) {
+                child = l.s.exports.nestedFh(sub, l.peer) orelse break :entry .access;
+                if (l.s.exports.pseudoNode(child)) |nid| {
+                    described = l.s.exports.pseudoStat(nid, l.peer, l.s.boot);
+                    child_fs = .{ .id = 0 };
+                } else described = sub.exp.stat(l.s.io, sub.exp.root) catch |err| switch (err) {
                     error.NoEnt, error.NotDir => {
                         w.pos = mark;
                         return .gone;
@@ -330,9 +331,8 @@ const Lister = struct {
                     error.Access => break :entry .access,
                     else => break :entry .serverfault,
                 };
-                described.mounted_ino = st.ino;
-                child = sub.exp.root;
-                child_fs = fsForExp(&sub.exp, l.requested);
+                described.mounted_ino = Exports.nestedMountedId(sub.exp.index);
+                if (!child.isPseudo()) child_fs = fsForExp(&sub.exp, l.requested);
             } else {
                 child = exp.handleAt(l.dir, @ptrCast(&z)) catch |err| switch (err) {
                     error.NoEnt, error.NotDir => {
