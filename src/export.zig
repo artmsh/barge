@@ -24,6 +24,9 @@ fsid: [2]i32 = .{ 0, 0 },
 index: u8 = 0,
 root_dev: u64 = 0,
 root_ino: u64 = 0,
+/// Linux: the mount the export is on. Another mount below it is not part
+/// of the export (handleAt).
+mount_id: ?i32 = null,
 /// all_squash: every client is this uid and gid. Whatever changes the
 /// export (creates, removes, renames, links) runs with this thread's
 /// filesystem ids set to these (Linux), so the kernel checks permissions
@@ -283,15 +286,29 @@ fn rcCheck(rc: anytype) !void {
     try check(std.posix.errno(rc));
 }
 
+/// name_to_handle_at into `h`; the id of the mount the file is on.
+fn kernelHandle(dirfd: i32, name: [*:0]const u8, h: *KernelHandle) !i32 {
+    const linux = std.os.linux;
+    h.* = .{ .bytes = @sizeOf(@FieldType(KernelHandle, "fid")), .kind = 0, .fid = undefined };
+    var mount_id: i32 = 0;
+    const flags: u32 = if (name[0] == 0) linux.AT.EMPTY_PATH else 0;
+    const errno = linux.errno(linux.name_to_handle_at(dirfd, name, @ptrCast(h), &mount_id, flags));
+    if (errno == .OPNOTSUPP) return error.NoHandles;
+    try check(errno);
+    return mount_id;
+}
+
 /// The handle for `name` in the directory `dirfd`, or for `dirfd`
-/// itself when `name` is "". A symlink gets a handle of its own.
+/// itself when `name` is "". A symlink gets a handle of its own. What is
+/// mounted below the export gets none: a kernel handle does not say which
+/// filesystem it is from, and resolve would look for it in the export's,
+/// where another file, outside the export even, may have the same one.
 pub fn handleAt(e: *const Export, dirfd: i32, name: [*:0]const u8) !Fh {
     if (builtin.os.tag == .linux) {
-        const linux = std.os.linux;
-        var h: KernelHandle = .{ .bytes = @sizeOf(@FieldType(KernelHandle, "fid")), .kind = 0, .fid = undefined };
-        var mount_id: i32 = 0;
-        const flags: u32 = if (name[0] == 0) linux.AT.EMPTY_PATH else 0;
-        try check(linux.errno(linux.name_to_handle_at(dirfd, name, @ptrCast(&h), &mount_id, flags)));
+        var h: KernelHandle = undefined;
+        // NoHandles: a mounted filesystem without any, as proc is
+        const mount_id = kernelHandle(dirfd, name, &h) catch |err| return if (err == error.NoHandles) error.Access else err;
+        if (mount_id != e.mount_id) return error.Access;
         if (h.kind < 0 or h.kind > 255) return error.HandleTooBig;
         return e.sign(@intCast(h.kind), h.fid[0..h.bytes]);
     }
@@ -417,21 +434,50 @@ pub fn pathOf(fd: i32, buf: *[1024]u8) ?[]const u8 {
 /// `path` below the export, "/" for the export itself, or null when it
 /// is not inside the export.
 pub fn below(e: *const Export, path: []const u8) ?[]const u8 {
-    const prefix = e.prefix[0..e.prefix_len];
+    return under(e.prefix[0..e.prefix_len], path);
+}
+
+fn under(prefix: []const u8, path: []const u8) ?[]const u8 {
+    if (std.mem.eql(u8, prefix, "/")) return path;
     if (!std.mem.startsWith(u8, path, prefix)) return null;
     if (path.len == prefix.len) return "/";
     if (path[prefix.len] != '/') return null;
     return path[prefix.len..];
 }
 
+/// Whether the directory `dirfd` is the export or inside it, by the paths
+/// the kernel has for both now: the export itself may have been renamed.
+fn inside(e: *const Export, dirfd: i32) bool {
+    var own_buf: [1024]u8 = undefined;
+    const own = pathOf(e.dir.handle, &own_buf) orelse return false;
+    var fd = dirfd;
+    defer if (fd != dirfd) close(fd);
+    while (true) {
+        var buf: [1024]u8 = undefined;
+        if (pathOf(fd, &buf)) |path| return under(own, path) != null;
+        if (builtin.os.tag != .linux) return false;
+        // A path over PATH_MAX, which /proc does not show. Eight names up it
+        // still has 2,048 bytes, so that is not above the export.
+        const rc = std.os.linux.openat(fd, "../../../../../../../..", .{ .PATH = true, .DIRECTORY = true, .CLOEXEC = true }, 0);
+        if (std.os.linux.errno(rc) != .SUCCESS) return false;
+        if (fd != dirfd) close(fd);
+        fd = @intCast(rc);
+    }
+}
+
 /// The label for `fh`, from the descriptor `fd` on it. A file the kernel
 /// found by handle with nothing in the dentry cache has no parent, and
 /// /proc/self/fd names it "/"; the label is then its inode number.
-pub fn describe(e: *const Export, fh: *Fh, fd: i32, ino: u64) void {
+/// Returns whether there was a path below the export.
+pub fn describe(e: *const Export, fh: *Fh, fd: i32, ino: u64) bool {
     var buf: [1024]u8 = undefined;
-    if (pathOf(fd, &buf)) |path| if (e.below(path)) |rest| return fh.setLabel(rest, "");
+    if (pathOf(fd, &buf)) |path| if (e.below(path)) |rest| {
+        fh.setLabel(rest, "");
+        return true;
+    };
     var num: [24]u8 = undefined;
     fh.setLabel(std.fmt.bufPrint(&num, "inode {d}", .{ino}) catch "?", "");
+    return false;
 }
 
 /// The export: its handle and the path every other must start with.
@@ -454,6 +500,10 @@ pub fn initAt(dir: Io.Dir, name: []const u8, key: [16]u8, index: u8) !Export {
     const rst = try statAt(dir.handle, "");
     e.root_dev = rst.dev;
     e.root_ino = rst.ino;
+    if (builtin.os.tag == .linux) {
+        var h: KernelHandle = undefined;
+        e.mount_id = try kernelHandle(dir.handle, "", &h);
+    }
     e.root = try e.handleAt(dir.handle, "");
     e.root.setLabel("/", "");
     return e;
@@ -494,10 +544,9 @@ pub fn parent(e: *const Export, fh: Fh) !?Fh {
         break :blk rc;
     };
     defer close(up);
-    var buf: [1024]u8 = undefined;
-    const rest = e.below(pathOf(up, &buf) orelse return error.Stale) orelse return error.Outside;
+    if (!e.inside(up)) return error.Outside;
     var p = try e.handleAt(up, "");
-    p.setLabel(rest, "");
+    if (!e.describe(&p, up, 0)) p.setLabel(fh.label(), "..");
     return p;
 }
 
@@ -505,13 +554,17 @@ pub fn parent(e: *const Export, fh: Fh) !?Fh {
 /// is kept open/delegated by barge (#23). On Linux an unlinked inode
 /// with a held descriptor outlives its last name, and open_by_handle_at
 /// still finds it; otherwise a link count of 0 is NFS4ERR_STALE as
-/// surely as ESTALE is.
+/// surely as ESTALE is. So is a directory outside the export, which one
+/// moved out of it is, and what a handle of something mounted below the
+/// export names, if an older barge gave one out. A file found by handle
+/// may have no path to tell by.
 pub fn find(e: *const Export, fh: *Fh, keep_unlinked: bool) !Stat {
     const fd = try e.resolve(fh, .look);
     defer close(fd);
     const st = try statAt(fd, "");
     if (st.nlink == 0 and !keep_unlinked) return error.Unlinked;
-    e.describe(fh, fd, st.ino);
+    if (!e.describe(fh, fd, st.ino) and st.kind == .directory and !e.inside(fd)) return error.Outside;
+    fh.set_id = st.mode & 0o6000 != 0;
     return st;
 }
 
@@ -662,6 +715,7 @@ pub fn createChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, exc
                 if (!matchesVerifier(dirfd, path, v)) return error.Exist;
             } else {
                 existed = true;
+                _ = try e.handleAt(dirfd, path); // refuses a file of another mount before it is emptied
                 if (truncate) close(try openAt(dirfd, path, .truncate, 0));
             }
         }
