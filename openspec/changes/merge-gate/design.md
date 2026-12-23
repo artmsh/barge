@@ -11,7 +11,8 @@
 3. **The gate checks a clone,** as `hooks/ci-main` does, so uncommitted files cannot make a commit pass.
 4. **Going back to an ancestor of `main` is always allowed.** A rollback must not wait for tests of an old commit.
 5. **The Linux tests run in a QEMU guest on the Mac,** not on the NAS or another host: it takes seconds, needs no credentials, and leaves nothing behind. Its kernel is 6.12, the NAS's, because later ones break leases on rename. The 32-bit build runs under emulation, since Apple's CPUs have no 32-bit mode.
-6. **The hook drops the template's version line,** so the skill's `ensure --apply` refuses to replace it instead of removing the gate.
+6. **Two guests at a time.** The emulated 32-bit one takes as long as all the other tests, so it runs beside them. The tests run in several processes (`tests/run.py`); the kernel tests one at a time, since the guest's kernel is a single NFS client.
+7. **The hook drops the template's version line,** so the skill's `ensure --apply` refuses to replace it instead of removing the gate.
 
 ## Risks
 

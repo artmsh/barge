@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Runs a command as root in a throwaway Linux 6.12 guest and exits with its code.
 
-  tools/vm/run.py [--timeout S] [--mem MB] [--tcg] DIR COMMAND...
+  tools/vm/run.py [--timeout S] [--mem MB] [--cpus N] [--tcg] DIR COMMAND...
 
 DIR is shared read-write as /host, the working directory; COMMAND is one shell line. The guest has fresh ext4
 (/ext4) and btrfs (/btrfs, reflinks) filesystems of 6 GiB, python3, strace and nfs-utils, a loopback
@@ -18,6 +18,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--timeout", type=float, default=300)
     p.add_argument("--mem", type=int, default=2048)
+    p.add_argument("--cpus", type=int, default=4)
     p.add_argument("--tcg", action="store_true")
     p.add_argument("dir")
     p.add_argument("command", nargs=argparse.REMAINDER)
@@ -35,7 +36,7 @@ def main():
             with open(job / d, "wb") as f:
                 f.truncate(6 << 30)
         cpu = ["-accel", "tcg", "-cpu", "cortex-a72"] if a.tcg else ["-accel", "hvf", "-cpu", "host"]
-        qemu = ["qemu-system-aarch64", "-M", "virt", *cpu, "-smp", "4", "-m", str(a.mem), "-nographic", "-no-reboot", "-nic", "none",
+        qemu = ["qemu-system-aarch64", "-M", "virt", *cpu, "-smp", str(a.cpus), "-m", str(a.mem), "-nographic", "-no-reboot", "-nic", "none",
                 "-kernel", f"{image}/vmlinuz", "-initrd", f"{image}/initramfs.gz", "-append", "console=ttyAMA0 quiet panic=-1 rdinit=/init"]
         for tag, path in (("job", job / "job"), ("host", Path(a.dir).resolve())):
             qemu += ["-fsdev", f"local,id={tag},path={path},security_model=none,multidevs=remap", "-device", f"virtio-9p-pci,fsdev={tag},mount_tag={tag}"]

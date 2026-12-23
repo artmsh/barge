@@ -298,6 +298,8 @@ class ReadPath(Wire):
             self.assertLess(len(unread_long.drain()), 4)
             self.assertEqual(len(unread.drain(4)), 4)
 
+    test_a_shared_buffer_is_not_kept.first = True  # it takes 25 s
+
     def test_keepalive(self):
         """RP-16: barge probes a connection that is silent, so that one whose client vanished ends."""
         if not linux: self.skipTest('/proc/net/tcp shows the timer')

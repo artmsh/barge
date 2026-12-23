@@ -32,7 +32,7 @@ src=$state/gate-src
 git -C "$src" checkout -q --force --detach "$rev"
 git -C "$src" clean -qfd   # ignored build output stays and is reused
 echo "gate: checking $short with $GATE (log: $state/gate.log)"
-if (cd "$src" && eval "$GATE") >"$state/gate.log" 2>&1; then
+if (cd "$src" && export LOCAL_CI_STATE="$state" && eval "$GATE") >"$state/gate.log" 2>&1; then
   echo "$tree" >>"$state/gate-passed"
   echo "gate: $short passed"
 else

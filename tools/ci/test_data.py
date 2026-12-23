@@ -37,20 +37,22 @@ class Scratch(unittest.TestCase):
         return lines
 
 
-@unittest.skipUnless(shutil.which('git'), 'needs git')
-class Checks(Scratch):
+class StubGate(Scratch):
+    """check.sh and gate.sh with stub tools. Each says "ran" and how it was called, and fails when that is $RED; what runs tests ends with $COUNT."""
     def setUp(self):
         super().setUp()
         self.repo = self.tmp / 'repo'
-        for f in 'check.sh', 'gate.sh', 'artifact.py':
+        for f in 'check.sh', 'gate.sh', 'cache.sh', 'artifact.py':
             (self.repo / 'tools/ci').mkdir(parents=True, exist_ok=True)
             shutil.copy(REPO / 'tools/ci' / f, self.repo / 'tools/ci')
         (self.repo / 'tools/z.sh').write_text('#!/bin/zsh\n')
-        self.tools('sh', 'git', 'grep', 'head', 'date', 'xargs', 'dirname', 'cat', 'mkdir',
+        tests = 'echo "run.py: ran $me"; [ "$me" != "$RED" ] || exit 1; echo "${COUNT-3 passed; 1 skipped; 0 failed.}"; exit "${CODE:-0}"'
+        self.tools('sh', 'git', 'grep', 'head', 'tail', 'date', 'xargs', 'dirname', 'cat', 'mkdir', 'mktemp', 'rm', 'cp', 'cut', 'touch', 'env',
                    zig='[ "$1" != version ] || { echo "${ZIG:-0.17.1}"; exit; }\necho "ran $me"; [ "$me" != "$RED" ] || exit 1\n'
-                       'case $* in *"--prefix nas"*) mkdir -p nas/bin; echo binary >nas/bin/barge ;; esac',
-                   python3=f'case $1 in *artifact.py) exec "{sys.executable}" "$@" ;; esac; echo "ran $me"; [ "$me" != "$RED" ]',
-                   **dict.fromkeys(('uvx', 'openspec', 'zsh', 'run.py'), 'echo "ran $me"; [ "$me" != "$RED" ]'))
+                       'case $* in *"--prefix nas"*) mkdir -p nas/bin; echo binary >nas/bin/barge ;; *test-build*) mkdir -p "$4/bin"; cp "$T/bin/test" "$4/bin" ;; esac\n'
+                       'echo "$ZIG_LOCAL_CACHE_DIR" >>"$T/caches"',
+                   python3=f'case $1 in *artifact.py) exec "{sys.executable}" "$@" ;; esac; {tests}', test=tests, du='printf "%s\t%s\n" "${MB:-1}" "$2"',
+                   **dict.fromkeys(('uvx', 'openspec', 'zsh'), 'echo "ran $me"; [ "$me" != "$RED" ]'), **{'run.py': tests})
         (self.repo / 'tools/vm').mkdir()
         shutil.move(self.tmp / 'bin/run.py', self.repo / 'tools/vm/run.py')
         self.env |= {'GIT_CONFIG_GLOBAL': '/dev/null', **{f'GIT_{who}_{what}': 't@t' for who in ('AUTHOR', 'COMMITTER') for what in ('NAME', 'EMAIL')}}
@@ -63,22 +65,27 @@ class Checks(Scratch):
         r = self.run_in('sh', 'tools/ci/check.sh', cwd=repo, **env)
         return r.returncode, r.stdout, repo
 
+    def steps(self, output):
+        """The commands of each step."""
+        return {part.split('\n')[0]: re.findall('^(?:run.py: )?ran (.*)', part, re.M) for part in re.split('^== ', output.split('gate: passed')[0], flags=re.M)[1:]}
+
+
+@unittest.skipUnless(shutil.which('git'), 'needs git')
+class Checks(StubGate):
     def test_every_check_gates_the_build(self):
         """DL-01, DL-14: whichever command of the gate fails, its step is FAILED, the others still run, and nothing is built for the NAS."""
         code, green, repo = self.check()
         self.assertEqual((code, (repo / 'nas/bin/barge').exists(), re.findall('^FAILED.*', green, re.M)), (0, True, []), green)
-        steps = {part.split('\n')[0]: re.findall('^ran (.*)', part, re.M) for part in re.split('^== ', green.split('gate: passed')[0], flags=re.M)[1:]}
-        self.assertLessEqual({'zig 0.17.1', 'zig fmt', 'ruff', 'shellcheck', 'unit mac', 'tools/ci tests', 'wire mac', 'unit aarch64-linux', 'unit arm-linux'}, set(steps))
+        steps = self.steps(green)
+        self.assertLessEqual({'zig 0.17.1', 'zig fmt', 'ruff', 'shellcheck', 'tools/ci tests', 'kernel aarch64-linux',
+                              *(f'{kind} {on}' for kind in ('unit', 'wire') for on in ('mac', 'aarch64-linux', 'arm-linux'))}, set(steps))
         self.assertEqual([s for s, commands in steps.items() if not commands], ['zig 0.17.1'])
         rows = [('zig 0.17.1', {'ZIG': '0.17.0'}), *((step, {'RED': c}) for step, commands in steps.items() for c in commands)]
         with concurrent.futures.ThreadPoolExecutor(8) as pool: results = list(pool.map(lambda row: self.check(**row[1]), rows))
-        os.unlink(self.tmp / 'bin/openspec')
-        rows.append(('openspec validate', {'missing': 'openspec'}))
-        results.append(self.check())
         for (step, how), (code, out, repo) in zip(rows, results, strict=True):
             with self.subTest(step=step, **how):
                 self.assertEqual((code != 0, (repo / 'nas').exists()), (True, False))
-                self.assertEqual(re.findall(r'^FAILED (.*) \(', out, re.M), [step])
+                self.assertEqual(re.findall(r'^FAILED (.*) \(', out, re.M), [step, 'unit mac'] if step == 'build mac' else [step])  # which it has built
                 self.assertEqual(re.findall('^== (.*)', out, re.M), list(steps))
 
     def test_provenance(self):

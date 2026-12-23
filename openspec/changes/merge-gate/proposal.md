@@ -5,8 +5,8 @@ CI checks a commit after `main` has moved, so `main` can hold a commit that fail
 ## What Changes
 
 - A git hook refuses any move of the local `main` to a commit whose checks fail: commit, merge, fast-forward, rebase, reset, pull, `update-ref`, with or without `--no-verify`. A push to a remote's `main` is checked the same way.
-- The checks are one script, `tools/ci/gate.sh`: formatting, linters for Python and shell, the specs, a build for each target, and every automated test. The tests run on the Mac and in a local Linux 6.12 guest, there both as 64-bit ARM and as the NAS's 32-bit ARM build.
-- CI on a move of `main` runs the same script before it builds the artifact.
+- The checks are one script, `tools/ci/gate.sh`: formatting, linters for Python and shell, the specs, a build for each target, and every automated test. The tests run on the Mac and in a local Linux 6.12 guest, there both as 64-bit ARM and as the NAS's 32-bit ARM build. A run in which no test passed fails.
+- CI on a move of `main` runs the same script before it builds the artifact. The forge's workflow keeps the installer's tests with Linux tools, for pushes and pull requests, and installs nothing.
 
 ## Capabilities
 
@@ -16,7 +16,7 @@ CI checks a commit after `main` has moved, so `main` can hold a commit that fail
 
 ### Modified Capabilities
 
-- `delivery`: a new requirement for the gate; "CI gates on tests" names the same checks and the local hook that replaced the runner.
+- `delivery`: a new requirement for the gate; "CI gates on tests" and "Resilient install" name the same checks and the local hook that replaced the runner.
 
 ## Impact
 

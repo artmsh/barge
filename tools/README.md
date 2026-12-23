@@ -12,7 +12,8 @@ with their shebang's shell; most use zsh. Python probes use Python 3.
 | `recovery/` | Restarted servers, persistent client records, reclaim, deny modes and grace periods; `triggers/` runs #7's no-restart triggers from a Mac against barge or kernel nfsd |
 | `transport/` | Listener restart and address reuse |
 | `vnfs/` | Batched small-file reads and NFSv4.2 server-side copy |
-| `ci/` | Release provenance, NAS install and the installer's own tests (run by CI) |
+| `ci/` | The merge gate, release provenance, the NAS install, and the tests of all three |
+| `vm/` | The throwaway Linux 6.12 guest for tests: `vm/run.py [--tcg] DIR COMMAND` |
 
 Shell scripts resolve local Python helpers relative to their own location. Output
 files and relative binary/export arguments still use the caller's working directory.
