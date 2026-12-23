@@ -106,14 +106,10 @@ class Checks(StubGate):
         with open(binary, 'rb') as f: head = f.read(20)
         self.assertEqual((head[:4], head[4], head[18]), (b'\x7fELF', 1, 40))
 
-    def test_workflow(self):
-        """DL-03: a push and a pull request of this repository run the installer's tests with Linux tools, and cannot install.
-        The other checks are the merge gate's (hooks/), before main moves."""
-        text = (REPO / '.forgejo/workflows/ci.yml').read_text()
-        self.assertRegex(text, r'(?s)push:\s+branches: \[main\]\s+pull_request:\s+branches: \[main\]')
-        self.assertIn('github.event.pull_request.head.repo.full_name == github.repository', text)
-        self.assertNotRegex(text, r'deploy\.py|install\.sh|promote\.sh|secrets\.|SSH|\bssh\b')
-        self.assertIn('python3 -m unittest discover -s tools/ci', text)
+    def test_the_installer_is_tested_with_linux_tools(self):
+        """DL-03: the gate runs these tests in the Linux guest too, where promote.sh finds flock and sha256sum."""
+        gate = (REPO / 'tools/ci/gate.sh').read_text()
+        self.assertRegex(gate, r"(?m)^  step '[^']+' tested guest \. \"[^\"]*python3 tests/run\.py tools/ci\"$")
 
 
 @unittest.skipUnless(shutil.which('lockf'), 'hooks/gate needs lockf (macOS)')

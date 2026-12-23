@@ -7,7 +7,7 @@ Every commit to main reaches the NAS tested, built from that commit and traceabl
 ## Requirements
 
 ### Requirement: CI gates on tests
-For every move of the local `main`, CI SHALL check that the Zig version is 0.17.1 and SHALL run the merge gate's checks and the installer tests. It SHALL stop before building the NAS artifact if any of them fails. The forge's workflow SHALL run the installer tests with Linux tools for every push to `main` and for every pull request from a branch of the same repository; the other checks of a pull request are the merge gate's, before it reaches `main`.
+For every move of the local `main`, CI SHALL check that the Zig version is 0.17.1 and SHALL run the merge gate's checks and the installer tests. It SHALL stop before building the NAS artifact if any of them fails. The installer tests SHALL run with Linux tools as well as on macOS.
 
 #### Scenario: Failing test
 - **WHEN** a commit fails a unit test
@@ -32,7 +32,7 @@ Each install SHALL go into its own immutable release directory and SHALL be publ
 - **THEN** `current` still points to the last complete release
 
 ### Requirement: Resilient install
-The install SHALL run only after a move of the local `main` whose checks passed, and only while that commit is still main's head. Each attempt SHALL probe the NAS over SSH with a 10 s connect timeout. SSH connection failures SHALL be retried from a fresh stage, with 5, 10, 20, 40 and 80 s backoff. The install SHALL exit successfully with `Already installed` when that sequence and SHA are already live. Validation errors SHALL fail at once. The forge's workflow SHALL NOT install.
+The install SHALL run only after a move of the local `main` whose checks passed, and only while that commit is still main's head. Each attempt SHALL probe the NAS over SSH with a 10 s connect timeout. SSH connection failures SHALL be retried from a fresh stage, with 5, 10, 20, 40 and 80 s backoff. The install SHALL exit successfully with `Already installed` when that sequence and SHA are already live. Validation errors SHALL fail at once.
 
 #### Scenario: SSH drop mid-install
 - **WHEN** the SSH connection drops during upload
@@ -43,8 +43,8 @@ The install SHALL run only after a move of the local `main` whose checks passed,
 - **THEN** the older commit is not installed, and the newer one is once its own checks pass
 
 #### Scenario: Pull request
-- **WHEN** the workflow runs for a pull request
-- **THEN** it tests the installer, and builds and installs nothing
+- **WHEN** a pull request is opened or changed on the forge
+- **THEN** nothing is built or installed for it before the local `main` moves to it
 
 ### Requirement: Install never restarts the service
 The install SHALL NOT restart, stop or enable the service. A new binary SHALL become active only through a deliberate `rc-service barge restart`.

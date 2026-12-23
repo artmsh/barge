@@ -12,10 +12,9 @@ A move of `main` on the Mac runs the merge gate's checks (`tools/ci/check.sh`) a
 `tools/ci/install.sh`, which installs the tested ARM artifact with its SHA, SHA256, CPU
 and Zig provenance. Prerequisites: Zig exactly 0.17.1, Python 3, Git, SSH/SCP,
 SecretSpec 0.21.1, what the gate needs (QEMU, uv, openspec) and network access to
-`nas-root`. Failed checks block the install. The Forgejo workflow runs the installer
-integration tests with Linux tools on `laptop-mbp`, for pushes and for PRs from branches
-in this repository, where nix shell supplies Python, `flock` and `sha256sum` so that
-they cannot silently skip. It installs nothing.
+`nas-root`. Failed checks block the install. The gate runs the installer
+integration tests in its Linux guest too, which has the `flock` and `sha256sum` they
+need.
 
 A commit `main` has left by then is not installed. A remote lock and a persistent
 sequence high-water mark prevent stale runs from replacing newer releases, including
