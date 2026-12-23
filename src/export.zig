@@ -513,8 +513,10 @@ pub fn find(e: *const Export, fh: *Fh, keep_unlinked: bool) !Stat {
 }
 
 pub const Stat = struct {
-    kind: enum { file, directory, symlink, other, attrdir, named },
+    kind: enum { file, directory, symlink, block, character, socket, fifo, attrdir, named },
     dev: u64 = 0,
+    /// A device's major and minor numbers.
+    rdev: [2]u32 = .{ 0, 0 },
     ino: u64,
     /// When non-null (mountpoint entry in READDIR), reported as mounted_on_fileid.
     mounted_ino: ?u64 = null,
@@ -536,82 +538,8 @@ pub const Stat = struct {
     /// The change attribute: the inode's change time in nanoseconds, which
     /// is time_metadata (§5.8.1.4), as Part 2 chose.
     pub fn change(st: Stat) u64 {
-        return @as(u64, @intCast(st.ctime.sec)) * std.time.ns_per_s + st.ctime.nsec;
+        return @as(u64, @bitCast(st.ctime.sec)) *% std.time.ns_per_s +% st.ctime.nsec;
     }
-};
-
-/// The kernel's own stat record. std's File.Stat has no uid or gid, and
-/// the Linux build links no libc, so on Linux this is the layout the
-/// architecture's fstatat64 or newfstatat fills, one per architecture
-/// (the NAS's is the ARM EABI `struct stat64`); elsewhere it is libc's
-/// fstatat.
-pub const Raw = switch (builtin.os.tag) {
-    .linux => switch (builtin.cpu.arch) {
-        .x86_64 => extern struct {
-            dev: u64,
-            ino: u64,
-            nlink: u64,
-            mode: u32,
-            uid: u32,
-            gid: u32,
-            pad0: u32,
-            rdev: u64,
-            size: i64,
-            blksize: i64,
-            blocks: i64,
-            atime: i64,
-            atime_nsec: u64,
-            mtime: i64,
-            mtime_nsec: u64,
-            ctime: i64,
-            ctime_nsec: u64,
-            reserved: [3]i64,
-        },
-        .aarch64, .riscv64 => extern struct {
-            dev: u64,
-            ino: u64,
-            mode: u32,
-            nlink: u32,
-            uid: u32,
-            gid: u32,
-            rdev: u64,
-            pad1: u64,
-            size: i64,
-            blksize: i32,
-            pad2: i32,
-            blocks: i64,
-            atime: i64,
-            atime_nsec: u64,
-            mtime: i64,
-            mtime_nsec: u64,
-            ctime: i64,
-            ctime_nsec: u64,
-            reserved: [2]u32,
-        },
-        .arm => extern struct {
-            dev: u64,
-            pad0: [4]u8,
-            ino_truncated: u32,
-            mode: u32,
-            nlink: u32,
-            uid: u32,
-            gid: u32,
-            rdev: u64,
-            pad3: [4]u8,
-            size: i64,
-            blksize: u32,
-            blocks: u64,
-            atime: u32,
-            atime_nsec: u32,
-            mtime: u32,
-            mtime_nsec: u32,
-            ctime: u32,
-            ctime_nsec: u32,
-            ino: u64,
-        },
-        else => @compileError("no struct stat layout for this architecture"),
-    },
-    else => std.c.Stat,
 };
 
 pub fn stat(e: *const Export, io: Io, fh: Fh) !Stat {
@@ -622,36 +550,62 @@ pub fn stat(e: *const Export, io: Io, fh: Fh) !Stat {
 }
 
 /// `name` in the directory `dirfd`, not following a symlink, or `dirfd`
-/// itself when `name` is "": fstatat64 with AT_EMPTY_PATH, which works
-/// on an O_PATH descriptor.
+/// itself when `name` is "", which works on an O_PATH descriptor. statx,
+/// because its record is the same on every architecture and its times are
+/// 64 bits on the NAS too, where stat64 has 32 without a sign.
 pub fn statAt(dirfd: i32, name: [*:0]const u8) !Stat {
-    var st: Raw = undefined;
-    const rc = if (builtin.os.tag == .linux)
-        std.os.linux.syscall4(if (@hasField(std.os.linux.SYS, "fstatat64")) .fstatat64 else .newfstatat, @as(usize, @bitCast(@as(isize, dirfd))), @intFromPtr(name), @intFromPtr(&st), if (name[0] == 0) 0x1100 else 0x100) // AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW
-    else if (name[0] == 0)
-        std.c.fstat(dirfd, &st)
-    else
-        std.c.fstatat(dirfd, name, &st, std.c.AT.SYMLINK_NOFOLLOW);
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        var st: linux.Statx = undefined;
+        const flags: u32 = linux.AT.SYMLINK_NOFOLLOW | linux.AT.NO_AUTOMOUNT | @as(u32, if (name[0] == 0) linux.AT.EMPTY_PATH else 0);
+        try check(linux.errno(linux.statx(dirfd, name, flags, linux.STATX.BASIC_STATS, &st)));
+        return .{
+            .kind = kindOf(st.mode),
+            .ino = st.ino,
+            .dev = @as(u64, st.dev_major) << 32 | st.dev_minor,
+            .rdev = .{ st.rdev_major, st.rdev_minor },
+            .mode = st.mode & 0o7777,
+            .nlink = st.nlink,
+            .uid = st.uid,
+            .gid = st.gid,
+            .size = st.size,
+            .used = st.blocks * 512,
+            .atime = .{ .sec = st.atime.sec, .nsec = st.atime.nsec },
+            .mtime = .{ .sec = st.mtime.sec, .nsec = st.mtime.nsec },
+            .ctime = .{ .sec = st.ctime.sec, .nsec = st.ctime.nsec },
+        };
+    }
+    var st: std.c.Stat = undefined;
+    const rc = if (name[0] == 0) std.c.fstat(dirfd, &st) else std.c.fstatat(dirfd, name, &st, std.c.AT.SYMLINK_NOFOLLOW);
     try check(std.posix.errno(rc));
-    const mode: u32 = @intCast(st.mode);
+    const rdev: u32 = @bitCast(st.rdev);
     return .{
-        .kind = switch (mode & std.posix.S.IFMT) {
-            std.posix.S.IFREG => .file,
-            std.posix.S.IFDIR => .directory,
-            std.posix.S.IFLNK => .symlink,
-            else => .other,
-        },
-        .ino = @intCast(st.ino),
-        .dev = if (@typeInfo(@TypeOf(st.dev)).int.signedness == .signed) @as(u64, @bitCast(@as(i64, st.dev))) else @intCast(st.dev),
-        .mode = mode & 0o7777,
-        .nlink = @intCast(st.nlink),
-        .uid = @intCast(st.uid),
-        .gid = @intCast(st.gid),
+        .kind = kindOf(st.mode),
+        .ino = st.ino,
+        .dev = @as(u32, @bitCast(st.dev)),
+        .rdev = .{ rdev >> 24, rdev & 0xff_ffff },
+        .mode = @as(u32, st.mode) & 0o7777,
+        .nlink = st.nlink,
+        .uid = st.uid,
+        .gid = st.gid,
         .size = @intCast(st.size),
         .used = @as(u64, @intCast(st.blocks)) * 512,
-        .atime = if (builtin.os.tag == .linux) .{ .sec = st.atime, .nsec = @intCast(st.atime_nsec) } else time(st.atime()),
-        .mtime = if (builtin.os.tag == .linux) .{ .sec = st.mtime, .nsec = @intCast(st.mtime_nsec) } else time(st.mtime()),
-        .ctime = if (builtin.os.tag == .linux) .{ .sec = st.ctime, .nsec = @intCast(st.ctime_nsec) } else time(st.ctime()),
+        .atime = time(st.atime()),
+        .mtime = time(st.mtime()),
+        .ctime = time(st.ctime()),
+    };
+}
+
+fn kindOf(mode: u32) @FieldType(Stat, "kind") {
+    const S = std.posix.S;
+    return switch (mode & S.IFMT) {
+        S.IFREG => .file,
+        S.IFDIR => .directory,
+        S.IFLNK => .symlink,
+        S.IFBLK => .block,
+        S.IFCHR => .character,
+        S.IFSOCK => .socket,
+        else => .fifo,
     };
 }
 
@@ -956,6 +910,7 @@ pub const Setter = struct {
     }
 
     pub fn truncate(st: *const Setter, size: u64) !void {
+        if (size > std.math.maxInt(i64)) return error.FileTooBig;
         const as = st.e.enterIds(st.squash);
         defer st.e.leave(as);
         if (builtin.os.tag == .linux) {
@@ -979,7 +934,7 @@ pub const Setter = struct {
         if (builtin.os.tag == .linux)
             try rcCheck(std.os.linux.fchmodat(std.os.linux.AT.FDCWD, st.z(), mode))
         else
-            try rcCheck(std.c.fchmodat(std.c.AT.FDCWD, st.z(), @intCast(mode), 0));
+            try rcCheck(std.c.fchmodat(std.c.AT.FDCWD, st.z(), @intCast(mode), std.c.AT.SYMLINK_NOFOLLOW));
     }
 
     /// -1 leaves an id as it is.
@@ -990,7 +945,7 @@ pub const Setter = struct {
         if (builtin.os.tag == .linux)
             try rcCheck(std.os.linux.fchownat(std.os.linux.AT.FDCWD, st.z(), uid orelse keep, gid orelse keep, 0))
         else
-            try rcCheck(std.c.fchownat(std.c.AT.FDCWD, st.z(), uid orelse keep, gid orelse keep, 0));
+            try rcCheck(std.c.fchownat(std.c.AT.FDCWD, st.z(), uid orelse keep, gid orelse keep, std.c.AT.SYMLINK_NOFOLLOW));
     }
 
     pub fn utimes(st: *const Setter, atime: ?SetTime, mtime: ?SetTime) !void {
@@ -998,19 +953,21 @@ pub const Setter = struct {
         defer st.e.leave(as);
         if (builtin.os.tag == .linux) {
             const linux = std.os.linux;
-            const times = [2]linux.timespec{ spec(linux.timespec, linux.UTIME, atime), spec(linux.timespec, linux.UTIME, mtime) };
-            try rcCheck(linux.utimensat(linux.AT.FDCWD, st.z(), &times, 0));
+            // 64-bit times on the NAS too, whose own timespec ends in 2038
+            const times = [2]linux.kernel_timespec{ spec(linux.kernel_timespec, linux.UTIME, atime), spec(linux.kernel_timespec, linux.UTIME, mtime) };
+            const number: linux.SYS = if (@hasField(linux.SYS, "utimensat_time64")) .utimensat_time64 else .utimensat;
+            try rcCheck(linux.syscall4(number, @as(u32, @bitCast(@as(i32, linux.AT.FDCWD))), @intFromPtr(st.z()), @intFromPtr(&times), 0));
         } else {
             const times = [2]std.c.timespec{ spec(std.c.timespec, std.c.UTIME, atime), spec(std.c.timespec, std.c.UTIME, mtime) };
-            try rcCheck(std.c.utimensat(std.c.AT.FDCWD, st.z(), &times, 0));
+            try rcCheck(std.c.utimensat(std.c.AT.FDCWD, st.z(), &times, std.c.AT.SYMLINK_NOFOLLOW));
         }
     }
 
     fn spec(comptime T: type, comptime U: type, t: ?SetTime) T {
-        const v = t orelse return U.OMIT;
+        const v = t orelse return .{ .sec = 0, .nsec = U.OMIT.nsec };
         return switch (v) {
-            .now => U.NOW,
-            .at => |at| .{ .sec = @intCast(at.sec), .nsec = @intCast(at.nsec) },
+            .now => .{ .sec = 0, .nsec = U.NOW.nsec },
+            .at => |at| .{ .sec = at.sec, .nsec = @intCast(at.nsec) }, // readSettable has checked nsec
         };
     }
 };
