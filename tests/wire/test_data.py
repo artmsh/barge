@@ -399,6 +399,16 @@ class ReadPath(Wire):
             self.assertEqual(c.resend().raw, r.raw)
             c.call([]).ok()
 
+    def test_short_file_on_a_small_session(self):
+        """RP-17: a READ in mid-compound, or one to be cached, takes room for the bytes the file has, not for the count."""
+        with Server() as srv:
+            for name, size in (('f', 1), ('full', 8 * KIB)): (srv.export / name).write_bytes(b'x' * size)
+            c = srv.client(mount=False).mount(fore=Channel(response=64 * KIB))
+            for name, size in (('f', 1), ('full', 8 * KIB)):
+                r = c.at(c.walk(name), READ(ANON, 0, MIB), GETFH()).ok().get(Op.READ)
+                self.assertEqual((r.data, r.eof), (b'x' * size, True), name)
+            self.assertEqual(c.at(c.walk('f'), READ(ANON, 0, MIB), cachethis=True).ok().value.data, b'x')
+
     def test_session_response_size(self):
         """RP-14: no reply is longer than the ca_maxresponsesize of its session (RFC 8881 18.36.3)."""
         with Server() as srv:

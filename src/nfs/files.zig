@@ -447,8 +447,8 @@ pub fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, seq
     const eof_at = try w.hole();
     const len_at = try w.hole();
     const room = w.room();
-    if (room.len < count + 3) return error.NoSpace;
     const want: usize = @intCast(@min(count, left));
+    if (room.len < std.mem.alignForward(usize, want, 4)) return error.NoSpace;
     const n = if (want == 0) 0 else file.readPositionalAll(s.io, room[0..want], offset) catch |err| {
         log("  READ \"{s}\" -> {t}", .{ fh.label(), err });
         w.pos = start;
