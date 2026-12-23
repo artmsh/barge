@@ -1845,3 +1845,154 @@ test "PROP-14: XDR values read back as written, padded with zeros, whatever frag
     var p: Wire = .{};
     try forAll(&p, 30, 24);
 }
+
+/// The generated decoders of the call header and the session arguments, against the hand-written ones they replaced:
+/// requests that are right but for a word here and there, some cut short or with a byte changed.
+const Decoders = struct {
+    const Args = @import("nfs/args.zig");
+    const Kind = enum { call, compound, sequence, bind_conn, exchange_id, create_session };
+    const Step = struct { kind: Kind, len: u16, data: [512]u8 };
+
+    /// Mostly the numbers the decoders look at.
+    fn word(r: Random) u32 {
+        return if (r.boolean()) oneOf(r, [_]u32{ 0, 1, 2, 3, 4, 6 }) else if (r.boolean()) r.int(u32) else std.math.maxInt(u32) - r.uintLessThan(u32, 5);
+    }
+
+    /// Right nine times in ten.
+    fn mostly(r: Random, right: u32) u32 {
+        return if (below(r, 10) > 0) right else word(r);
+    }
+
+    fn body(r: Random, w: *Xdr.Writer) !void {
+        var data: [24]u8 = undefined;
+        r.bytes(&data);
+        try w.bytes(data[0..below(r, data.len)]);
+    }
+
+    fn authSys(r: Random, w: *Xdr.Writer) !void {
+        try w.word(word(r));
+        try body(r, w);
+        try w.word(word(r));
+        try w.word(word(r));
+        const gids: u32 = @intCast(below(r, 4));
+        try w.word(mostly(r, gids));
+        for (0..gids) |_| try w.word(word(r));
+    }
+
+    fn write(r: Random, kind: Kind, w: *Xdr.Writer) !void {
+        switch (kind) {
+            .call => {
+                try w.word(word(r));
+                try w.word(mostly(r, 0));
+                try w.word(mostly(r, 2));
+                for (0..3) |_| try w.word(word(r));
+                var cred: [128]u8 = undefined;
+                var c: Xdr.Writer = .{ .buf = &cred };
+                try authSys(r, &c);
+                try w.word(mostly(r, 1));
+                try w.bytes(cred[0 .. c.pos - @min(c.pos, below(r, 3) * below(r, 9))]);
+                try w.word(word(r));
+                try body(r, w);
+                try body(r, w);
+            },
+            .compound => {
+                try body(r, w);
+                for (0..2) |_| try w.word(word(r));
+            },
+            .sequence, .bind_conn => for (0..8) |_| try w.word(word(r)),
+            .exchange_id => {
+                try w.hyper(r.int(u64));
+                try body(r, w);
+                try w.word(word(r));
+                try w.word(mostly(r, 0));
+                const impl = r.boolean();
+                try w.word(mostly(r, @intFromBool(impl)));
+                if (impl) {
+                    for (0..2) |_| try body(r, w);
+                    for (0..3) |_| try w.word(word(r));
+                }
+            },
+            .create_session => {
+                for (0..4) |_| try w.word(word(r));
+                for (0..2) |_| {
+                    for (0..6) |_| try w.word(word(r));
+                    const ird = r.boolean();
+                    try w.word(mostly(r, @intFromBool(ird)));
+                    if (ird) try w.word(word(r));
+                }
+                try w.word(word(r));
+                const parms: u32 = @intCast(below(r, 4));
+                try w.word(mostly(r, parms));
+                for (0..parms) |_| {
+                    const flavor = mostly(r, oneOf(r, [_]u32{ 0, 1, 6 }));
+                    try w.word(flavor);
+                    if (flavor == 1) try authSys(r, w);
+                    if (flavor == 6) {
+                        try w.word(word(r));
+                        for (0..2) |_| try body(r, w);
+                    }
+                }
+            },
+        }
+    }
+
+    fn step(r: Random) Step {
+        var st: Step = .{ .kind = r.enumValue(Kind), .len = 0, .data = @splat(0) };
+        var w: Xdr.Writer = .{ .buf = &st.data };
+        write(r, st.kind, &w) catch unreachable;
+        st.len = @intCast(w.pos);
+        if (below(r, 4) == 0) st.data[below(r, st.len)] = r.int(u8);
+        if (below(r, 4) == 0) st.len = @intCast(below(r, st.len));
+        return st;
+    }
+
+    fn run(_: *Decoders, steps: []const Step) !void {
+        const new = Args.Decoder(true);
+        const old = Args.Decoder(false);
+        for (steps, 0..) |*st, i| {
+            at = i;
+            const bytes = st.data[0..st.len];
+            switch (st.kind) {
+                .call => try agree("call", Rpc.parseCallPure(bytes), Rpc.parseCallGenerated(bytes)),
+                .compound => try both(bytes, old.compoundHeader, new.compoundHeader),
+                .sequence => try both(bytes, old.sequence, new.sequence),
+                .bind_conn => try both(bytes, old.bindConn, new.bindConn),
+                .exchange_id => try both(bytes, old.exchangeId, new.exchangeId),
+                .create_session => try both(bytes, old.createSession, new.createSession),
+            }
+        }
+    }
+
+    fn both(bytes: []const u8, old: anytype, new: anytype) !void {
+        var a: Xdr.Reader = .{ .buf = bytes };
+        var b: Xdr.Reader = .{ .buf = bytes };
+        const want = old(&a);
+        try agree("arguments", want, new(&b));
+        if (want) |_| try same("where the next operation starts", a.pos, b.pos) else |_| {}
+    }
+
+    /// Truncated and BadLength are one answer, GARBAGE_ARGS.
+    fn kindOf(err: anyerror) anyerror {
+        return if (err == error.Truncated) error.BadLength else err;
+    }
+
+    fn agree(what: []const u8, want: anytype, got: anytype) !void {
+        const w = want catch |err| {
+            if (got) |_| return wrong("{s}: read, but expected {t}", .{ what, err }) else |e| return same(what, kindOf(err), kindOf(e));
+        };
+        try equal(what, w, got catch |err| return wrong("{s}: {t}, but expected it to be read", .{ what, err }));
+    }
+
+    fn equal(what: []const u8, want: anytype, got: @TypeOf(want)) !void {
+        switch (@typeInfo(@TypeOf(want))) {
+            .@"struct" => |s| inline for (s.field_names) |name| try equal(name, @field(want, name), @field(got, name)),
+            .pointer => try sameBytes(what, want, got),
+            else => try same(what, want, got),
+        }
+    }
+};
+
+test "PROP-15: the generated decoders and the hand-written ones read any request the same, or both refuse it" {
+    var p: Decoders = .{};
+    try forAll(&p, 100, 32);
+}

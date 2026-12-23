@@ -18,6 +18,7 @@ const courtesy_leases = Server.courtesy_leases;
 const Sequenced = Server.Sequenced;
 const compound = @import("compound.zig");
 const result = compound.result;
+const decode = @import("args.zig");
 
 /// The client that named this owner in EXCHANGE_ID, if any.
 pub fn findOwner(s: *Server, owner: []const u8) ?*Client {
@@ -272,26 +273,19 @@ pub fn freeRecord(s: *Server) ?*?Client {
 }
 
 pub fn exchangeId(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer) !Status {
-    const verifier = try r.fixed(8);
-    const ownerid = try r.bytes();
-    const flags = try r.word();
-    switch (@as(nfs4.StateProtectHow, @fromBackingInt(try r.word()))) {
+    const a = try decode.exchangeId(r);
+    const verifier = a.verifier;
+    const ownerid = a.ownerid;
+    const flags = a.flags;
+    const domain = a.domain;
+    const name = a.name;
+    switch (a.state_protect) {
         .none => {},
         // §18.35.3: both rest on RPCSEC_GSS, and barge has AUTH_SYS only; nfsd's
         // answers to a client without GSS, and for the SSV it does not do either
         .mach_cred => return result(w, .exchange_id, .inval),
         .ssv => return result(w, .exchange_id, .encr_alg_unsupp),
         _ => return error.BadLength,
-    }
-    const n_impl = try r.word();
-    if (n_impl > 1) return error.BadLength;
-    var domain: []const u8 = "";
-    var name: []const u8 = "";
-    if (n_impl == 1) {
-        domain = try r.bytes();
-        name = try r.bytes();
-        _ = try r.hyper(); // nii_date seconds
-        _ = try r.word(); // nii_date nseconds
     }
     log("  EXCHANGE_ID verifier {x} owner {d} bytes flags 0x{x:0>8}", .{ verifier, ownerid.len, flags });
     log("    client says it is {s} \"{s}\"", .{ domain, std.mem.trimEnd(u8, name, "\x00") });
@@ -364,39 +358,14 @@ const min_request = 40 + 12 + 36;
 const min_response = 24 + 12 + 44;
 
 pub fn createSession(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, minor: u32) !Status {
-    const clientid = try r.hyper();
-    const seq = try r.word();
-    const flags = try r.word();
-    const fore = try ChannelAttrs.read(r);
-    const back = try ChannelAttrs.read(r);
-    const cb_program = try r.word();
-    const n_sec = try r.word();
-    var i: u32 = 0;
-    var usable = n_sec == 0;
-    while (i < n_sec) : (i += 1) {
-        const flavor: Rpc.AuthFlavor = @fromBackingInt(@intCast(try r.word()));
-        switch (flavor) {
-            .none => usable = true,
-            .sys => {
-                usable = true;
-                _ = try r.word();
-                const machine = try r.bytes();
-                const uid = try r.word();
-                const gid = try r.word();
-                const gids = try r.word();
-                var g: u32 = 0;
-                while (g < gids) : (g += 1) _ = try r.word();
-                log("    callback credentials: AUTH_SYS uid {d} gid {d} from \"{s}\"", .{ uid, gid, machine });
-            },
-            .gss => { // gss_cb_handles4: a service and two handles
-                _ = try r.word();
-                _ = try r.bytes();
-                _ = try r.bytes();
-            },
-            _ => return error.BadLength,
-        }
-    }
-    if (!usable) {
+    const a = try decode.createSession(r);
+    const clientid = a.clientid;
+    const seq = a.seq;
+    const flags = a.flags;
+    const fore = a.fore;
+    const back = a.back;
+    const cb_program = a.cb_program;
+    if (!a.callbacks) {
         // §18.36.3 has no status for a server without RPCSEC_GSS; this is nfsd's
         log("  CREATE_SESSION clientid {x}: RPCSEC_GSS callbacks only -> encr_alg_unsupp", .{clientid});
         return result(w, .create_session, .encr_alg_unsupp);
@@ -519,9 +488,9 @@ pub fn statusFlags(s: *const Server, client: *const Client) u32 {
 /// SEQUENCE. Any connection already carries the fore channel (SP4_NONE),
 /// so only the backchannel changes. Called under the lock.
 pub fn bindConn(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, conn: *Connection, only: bool) !Status {
-    const sessionid = try r.fixed(16);
-    const dir: nfs4.ChannelDirFromClient = @fromBackingInt(try r.word());
-    _ = try r.boolean(); // bctsa_use_conn_in_rdma_mode: barge has TCP only
+    const a = try decode.bindConn(r);
+    const sessionid = a.sessionid;
+    const dir: nfs4.ChannelDirFromClient = @fromBackingInt(a.dir);
     if (!only) {
         log("  BIND_CONN_TO_SESSION with other operations -> not_only_op", .{});
         return result(w, .bind_conn_to_session, .not_only_op);
@@ -568,12 +537,13 @@ pub fn backGranted(asked: ChannelAttrs) ChannelAttrs {
 const result_bytes = 8 + 16 + 5 * 4;
 
 pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, position: u32, nops: u32) !Status {
-    const sessionid = try r.fixed(16);
-    const sequenceid = try r.word();
-    const slotid = try r.word();
-    const highest_at = r.pos;
-    const highest = try r.word();
-    const cachethis = try r.boolean();
+    const a = try decode.sequence(r);
+    const sessionid = a.sessionid;
+    const sequenceid = a.sequenceid;
+    const slotid = a.slotid;
+    const highest_at = r.pos - 8; // sa_highest_slotid and sa_cachethis end the arguments
+    const highest = a.highest;
+    const cachethis = a.cachethis;
     if (position != 0) {
         log("  SEQUENCE at position {d} -> sequence_pos", .{position});
         return result(w, .sequence, .sequence_pos);

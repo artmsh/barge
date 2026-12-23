@@ -13,6 +13,9 @@ src/allow.zig        the CLIENTS host and network list
 src/transport.zig    TCP workers, buffer pool and sendfile
 src/xdr.zig          XDR encoding and decoding
 src/rpc.zig          ONC RPC framing and authentication
+ksy/nfs4_xdr.ksy     the call header and session arguments, in Kaitai Struct
+src/gen/             the parser generated from it; src/wire.zig and src/nfs/args.zig use it
+vendor/kaitai/       the runtime of the generated parser
 src/export.zig       filesystem handles and export access
 src/log.zig          worker-prefixed logging
 src/nfs/             protocol, state and operations (see below)
@@ -38,6 +41,14 @@ attributes; `recovery.zig` handles persistent records and restart grace;
 `extended.zig` implements sparse files, allocation and CLONE; `named.zig` serves named
 attributes (OPENATTR) as the file's `user.*` xattrs; `background.zig` runs the sweeper and
 Linux notification loop.
+
+The RPC call header, the COMPOUND header and the arguments of SEQUENCE, EXCHANGE_ID, CREATE_SESSION and
+BIND_CONN_TO_SESSION are read by the generated parser, every other operation by hand with `xdr.zig`. After a change to
+`ksy/nfs4_xdr.ksy`, generate it again with the Zig target of
+[kaitai-struct-zig](https://github.com/artmsh/kaitai-struct-zig), then format it:
+`kaitai-struct-compiler -- -t zig --outdir src/gen ksy/nfs4_xdr.ksy && zig fmt src/gen`. `-Dxdr=pure` builds barge
+with the hand-written reads it replaced, which PROP-15 compares it with, and `zig build bench -Dxdr=kaitai|pure` the
+benchmark of the two (on the Mac 23 and 17 ns for the headers of a request, 2026-12-23).
 
 The [tools guide](../tools/README.md) lists experiment groups and invocation examples.
 
