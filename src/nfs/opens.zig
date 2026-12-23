@@ -209,6 +209,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
             0, 1 => attrs = Attrs.readSettable(r, start_squash) catch |err| switch (err) { // UNCHECKED4 / GUARDED4: createattrs
                 error.AttrNotSupp => return result(w, .open, .attrnotsupp),
                 error.BadOwner => return result(w, .open, .badowner),
+                error.Invalid => return result(w, .open, .inval),
                 else => return err,
             },
             2 => verifier = (try r.fixed(8))[0..8].*, // EXCLUSIVE4: 8-byte create verifier stored in atime/mtime
@@ -217,6 +218,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 attrs = Attrs.readSettable(r, start_squash) catch |err| switch (err) {
                     error.AttrNotSupp => return result(w, .open, .attrnotsupp),
                     error.BadOwner => return result(w, .open, .badowner),
+                    error.Invalid => return result(w, .open, .inval),
                     else => return err,
                 };
                 // §18.16.4: EXCLUSIVE4_1 keeps the verifier in atime/mtime, so createattrs cannot set them
@@ -362,7 +364,7 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
         .file, .named => {},
         .directory, .attrdir => return result(w, .open, .isdir),
         .symlink => return result(w, .open, .symlink),
-        .other => return result(w, .open, .wrong_type),
+        .block, .character, .socket, .fifo => return result(w, .open, .wrong_type),
     }
     // the squashed client's rights by the mode; a file this OPEN made is
     // the creator's to open however it asked (POSIX open(2) with O_CREAT)

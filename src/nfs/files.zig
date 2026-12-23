@@ -816,6 +816,7 @@ pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, 
     const attrs = Attrs.readSettable(r, view.squash) catch |err| switch (err) {
         error.AttrNotSupp => return result(w, .create, .attrnotsupp),
         error.BadOwner => return result(w, .create, .badowner),
+        error.Invalid => return result(w, .create, .inval),
         else => return err,
     };
     if (!view.writable or view.isPseudo()) return result(w, .create, .rofs);
@@ -992,6 +993,7 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
     const attrs = Attrs.readSettable(r, view.squash) catch |err| switch (err) {
         error.AttrNotSupp => return setattrResult(w, .attrnotsupp, done),
         error.BadOwner => return setattrResult(w, .badowner, done),
+        error.Invalid => return setattrResult(w, .inval, done),
         else => return err,
     };
     logSettable(fh, attrs);
@@ -1035,7 +1037,11 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
         // dot_clean -m on files another uid made). chown is never relaxed:
         // a squashed chown still needs the kernel's leave.
         const writer = view.squash != null and view.rights(st) & 2 != 0;
-        if (attrs.mode) |mode| {
+        // Linux keeps no mode for a symlink and refuses the chmod; nfsd
+        // passes over it as well (nfsd_setattr)
+        if (builtin.os.tag == .linux and st.kind == .symlink and attrs.mode != null) {
+            done.set(Attrs.A.mode);
+        } else if (attrs.mode) |mode| {
             setter.chmod(mode) catch |err| {
                 if (err != error.Access or !writer) break :blk err;
                 setter.own_ids = true;
