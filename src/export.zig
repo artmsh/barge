@@ -653,10 +653,8 @@ pub fn createChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, exc
     {
         const as = e.enterIds(ids);
         defer e.leave(as);
-        const created = openAt(dirfd, path, .create, mode);
+        const created = if (verifier) |v| createVerified(dirfd, path, mode, v) else openAt(dirfd, path, .create, mode);
         if (created) |fd| {
-            errdefer close(fd);
-            if (verifier) |v| try setVerifier(fd, v);
             close(fd);
         } else |err| {
             if (err != error.Exist or (exclusive and verifier == null)) return err;
@@ -671,6 +669,34 @@ pub fn createChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, exc
     var fh = try e.handleAt(dirfd, path);
     fh.setLabel(dir.label(), name);
     return .{ .fh = fh, .existed = existed };
+}
+
+/// `path`, made with the verifier in its times. Where the filesystem has
+/// O_TMPFILE the file gets its name last, so that no crash leaves one
+/// without the verifier, which would refuse the client's repeated create.
+fn createVerified(dirfd: i32, path: [*:0]const u8, mode: u32, verf: [8]u8) !i32 {
+    if (builtin.os.tag == .linux) {
+        const linux = std.os.linux;
+        if (statAt(dirfd, path)) |_| return error.Exist else |err| if (err != error.NoEnt) return err;
+        const rc = linux.openat(dirfd, ".", .{ .ACCMODE = .WRONLY, .TMPFILE = true, .DIRECTORY = true, .CLOEXEC = true }, mode);
+        switch (linux.errno(rc)) {
+            .OPNOTSUPP => {},
+            else => |errno| {
+                try check(errno);
+                const fd: i32 = @intCast(rc);
+                errdefer close(fd);
+                try setVerifier(fd, verf);
+                var link: [32]u8 = undefined;
+                const unnamed = std.fmt.bufPrintSentinel(&link, "/proc/self/fd/{d}", .{fd}, 0) catch unreachable;
+                try rcCheck(linux.linkat(linux.AT.FDCWD, unnamed, dirfd, path, linux.AT.SYMLINK_FOLLOW));
+                return fd;
+            },
+        }
+    }
+    const fd = try openAt(dirfd, path, .create, mode);
+    errdefer close(fd);
+    try setVerifier(fd, verf);
+    return fd;
 }
 
 fn verifierTimes(verf: [8]u8) struct { atime: i64, mtime: i64 } {
