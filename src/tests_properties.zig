@@ -105,7 +105,13 @@ fn forAll(p: anytype, lists: usize, comptime n: usize) !void {
         for (0..lists) |_| {
             now.kept = n;
             for (&now.steps) |*s| s.* = P.step(prng.random());
-            if (p.run(&now.steps)) |_| continue else |_| {}
+            var first_buf: [512]u8 = undefined;
+            const first_at, const first = if (p.run(&now.steps)) |_| continue else |e| blk: {
+                const text = told(e);
+                const len = @min(text.len, first_buf.len);
+                @memcpy(first_buf[0..len], text[0..len]);
+                break :blk .{ at, first_buf[0..len] };
+            };
 
             var dropped = true;
             while (dropped) {
@@ -123,7 +129,8 @@ fn forAll(p: anytype, lists: usize, comptime n: usize) !void {
             }
             const err = if (p.run(now.steps[0..now.kept])) |_| error.NotRepeatable else |e| e;
             now.show();
-            std.debug.print("at step {d}: {s}\n", .{ at, told(err) });
+            // a failure that does not come again has only its first message to go by
+            if (err == error.NotRepeatable) std.debug.print("once, at step {d}: {s}\n", .{ first_at, first }) else std.debug.print("at step {d}: {s}\n", .{ at, told(err) });
             return err;
         }
     }

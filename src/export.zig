@@ -284,7 +284,7 @@ pub fn check(errno: std.posix.E) !void {
         .DQUOT => error.Quota,
         .ROFS => error.ReadOnly,
         .MLINK => error.TooManyLinks,
-        .INVAL => error.Invalid,
+        .INVAL, .ILSEQ => error.Invalid, // a name that is not UTF-8, on macOS (§14.4)
         .BUSY => error.Busy,
         .FBIG => error.FileTooBig,
         .NXIO, .NODEV => error.NoDevice, // a socket, or a device nothing drives, opened

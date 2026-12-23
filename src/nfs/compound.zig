@@ -51,7 +51,7 @@ pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !
             const refused: Status = if (!startsCompound(op)) .op_not_in_session else if (!seq.last_op) .not_only_op else .ok;
             if (refused != .ok) {
                 log("  {s} first of {d}, without a SEQUENCE -> {t}", .{ name, nops, refused });
-                status = try refuse(w, op, refused);
+                status = try refuse(w, op, seq.minor, refused);
                 done += 1;
                 break;
             }
@@ -69,7 +69,7 @@ pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !
                 w.buf = whole;
                 const st: Status = if (seq.cachethis) .rep_too_big_to_cache else .rep_too_big;
                 log("  {s} reply would not fit the {d}-byte response -> {t}", .{ nameOf(op), limit, st });
-                break :blk try refuse(w, op, st);
+                break :blk try refuse(w, op, seq.minor, st);
             },
             error.Truncated, error.BadLength => return err, // GARBAGE_ARGS
             else => blk: {
@@ -77,14 +77,14 @@ pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !
                 log("  {s} failed: {t} -> serverfault", .{ nameOf(op), err });
                 w.pos = op_at;
                 w.buf = whole;
-                break :blk try refuse(w, op, .serverfault);
+                break :blk try refuse(w, op, seq.minor, .serverfault);
             },
         };
         if (seq.replayed) return null;
         if (seq.cachethis and w.pos - seq.body_at > reply_cache_bytes) {
             // §2.10.6.4: a reply the client asked to have cached has to fit the cache.
             w.pos = op_at;
-            status = try refuse(w, op, .rep_too_big_to_cache);
+            status = try refuse(w, op, seq.minor, .rep_too_big_to_cache);
             log("  {s} reply would not fit the {d}-byte cache -> {t}", .{ nameOf(op), reply_cache_bytes, status });
         }
     }
@@ -104,11 +104,20 @@ fn nameOf(op: Op) []const u8 {
 pub const error_room = 16;
 
 /// The result of an operation that fails before or after it ran. SETATTR's
-/// has a bitmap after every status (§18.30.2): of nothing set, here.
-fn refuse(w: *Xdr.Writer, op: Op, status: Status) !Status {
+/// has a bitmap after every status (§18.30.2): of nothing set, here. An
+/// operation the client's minor version lacks is OP_ILLEGAL whatever else
+/// is wrong: a client cannot decode a result under a number it does not know.
+fn refuse(w: *Xdr.Writer, op: Op, minor: u32, status: Status) !Status {
+    if (std.enums.tagName(Op, op) == null or op == .illegal or tooNew(op, minor)) return result(w, .illegal, .op_illegal);
     _ = try result(w, op, status);
     if (op == .setattr) try w.word(0);
     return status;
+}
+
+/// An NFSv4.2 operation in a minor-version-1 compound.
+fn tooNew(op: Op, minor: u32) bool {
+    const num = @backingInt(op);
+    return num >= 59 and num <= 71 and minor < 2;
 }
 
 pub fn startsCompound(op: Op) bool {
@@ -165,9 +174,7 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
     const guarded = changesState(op);
     if (guarded) s.hold();
     defer if (guarded) s.release();
-    const num = @backingInt(op);
-    if (num >= 59 and num <= 71 and seq.minor < 2) {
-        // an NFSv4.2 operation in a minor-version-1 compound
+    if (tooNew(op, seq.minor)) {
         log("  {t} is a minor-version-2 operation under minor version 1 -> op_illegal", .{op});
         return result(w, .illegal, .op_illegal);
     }
@@ -397,11 +404,10 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
             const fh = current.* orelse return result(w, op, .nofilehandle);
             const v = s.exports.viewFor(fh, seq.conn.peer) catch |err| return result(w, op, fsStatus(err));
             if (v.pseudo_node) |nid| {
-                const pid = s.exports.nodes[nid].parent orelse {
+                const parent = (s.exports.parentOfNode(nid, seq.conn.peer) catch |err| return result(w, op, fsStatus(err))) orelse {
                     log("  LOOKUPP at the pseudo-root -> noent", .{});
                     return result(w, op, .noent);
                 };
-                const parent = s.exports.nodeFh(pid, seq.conn.peer);
                 log("  LOOKUPP -> \"{s}\"", .{parent.label()});
                 current.* = parent;
                 seq.current_sid = null;

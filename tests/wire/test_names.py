@@ -332,6 +332,12 @@ class DirectoryListing(Case):
                     self.assertEqual([(e.name, e.attrs['filehandle']) for e in listing.value.entries if e.name == 'f'], [('f', f)])
                     self.assertEqual((got['LOOKUP'].value, got['LOOKUPP'].value), (f, above))
 
+    def test_name_not_utf8(self):
+        """OPS-90: a name the filesystem refuses as not UTF-8 is INVAL (RFC 8881 14.4), as on macOS; ext4 takes any bytes."""
+        with Server() as srv:
+            c = srv.client()
+            self.assertEqual(c.at(c.root, CREATE(b'\xff\xfe')).status, Status.INVAL if sys.platform == 'darwin' else Status.OK)
+
     def test_name_length(self):
         """DIR-08"""
         with Server(dirs=['x'], exports='{export}/x *(rw)\n') as srv:

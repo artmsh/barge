@@ -44,11 +44,16 @@ barge SHALL support the current stateid (RFC 8881 §16.2.3.1.2), so that OPEN, R
 - **THEN** the READ answers NFS4ERR_BAD_STATEID
 
 ### Requirement: Oversized reply cut at the overflowing operation
-When a compound's reply would exceed the session's response size, barge SHALL end the reply at the operation that overflowed and SHALL keep the connection open. That operation SHALL answer NFS4ERR_REP_TOO_BIG, or NFS4ERR_REP_TOO_BIG_TO_CACHE when `cachethis` is set. A READ that is not last SHALL be refused when the room left is less than its requested count. A READ that is last and not cached SHALL return the bytes there is room for, and SHALL be refused only when there is room for none.
+When a compound's reply would exceed the session's response size, barge SHALL end the reply at the operation that overflowed and SHALL keep the connection open. That operation SHALL answer NFS4ERR_REP_TOO_BIG, or NFS4ERR_REP_TOO_BIG_TO_CACHE when `cachethis` is set. An operation that the client's minor version does not have SHALL answer OP_ILLEGAL here too. A READ that is not last SHALL be refused when the room left is less than the bytes the file has for it. A READ that is last and not cached SHALL return the bytes there is room for, and SHALL be refused only when there is room for none.
 
 #### Scenario: Batch too big
 - **WHEN** the 40th READ of a compound would overflow the reply
 - **THEN** results 1–39 are returned, the 40th answers REP_TOO_BIG, and the connection stays usable
+
+#### Scenario: Short file on a small session
+- **GIVEN** a session with 64 KiB replies
+- **WHEN** a READ of 1 MiB on a file of 1 byte is followed by another operation
+- **THEN** both succeed, and the READ returns the byte
 
 #### Scenario: A few bytes left
 - **WHEN** an operation leaves less room than the next one's result needs
