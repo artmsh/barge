@@ -205,6 +205,7 @@ Update it in the commit that adds the test. A new requirement gets a row; an id 
 | RP-14 | Grant the client's transfer sizes; Oversized reply cut at the overflowing operation | READ 1,000,000 bytes, then a last READ of 1 MiB; and one 1 MiB READ on a 64 KiB session -> the reply never exceeds the session's ca_maxresponsesize | wire | yes: wire:test_session_response_size |
 | RP-15 | One stalled client does not stop the others | half a WRITE of 1 MiB, and 4 long replies nobody reads -> closed after 10 to 30 s without a byte; a request that trickles in for 12 s, and 4 READs by sendfile nobody reads -> served | wire | yes: wire:test_a_shared_buffer_is_not_kept |
 | RP-16 | Vanished clients | a silent connection -> the kernel's keepalive timer runs, 300 s at most | wire/vm | yes: wire:test_keepalive |
+| RP-17 | Oversized reply cut at the overflowing operation | 64 KiB session: READ of 1 MiB on a file of 1 byte or 8 KiB, before another operation or with cachethis -> all of the file | wire | yes: wire:test_short_file_on_a_small_session |
 
 ## [write-path](../../openspec/specs/write-path/spec.md)
 
