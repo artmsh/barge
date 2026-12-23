@@ -43,6 +43,9 @@ pub const Fh = struct {
     /// resolved it, for the log only.
     text: [max_label]u8 = undefined,
     text_len: u8 = 0,
+    /// The file may have a set-uid or set-gid bit: false only where
+    /// PUTFH's stat has just shown that it has none (View.enterWrite).
+    set_id: bool = true,
 
     pub const max_len = 128; // NFS4_FHSIZE
     pub const tag_len = 8;
@@ -745,6 +748,13 @@ pub fn mkdirChildAs(e: *const Export, ids: ?Ids, dir: Fh, name: []const u8, mode
     }
     var fh = try e.handleAt(dirfd, path);
     fh.setLabel(dir.label(), name);
+    // mkdir leaves out set-gid, and macOS the sticky bit too. One that
+    // chmod is refused as well is missing from CREATE's attrset.
+    if (mode & 0o7000 != 0 and (try statAt(dirfd, path)).mode & 0o7000 != mode & 0o7000) {
+        var setter = try Setter.initAs(e, ids, fh);
+        defer setter.deinit();
+        setter.chmod(mode) catch {};
+    }
     return fh;
 }
 
@@ -974,14 +984,17 @@ pub const Setter = struct {
 
 /// What the squashed client may do to a file of this mode and owner, by
 /// the mode bits of its class: owner, group, or other. With no squash,
-/// barge's own ids decide, and root may do anything a mode bit allows
-/// someone. Returns the r, w and x bits (4, 2, 1).
+/// barge's own ids decide, and root may do anything but execute a file
+/// that nobody may. Returns the r, w and x bits (4, 2, 1).
 pub fn rights(e: *const Export, st: Stat) u32 {
     return rightsFor(e.squash, st);
 }
 
 pub fn rightsFor(squash_ids: ?Ids, st: Stat) u32 {
-    const ids = squash_ids orelse return @as(u32, if (st.mode & 0o444 != 0) 4 else 0) | 2 | @as(u32, if (st.mode & 0o111 != 0) 1 else 0);
+    const ids = squash_ids orelse {
+        const directory = st.kind == .directory or st.kind == .attrdir;
+        return if (directory or st.mode & 0o111 != 0) 7 else 6;
+    };
     if (st.uid == ids.uid) return (st.mode >> 6) & 7;
     if (st.gid == ids.gid) return (st.mode >> 3) & 7;
     return st.mode & 7;
