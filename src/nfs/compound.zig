@@ -13,12 +13,14 @@ const reply_cache_bytes = protocol.reply_cache_bytes;
 const Trailer = protocol.Trailer;
 const Sequenced = Server.Sequenced;
 const files = @import("files.zig");
+const args = @import("args.zig");
 
 pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !?Trailer {
     var r: Xdr.Reader = .{ .buf = call.args };
-    const tag = try r.bytes();
-    const minorversion = try r.word();
-    const nops = try r.word();
+    const header = try args.compoundHeader(&r);
+    const tag = header.tag;
+    const minorversion = header.minorversion;
+    const nops = header.nops;
     log("COMPOUND \"{s}\" minor {d}, {d} op{s}", .{ tag, minorversion, nops, if (nops == 1) "" else "s" });
 
     const status_at = try w.hole();

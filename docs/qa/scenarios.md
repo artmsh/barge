@@ -313,3 +313,4 @@ the seed and the shortest list of steps that still fails. [GUIDE](../GUIDE.md#te
 | PROP-12 | Exports-table mode | lists of networks, hosts one bit away -> permitted when they share a prefix; the same after printing and parsing | unit | yes: "PROP-12" |
 | PROP-13 | Access checks | every mode, owner, group and other -> the first class that fits decides; data is the owner's whatever the mode | unit | yes: "PROP-13" |
 | PROP-14 | Every request gets an answer | random values, cut into random fragments -> read back as written, padded with zeros; short or too long -> an error | unit | yes: "PROP-14" |
+| PROP-15 | Every request gets an answer | call headers and session arguments, right but for a word, a byte or their end -> the generated decoders and the hand-written ones read the same, or both refuse | unit | yes: "PROP-15" |
