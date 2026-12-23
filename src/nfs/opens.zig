@@ -481,7 +481,10 @@ fn empty(s: *Server, v: @import("../exports.zig").View, fh: Export.Fh, clientid:
     const base = v.exp.?.baseOf(fh);
     const change = try s.changeBeginLocked(base, clientid, if (fh.named() == .plain) .data else .meta);
     defer s.changeEndLocked(change);
-    if (fh.named() != .plain) return v.xattrSet(base, fh.attrName(), "", .replace);
+    if (fh.named() != .plain) {
+        var name: [Export.attr_name_max]u8 = undefined;
+        return v.xattrSet(base, try v.exp.?.attrName(&fh, &name), "", .replace);
+    }
     var setter = try v.setter(fh);
     defer setter.deinit();
     try setter.truncate(0);
