@@ -15,12 +15,17 @@ In exports-table mode, each host rule SHALL choose `all_squash`, with `anonuid`/
 - **THEN** the files are owned by 1001 and 1002
 
 ### Requirement: Operations run as the squashed identity
-Mutating operations and permission checks SHALL run with the matched export and host's ids, so that kernel permission checks follow that identity. RPC credentials SHALL NOT be used.
+Mutating operations and permission checks SHALL run with the matched export and host's ids, so that kernel permission checks follow that identity. RPC credentials SHALL NOT be used. On Linux, WRITE, COPY, CLONE, ALLOCATE and DEALLOCATE on a file with a set-uid or set-gid bit SHALL clear the bits that a write by that identity on the NAS clears.
 
 #### Scenario: Squashed write
 - **GIVEN** squash 501:1000
 - **WHEN** a client opens for write a file writable only by uid 0
 - **THEN** OPEN answers NFS4ERR_ACCESS
+
+#### Scenario: Write to a set-uid program
+- **GIVEN** squash 501:1000 and a program of another user, group 1000, mode 06775
+- **WHEN** a client writes one byte to it
+- **THEN** its mode on the NAS is 0775
 
 ### Requirement: chmod and utimes widened for writers
 When the kernel refuses chmod or utimes for want of ownership, barge SHALL retry it with its own ids, but only if the squashed identity may write the file. chown SHALL never be retried this way.
@@ -34,11 +39,16 @@ When the kernel refuses chmod or utimes for want of ownership, barge SHALL retry
 - **THEN** SETATTR answers NFS4ERR_PERM
 
 ### Requirement: Requested owners become squashed ids
-On a squashed export, an `owner` or `owner_group` the client asks for, numeric or `user@domain`, SHALL be replaced by the squashed ids. Asking for ids the file already has SHALL change nothing.
+On a squashed export, an `owner` or `owner_group` the client asks for, numeric or `user@domain`, SHALL be replaced by the squashed ids. Asking for ids the file already has, before or after that replacement, SHALL change nothing and need no right.
 
 #### Scenario: Mac mv across filesystems
 - **WHEN** a Mac sets owner 501 and group 20 on a file it copied in
 - **THEN** SETATTR succeeds and the file keeps the squashed owner and group
+
+#### Scenario: The owner a file has
+- **GIVEN** squash 501:1000 and a file of uid 1002
+- **WHEN** a client sets its owner to 1002
+- **THEN** SETATTR succeeds and the owner stays 1002
 
 ### Requirement: Host allowlist at accept
 In single-tree mode, `BARGE_CLIENTS` (comma-separated IPv4 addresses or CIDRs) SHALL limit which hosts may connect. Unset or `0` SHALL admit every host. In exports-table mode, the union of all export hosts SHALL gate TCP accept, and any `*` rule SHALL admit every peer.
@@ -92,7 +102,7 @@ On a squashed export, the data checks (READ, READ_PLUS, SEEK, the COPY/CLONE sou
 - **THEN** barge answers NFS4ERR_ACCESS and the file is unchanged
 
 ### Requirement: Special stateids
-READ, READ_PLUS, SEEK, the COPY and CLONE sources, WRITE, SETATTR of size and a named attribute's WRITE SHALL accept the anonymous and the bypass stateid (RFC 8881 §8.2.3), with the file's mode deciding. A conflicting deny open SHALL refuse them (NFS4ERR_SHARE_DENIED), as SHALL a grace period started with `barge.deny` present (NFS4ERR_GRACE); a read with the bypass one passes both. A write with any other stateid that is no open's or lock's SHALL get NFS4ERR_BAD_STATEID.
+READ, READ_PLUS, SEEK, WRITE, SETATTR of size, ALLOCATE, DEALLOCATE and both sides of COPY and CLONE SHALL accept the anonymous and the bypass stateid (RFC 8881 §8.2.3), with the file's mode deciding. A conflicting deny open SHALL refuse them (NFS4ERR_SHARE_DENIED), as SHALL a grace period with `barge.deny` present (NFS4ERR_GRACE); a read with the bypass one passes both. A write with any other stateid that is no open's or lock's SHALL get NFS4ERR_BAD_STATEID.
 
 #### Scenario: Anonymous read against deny-read
 - **WHEN** a file is open with deny READ and another client READs it with the anonymous stateid
@@ -123,3 +133,15 @@ READ, READ_PLUS, SEEK, the COPY and CLONE sources, WRITE, SETATTR of size and a 
 #### Scenario: A closed open's stateid
 - **WHEN** a client WRITEs with the stateid of an open it has closed
 - **THEN** barge answers NFS4ERR_BAD_STATEID
+
+#### Scenario: COPY into a file that was not opened
+- **WHEN** a client COPYs into a file its mode lets it write, with the anonymous stateid for the destination
+- **THEN** the copy is made
+
+### Requirement: Root without a squash
+Where no squash applies and barge runs as root, the mode checks on its operations SHALL let it pass whatever the mode, as root passes them on the NAS. ACCESS SHALL grant execute on a file only if its mode has an execute bit.
+
+#### Scenario: Directory without mode bits
+- **GIVEN** a rule with `no_all_squash`
+- **WHEN** a client lists a directory of mode 0000 and looks up a name in it
+- **THEN** both succeed

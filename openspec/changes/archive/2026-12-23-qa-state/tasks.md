@@ -7,4 +7,4 @@
 - [x] 1.5 Locks: last byte, one state per lock-owner and open, LOCKT types, old seqids
 - [x] 1.6 Tests green on macOS, 64-bit ARM Linux and the NAS's build; `simulate.py` no longer avoids these gaps
 - [x] 1.7 docs/features.md: why callbacks leave the lock, why OPEN recalls, the boot number
-- [ ] 1.8 `openspec validate --strict` and archive
+- [x] 1.8 `openspec validate --strict` and archive
