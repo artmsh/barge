@@ -237,11 +237,13 @@ class ReadPath(Wire):
                             srv.proc = subprocess.Popen([srv.binary, str(srv.port), srv.export], cwd=srv.state, stdout=log, stderr=log,
                                                         env=dict(os.environ, BARGE_EXPORTS='0'))
                         srv.wait_log('] barge: NFSv4', 2)
-                    pid, counts = srv.proc.pid, []
+                    pid, clients = srv.proc.pid, []
                     alone = quiet(lambda: threads(pid))
-                    clients = [srv.client(mount=False) for _ in range(3) if counts.append(quiet(lambda: threads(pid), 0.05)) is None]
-                    counts.append(quiet(lambda: threads(pid), 0.05))
-                    self.assertEqual([b - a for a, b in zip(counts, counts[1:])], [(workers or 4) + 1] * 3)  # and the one that waits for them
+                    for n in 1, 2, 3:
+                        clients.append(srv.client(mount=False))
+                        want, end = alone + n * ((workers or 4) + 1), time.monotonic() + 10  # and the one that waits for them
+                        while threads(pid) < want and time.monotonic() < end: time.sleep(0.01)
+                        self.assertEqual(quiet(lambda: threads(pid), 0.05), want)
                     closed = srv.log.count('connection closed')
                     for c in clients: c.disconnect()
                     srv.wait_log('connection closed', closed + 3)
