@@ -136,6 +136,17 @@ pub const View = struct {
         if (v.exp) |e| e.leave(entered);
     }
 
+    /// Before writing to `fd`, open for writing on the file `fh` names:
+    /// when it has a set-uid or set-gid bit, `enter`, so that the kernel
+    /// clears them as it does for a local write by the squashed client.
+    /// Barge's own ids would keep them. PUTFH has looked at the mode, so
+    /// other files cost nothing.
+    pub fn enterWrite(v: View, fh: Export.Fh, fd: i32) bool {
+        if (v.squash == null or !fh.set_id) return false;
+        const st = Export.statAt(fd, "") catch return v.enter();
+        return st.mode & 0o6000 != 0 and v.enter();
+    }
+
     pub fn setter(v: View, fh: Export.Fh) !Export.Setter {
         return Export.Setter.initAs(v.exp.?, v.squash, fh);
     }

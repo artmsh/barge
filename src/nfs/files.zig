@@ -566,7 +566,7 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
         if (st.kind == .directory) return result(w, .write, .isdir);
         if (st.kind != .file) return result(w, .write, .inval);
         if (refusesDataView(view, .write, fh, st, 2)) return result(w, .write, .access);
-        return writeData(s, w, exp, fh, seq, offset, stable, data);
+        return writeData(s, w, view, fh, seq, offset, stable, data);
     }
     var what_buf: [160]u8 = undefined;
     s.hold();
@@ -587,14 +587,16 @@ pub fn writeOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
         log("  WRITE \"{s}\" with a stateid not open for write -> openmode", .{fh.label()});
         return result(w, .write, .openmode);
     }
-    return writeData(s, w, exp, fh, seq, offset, stable, data);
+    return writeData(s, w, view, fh, seq, offset, stable, data);
 }
 
-fn writeData(s: *Server, w: *Xdr.Writer, exp: *const Export, fh: Export.Fh, seq: *Sequenced, offset: u64, stable: u32, data: []const u8) !Status {
+fn writeData(s: *Server, w: *Xdr.Writer, view: Exports.View, fh: Export.Fh, seq: *Sequenced, offset: u64, stable: u32, data: []const u8) !Status {
     const change = s.changeBegin(fh, seq.clientid, .data) catch return result(w, .write, .delay);
     defer s.changeEnd(change);
-    var file = exp.openWrite(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
+    var file = view.exp.?.openWrite(s.io, fh) catch |err| return result(w, .write, fsStatus(err));
     defer file.close(s.io);
+    const as = view.enterWrite(fh, file.handle);
+    defer view.leave(as);
     file.writePositionalAll(s.io, data, offset) catch |err| return result(w, .write, dataFailed(s, .write, fh, err));
     if (stable != 0)
         file.sync(s.io) catch |err| return result(w, .write, dataFailed(s, .write, fh, err))
@@ -715,6 +717,8 @@ pub fn copyOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
     defer s.changeEnd(change);
     var out = dst_exp.openWrite(s.io, dst) catch |err| return result(w, .copy, fsStatus(err));
     defer out.close(s.io);
+    const as = dst_v.enterWrite(dst, out.handle);
+    defer dst_v.leave(as);
     const n = s.copyRange(in, out, src_off, dst_off, count) catch |err| return result(w, .copy, dataFailed(s, .copy, dst, err));
     _ = try result(w, .copy, .ok);
     // write_response4: no callback id (count 0) means the copy finished in
@@ -838,7 +842,11 @@ pub fn create(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, 
     _ = try result(w, .create, .ok);
     try writeCinfo(w, before, after);
     var attrset: Attrs.Bitmap = .{};
-    if (kind == .dir and attrs.mode != null) attrset.set(Attrs.A.mode);
+    if (kind == .dir) if (attrs.mode) |mode| {
+        // the set-id and sticky bits are the ones that may be missing (Export.mkdirChildAs)
+        const kept = mode & 0o7000 == 0 or if (view.exp.?.stat(s.io, fh)) |st| st.mode == mode else |_| false;
+        if (kept) attrset.set(Attrs.A.mode);
+    };
     try attrset.write(w);
     return .ok;
 }
@@ -1056,12 +1064,17 @@ pub fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, 
             // export is the squashed one (mv across filesystems gives the
             // copy the Mac's own 501/20, which is the squashed user here)
             const ids = view.squash;
-            const want_uid = if (attrs.uid) |u| (if (ids) |q| q.uid else u) else null;
-            const want_gid = if (attrs.gid) |g| (if (ids) |q| q.gid else g) else null;
-            // giving a file the ids it has is no change, and needs no right
-            const uid = if (want_uid) |u| (if (u == st.uid) null else u) else null;
-            const gid = if (want_gid) |g| (if (g == st.gid) null else g) else null;
+            // giving a file the ids it has, as asked or as squashed, is no
+            // change, and needs no right
+            var uid = if (attrs.uid == st.uid) null else attrs.uid;
+            var gid = if (attrs.gid == st.gid) null else attrs.gid;
+            if (ids) |q| {
+                if (uid != null) uid = if (q.uid == st.uid) null else q.uid;
+                if (gid != null) gid = if (q.gid == st.gid) null else q.gid;
+            }
             if (uid != null or gid != null) setter.chown(uid, gid) catch |err| break :blk err;
+            // chown has cleared the set-id bits that the mode asked for
+            if (uid != null or gid != null) if (attrs.mode) |mode| if (mode & 0o6000 != 0) setter.chmod(mode) catch |err| break :blk err;
             if (attrs.uid != null) done.set(Attrs.A.owner);
             if (attrs.gid != null) done.set(Attrs.A.owner_group);
         }
