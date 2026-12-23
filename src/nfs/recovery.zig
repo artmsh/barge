@@ -161,6 +161,8 @@ pub fn loadKey(io: Io) ![16]u8 {
     const file = try cwd.createFile(io, "barge.key", .{ .exclusive = true, .permissions = .fromMode(0o600) });
     defer file.close(io);
     try file.writePositionalAll(io, &key, 0);
+    try file.sync(io); // before a client has a handle signed with it; a short key would stop the next start
+    try syncDir(io, cwd, ".");
     return key;
 }
 
