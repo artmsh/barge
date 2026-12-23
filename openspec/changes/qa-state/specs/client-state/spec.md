@@ -18,3 +18,16 @@ CREATE_SESSION whose fore channel cannot carry a SEQUENCE and its reply SHALL ge
 #### Scenario: Session for empty replies
 - **WHEN** a client asks for a session with a maximum response size of 0
 - **THEN** barge answers NFS4ERR_TOOSMALL and creates none
+
+## MODIFIED Requirements
+
+### Requirement: False retries detected
+A request on the same slot and sequence id with different arguments SHALL get NFS4ERR_SEQ_FALSE_RETRY. The highest slot id of its SEQUENCE SHALL NOT count as a difference.
+
+#### Scenario: Reused sequence
+- **WHEN** a client sends a different compound on a slot and sequence id already used
+- **THEN** barge answers SEQ_FALSE_RETRY
+
+#### Scenario: Linux resends after a reset
+- **WHEN** a Linux client sends a RENAME again on a new connection, and its highest slot has changed since
+- **THEN** it gets the first reply, and the RENAME does not run twice

@@ -107,6 +107,7 @@ Update it in the commit that adds the test. A new requirement gets a row; an id 
 |---|---|---|---|---|
 | CS-01 | Session slot reply cache | ask 1, 64, 65 slots under SLOTS 64 and 64 under SLOTS 4 -> 1, 64, 64, 4 granted; last slot OK, next BADSLOT | wire | yes: wire:test_slots |
 | CS-02 | Session slot reply cache; False retries detected | resend of a cached CREATE, also on a new connection -> same bytes, run once; without cachethis -> RETRY_UNCACHED_REP; other arguments -> SEQ_FALSE_RETRY, cache kept | wire | yes: wire:test_retry, "NFS4ERR_SEQ_FALSE_RETRY, an identical" |
+| CS-26 | Session slot reply cache; False retries detected | resend of a cached CREATE on a new connection with another highest slot id -> same bytes, run once; other operations -> SEQ_FALSE_RETRY | wire | yes: wire:test_retry_with_another_highest_slot |
 | CS-04 | Session slot reply cache | cachethis with a COMPOUND result of 4096 bytes -> OK and replayable, 4100 -> REP_TOO_BIG_TO_CACHE, its resend the same bytes [?] | wire | yes: wire:test_reply_cache_limit |
 | CS-06 | Aborted compounds give their slot back | arguments cut short -> GARBAGE_ARGS; a well-formed request with the same slot and sequence id runs | wire | yes: wire:test_rpc |
 | CS-07 | CREATE_SESSION replay | resend beside the live session, whose slots stay as they were, and after DESTROY_SESSION -> same bytes; older and skipped ids -> SEQ_MISORDERED | wire | yes: wire:test_create_session_replay |
