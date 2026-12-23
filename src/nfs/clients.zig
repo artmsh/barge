@@ -571,6 +571,7 @@ pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, p
     const sessionid = try r.fixed(16);
     const sequenceid = try r.word();
     const slotid = try r.word();
+    const highest_at = r.pos;
     const highest = try r.word();
     const cachethis = try r.boolean();
     if (position != 0) {
@@ -603,8 +604,13 @@ pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, p
         return result(w, .sequence, .badslot);
     }
     const slot = &session.slots[slotid];
-    // The whole COMPOUND argument; hash, seq and state are read and written under the same lock.
-    const hash = std.hash.Wyhash.hash(0, r.buf);
+    // The whole COMPOUND argument but sa_highest_slotid: Linux encodes a resend anew, with the highest slot
+    // it uses by then, and a RENAME taken for another request would run a second time under a new id.
+    // hash, seq and state are read and written under the same lock.
+    var args: std.hash.Wyhash = .init(0);
+    args.update(r.buf[0..highest_at]);
+    args.update(r.buf[r.pos - 4 ..]);
+    const hash = args.final();
     if (slot.state != .idle and sequenceid == slot.seq and hash != slot.hash) {
         // §2.10.6.1.3.1: same slot, same sequence id, different request: not a retry.
         log("  SEQUENCE slot {d} seq {d} again with other arguments -> seq_false_retry", .{ slotid, sequenceid });

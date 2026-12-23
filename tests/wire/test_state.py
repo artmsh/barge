@@ -2,7 +2,7 @@
 import contextlib, fcntl, hashlib, os, re, resource, shutil, socket, stat, subprocess, sys, tempfile, time, unittest
 from concurrent.futures import ThreadPoolExecutor
 from unittest import mock
-from nfs4 import (ALLOCATE, ANON, BYPASS, CLAIM_DELEGATE_CUR, CLAIM_DELEGATE_PREV, CLAIM_DELEG_CUR_FH, CLAIM_DELEG_PREV_FH,
+from nfs4 import (CREATE, ALLOCATE, ANON, BYPASS, CLAIM_DELEGATE_CUR, CLAIM_DELEGATE_PREV, CLAIM_DELEG_CUR_FH, CLAIM_DELEG_PREV_FH,
                   CLAIM_PREVIOUS, CLONE, CLOSE, COMMIT, COPY, CREATE_SESSION, CURRENT, CbReply, Channel, DEALLOCATE,
                   DELEGRETURN, DENY_BOTH, DENY_NONE, DENY_READ, DENY_WRITE, DESTROY_CLIENTID, DESTROY_SESSION, EXCHANGE_ID,
                   FREE_STATEID, GETATTR, LINK, LOCK, LOCKT, LOCKU, LOOKUP, OPEN, OPENATTR, OPEN_DOWNGRADE, PUTFH, PUTROOTFH, READ,
@@ -74,6 +74,15 @@ class ClientState(unittest.TestCase):
                 if status == Status.OK: self.assertEqual(len(r.raw), size)
                 put(srv, 'f', data=b'new' * 4096)
                 self.assertEqual(c.resend().raw, r.raw)
+
+    def test_retry_with_another_highest_slot(self):
+        """CS-26: Linux builds the SEQUENCE of a resend anew, with the highest slot it uses by then; the rest is the retry's proof."""
+        with Server() as srv:
+            c = srv.client()
+            first = c.at(c.root, CREATE('d'), cachethis=True, highest=0).ok()
+            again = c.reconnect().at(c.root, CREATE('d'), cachethis=True, highest=5, seqid=c.seqids[0])
+            self.assertEqual(again.raw, first.raw)
+            self.assertEqual(c.at(c.root, CREATE('e'), cachethis=True, highest=0, seqid=c.seqids[0]).status, Status.SEQ_FALSE_RETRY)
 
     def test_create_session_replay(self):
         """CS-07: beside the live session, whose slots stay as they were, and after DESTROY_SESSION."""
