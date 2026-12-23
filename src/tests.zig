@@ -799,15 +799,18 @@ pub const Comp = struct {
     args: [4096]u8 = undefined,
     out: [8192]u8 = undefined,
     a: Xdr.Writer = undefined,
+    /// The record of the client that sends it.
+    client: usize = 0,
 
     pub fn begin(c: *Comp, srv: *Nfs4.Server, nops: u32) !*Xdr.Writer {
+        const session = &srv.clients[c.client].?.session.?;
         c.a = .{ .buf = &c.args };
         try c.a.bytes("t");
         try c.a.word(1);
         try c.a.word(nops + 1);
         try c.a.word(@backingInt(Nfs4.Op.sequence));
-        try c.a.fixed(&srv.clients[0].?.session.?.id);
-        try c.a.word(nextSeq(srv));
+        try c.a.fixed(&session.id);
+        try c.a.word(session.slots[0].seq +% 1);
         for ([_]u32{ 0, 0, 0 }) |v| try c.a.word(v);
         return &c.a;
     }
