@@ -34,6 +34,7 @@ class Hostile(unittest.TestCase):
         with Fuzzer(1) as f: findings = f.run(blocks=25)
         self.assertGreater(f.cases, 400)
         if findings: self.fail('\n'.join(findings))
+    test_fuzz.first = True
 
     def test_no_session(self):
         """HX-02: READ_PLUS in a compound that has no session, or has just lost it, is answered (RFC 8881 2.10.6.4, 18.46.3)."""

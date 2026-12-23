@@ -240,6 +240,7 @@ class DirectoryListing(Case):
                         c.reconnect().mount()
                         restarted = True
                 self.assertEqual(sorted(n for n in seen if n in names), sorted(names))
+    test_cookies.first = True  # two minutes of an emulated Python
 
     def test_unreadable_entries(self):
         """DIR-04: a nested export closed to this host and, in the guest, a mounted proc, which has no file handles."""
@@ -934,7 +935,7 @@ class NamedAttributes(Case):
             r = c.call(ops)
             self.assertEqual((r.status, r[-1].op), (Status.SAME, Op.NVERIFY))
             while True:  # until the clock that stamps inodes has moved
-                c.at(a, WRITE(b'two')).ok()
+                c.at(a, WRITE(b'six'), WRITE(b'two')).ok()  # the same value again is no change to ext4
                 if c.getattr(fh, 'change') != change: break
             self.assertEqual((c.call(ops).ok().value.data, f.stat().st_size), (b'two', 0))
 

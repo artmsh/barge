@@ -3,7 +3,7 @@
     tools/vm/run.py DIR 'BARGE=/host/barge TMPDIR=/ext4 python3 -m unittest discover -s tests/kernel'
 
 It mounts NFS on loopback, so it runs only as root in the throwaway guest: an NFS client's bugs take the machine down."""
-import os, socket, subprocess, sys, tempfile, threading, unittest
+import os, socket, subprocess, sys, tempfile, threading, time, unittest
 from contextlib import contextmanager
 from pathlib import Path
 sys.path.append(str(Path(__file__).resolve().parent.parent / 'wire'))
@@ -92,7 +92,8 @@ class Kernel(unittest.TestCase):
                 def lister():
                     while not stop.is_set():
                         try: listings.append(len(os.listdir(b / 'big')))
-                        except OSError as e:  # ENOENT or ESTALE, once the directory itself has gone
+                        except OSError as e:  # ENOENT or ESTALE, once the directory itself has gone; Linux drops its inode a little before its name
+                            time.sleep(0.1)
                             if (srv.export / 'big').exists(): errors.append(e)
                             else: return
                 t = threading.Thread(target=lister)

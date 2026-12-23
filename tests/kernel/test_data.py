@@ -3,7 +3,7 @@
     tools/vm/run.py DIR 'BARGE=/host/... TMPDIR=/ext4 python3 -m unittest discover -s /host/.../tests/kernel'"""
 import contextlib, errno, os, re, socket, subprocess, sys, tempfile, threading, unittest
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wire'))
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'wire'))
 from nfs4 import Server  # noqa: E402
 
 MIB = 1 << 20
@@ -67,7 +67,8 @@ class Data(unittest.TestCase):
                 before = path.stat().st_blocks
                 subprocess.run(['fallocate', '-p', '-o', str(MIB), '-l', str(2 * MIB), a / 'source'], check=True)
                 with mounted(srv) as b, open(b / 'source', 'rb') as f: self.assertTrue(f.read(4 * MIB) == data[:MIB] + bytes(2 * MIB) + data[3 * MIB:4 * MIB])
-                self.assertEqual(((before - path.stat().st_blocks) * 512, path.stat().st_size), (2 * MIB, len(data)))
+                # the hole can cost ext4 one block of its own, for a longer list of extents
+                self.assertIn(((before - path.stat().st_blocks) * 512, path.stat().st_size), ((2 * MIB, len(data)), (2 * MIB - 4 * 1024, len(data))))
 
 
 if __name__ == '__main__':

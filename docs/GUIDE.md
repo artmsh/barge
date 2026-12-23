@@ -16,9 +16,14 @@ src/rpc.zig          ONC RPC framing and authentication
 src/export.zig       filesystem handles and export access
 src/log.zig          worker-prefixed logging
 src/nfs/             protocol, state and operations (see below)
-src/tests.zig        server regression tests, run by zig build test
+src/tests*.zig       server regression tests, run by zig build test
+tests/wire/          a scriptable NFS client (nfs4.py) and the tests of a barge process over the wire
+tests/kernel/        tests through the Linux NFS client, in the guest only
+tests/run.py         runs either in several processes
 build.zig            build, run, test
-tools/               tutorial experiments and protocol probes, grouped by topic
+hooks/, tools/ci/    the merge gate, CI and the NAS install
+tools/vm/            the Linux 6.12 test guest
+tools/               also tutorial experiments and protocol probes, grouped by topic
 nas/bin/             cross-built binaries for the NAS (gitignored)
 ```
 
@@ -42,10 +47,11 @@ cover (issues #1-#9: squash, SETATTR, locks, named attributes, NFSv4.2 extras, C
 
 ## Tests and probes
 
-`zig build test` drives `compound()` against a temporary directory and runs in CI on macOS, so
-delegations, kernel handles, squash, xattrs, allocation, CLONE and `copy_file_range` are covered only by
-the probes, on Linux or the NAS. `zig build test-build -Dtarget=arm-linux-musleabi -Dcpu=generic+v7a`
-builds the same tests to run on the NAS, the back-channel ones included. The probes and benchmarks that
+`tools/ci/gate.sh` runs every automated test, on the Mac and in a Linux 6.12 guest, and is what `main` has to
+pass; [qa/scenarios.md](qa/scenarios.md) says what each covers. `zig build test` drives `compound()` against a
+temporary directory. On macOS that leaves out delegations, kernel handles, squash, xattrs, allocation, CLONE
+and `copy_file_range`: for those, build `zig build test-build -Dtarget=aarch64-linux-musl` and run
+`tools/vm/run.py . 'cd /ext4 && /host/zig-out/bin/test'`. The probes and benchmarks that
 reproduce each measurement in [features.md](features.md) are grouped by topic in the
 [tools guide](../tools/README.md); the `tools/protocol/*acceptance.py` probes need a disposable export.
 Branch `part-13` holds the tutorial's own tree for each of Parts 6–13, so a regression can be bisected

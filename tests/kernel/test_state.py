@@ -4,7 +4,7 @@
 import contextlib, fcntl, multiprocessing, os, socket, struct, subprocess, sys, tempfile, threading, time, unittest
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wire'))
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'wire'))
 from nfs4 import LOCK, LOCKT, LOCKU, SHARE_BOTH, Server, Status, TO_EOF, WRITE_LT  # noqa: E402
 
 MIB = 1 << 20
@@ -153,8 +153,9 @@ class State(unittest.TestCase):
                     if round == 'after a reset':
                         bound = srv.log.count('this connection is the backchannel now')
                         proxy.reset()
-                        os.statvfs(m)
-                        srv.wait_log('this connection is the backchannel now', bound + 1, 20)
+                        end = time.monotonic() + 20  # SEQUENCE says that the back channel is gone once barge has closed the old connection
+                        while srv.log.count('this connection is the backchannel now') == bound and time.monotonic() < end: os.statvfs(m); time.sleep(0.01)
+                        srv.wait_log('this connection is the backchannel now', bound + 1, 0)
                     for n, (change, expected) in changes.items():
                         with self.subTest(n, round=round):
                             path = srv.export / names[n]

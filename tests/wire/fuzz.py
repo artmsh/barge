@@ -175,7 +175,7 @@ ALONE = [EXCHANGE_ID, CREATE_SESSION, DESTROY_SESSION, DESTROY_CLIENTID, BIND_CO
 class Fuzzer:
     def __init__(self, seed=1, races=False, log=None, **settings):
         self.seed, self.races, self.log = seed, races, log or (lambda _: None)
-        self.settings = dict(lease=3, buffers=16) | settings  # with fewer buffers three stalled connections stall the rest: RP-08
+        self.settings = dict(lease=3) | settings
         self.findings, self.cases, self.srv, self.block = {}, 0, None, 0
     def __enter__(self): return self
     def __exit__(self, *_): self.stop()

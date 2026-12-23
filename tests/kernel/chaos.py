@@ -11,7 +11,7 @@ The seed fixes the operations and the order of the faults, not how they meet."""
 import argparse, contextlib, errno, fcntl, itertools, json, mmap, multiprocessing, os, random, re, shutil, signal, socket, stat, struct, subprocess
 import sys, tempfile, threading, time
 from pathlib import Path
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'wire'))
+sys.path.append(str(Path(__file__).resolve().parents[1] / 'wire'))
 from nfs4 import Server  # noqa: E402
 
 FAULTS = 'kill', 'down', 'pause', 'reset', 'cut'

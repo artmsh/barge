@@ -4,9 +4,9 @@ One table per spec; the spec decides the expected result, then RFC 8881 and RFC 
 "Quoted names" are the spec's own scenarios, a bare status is an NFS4ERR_ code, and [?] marks a result the spec leaves open.
 
 - **unit**, **linux-unit** (Linux code only): `zig build test`; `zig build test-build -Dtarget=...` makes the binary for the guest (`tools/vm/run.py`).
-- **wire**: `BARGE=path python3 -m unittest discover -s tests/wire`, on the Mac and in the guest; **/vm** needs the guest, **/arm** the NAS build under `--tcg`.
+- **wire**: `BARGE=path python3 tests/run.py tests/wire` (several processes; `python3 -m unittest` works too), on the Mac and in the guest; **/vm** needs the guest, **/arm** the NAS build under `--tcg`.
 - **kernel**: a Linux NFS mount, only inside the guest. **static**: scripts with stub tools, `tools/ci/test_*.py`. **manual**: by hand.
-- `tools/ci/gate.sh` runs all but kernel, wire/arm and manual. Probes under `tools/` that only print, or that nothing runs, are not coverage.
+- `tools/ci/gate.sh` runs all but manual. Probes under `tools/` that only print, or that nothing runs, are not coverage.
 
 *Covered by*: "a phrase" is part of one test name in src/tests.zig, wire: and ci: name Python tests, `part` says what is missing, `-` is none.
 Update it in the commit that adds the test. A new requirement gets a row; an id is never reused or renumbered.
@@ -247,17 +247,17 @@ Update it in the commit that adds the test. A new requirement gets a row; an id 
 |---|---|---|---|---|
 | DL-01 | CI gates on tests | `check.sh` with stub tools: Zig 0.17.0, red fmt, red unit test, red installer test, one at a time -> non-zero exit, no NAS artifact; all green -> one | static | yes: ci:test_every_check_gates_the_build |
 | DL-02 | CI gates on tests | scratch repository with the hooks: commit, merge, rebase, reset of main -> one run of the newest commit each; a branch commit -> none; a move during a run -> a second run | static | yes: ci:test_each_move_of_main_runs_once, ci:test_a_move_during_a_run_runs_again (macOS) |
-| DL-03 | CI gates on tests; Resilient install | a push and a pull request run the checks and a build, and hold no install step or SSH key [?] | static | yes: ci:test_workflow |
+| DL-03 | CI gates on tests; Resilient install | the workflow runs the installer's tests with Linux tools for a push and a pull request, and holds no install step or SSH key | static | yes: ci:test_workflow |
 | DL-04 | Cross-build with provenance | `artifact.py` on the built binary -> commit, SHA-256 of the file, 0.17.1, arm-linux-musleabi, generic+v7a, and a 32-bit ARM ELF; once promoted `barge` and `barge.json` are one release | static | yes: ci:test_provenance, ci:test_the_nas_build_is_32_bit_arm (after gate.sh built it), ci:test_killed_anywhere |
 | DL-05 | Immutable, ordered releases | older sequence, same sequence with another SHA, bad checksum, retry, rollback -> `current`, `previous`, high-water mark, config and key as specified | static | yes: ci:test_atomic_release_rejects_bad_upload_and_stale_run (Linux tools; skipped on the Mac) |
 | DL-06 | Immutable, ordered releases | `promote.sh` killed before each `mv`, `ln`, `sync`, on a first install and an upgrade -> binary, JSON and init script always from one complete release; a rerun finishes | static | yes: ci:test_killed_anywhere |
 | DL-07 | Immutable, ordered releases | promotions n and n + 1 at once, 50 times -> one at a time, `current` is n + 1 | static | yes: ci:test_two_at_once |
 | DL-08 | Resilient install | main moves on while the checks of the older commit run -> the older is never installed, the newer is | static | yes: ci:test_a_commit_main_left_is_not_installed (macOS) |
 | DL-09 | Resilient install | SSH refused, dropped at scp and at promotion -> fresh stage after 5, 10, 20, 40, 80 s, then failure; 10 s connect timeout; checksum or provenance error -> no retry | static | yes: ci:test_retries, ci:test_retries_ssh_255_and_logs_each_attempt, ci:test_scp_failure_retries_only_when_ssh_probe_exits_255, ci:test_promote_connection_drop_retries_from_mktemp, ci:test_exhausted_retries_logs_all_attempts_and_fails, ci:test_validation_failure_does_not_retry, ci:test_provenance_error_fails_before_ssh |
-| DL-10 | Resilient install | connection lost after publishing -> retry says `Already installed`, exit 0; sequence not above the NAS's (manual install, lost sequence file) -> not reported as deployed [?] | static | yes: ci:test_connection_lost_after_publishing, ci:test_a_sequence_behind_is_no_success |
+| DL-10 | Resilient install | connection lost after publishing -> retry says `Already installed`, exit 0; sequence not above the NAS's (manual install, lost sequence file) -> exit 3, the sequence not used up, not reported as deployed | static | yes: ci:test_connection_lost_after_publishing, ci:test_a_sequence_behind_is_no_success |
 | DL-12 | Install never restarts the service | promotion with stub rc-service, rc-update, kill, pkill and the old binary running -> no stub called, process alive on the old file | static | yes: ci:test_the_service_goes_on |
-| DL-13 | Merge gate | red branch by merge, fast-forward, reset, `update-ref`, `branch -f`, `commit --no-verify` or a push to a remote's main -> refused, main unmoved, failed step named; two green branches red together -> refused; a passed tree and a rollback -> no run | static | yes: ci:test_gate.py (macOS) |
-| DL-14 | What the gate checks | `gate.sh` with one tool missing or one step red at a time -> that step FAILED, the rest still run, exit 1 | static | yes: ci:test_every_check_gates_the_build |
+| DL-13 | Merge gate | red branch by merge, fast-forward, reset, `update-ref`, `branch -f`, `commit --no-verify` or a push to a remote's main -> refused, main unmoved, failed step named; two green branches red together -> refused; a passed tree and a rollback -> no run | static | yes: ci:GateTest (macOS) |
+| DL-14 | What the gate checks | `gate.sh` with one tool missing or one step red at a time -> that step FAILED, the rest still run, exit 1; a test run with no test, all skipped, a dead or hung process, a module that does not load, a guest that does not boot -> FAILED; the CI cache past 3 GB is emptied | static | yes: ci:test_every_check_gates_the_build, ci:test_a_missing_tool, ci:test_a_test_run_without_a_passed_test, ci:Runner, ci:test_the_cache_is_emptied |
 
 ## Hostile input and chaos
 
