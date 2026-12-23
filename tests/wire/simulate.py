@@ -32,7 +32,6 @@ AVOID = {
     'reboot-in-grace': 'grace runs on after a recorded client came back, rebooted and sent RECLAIM_COMPLETE',
     'unconfirmed-reboot': 'EXCHANGE_ID with a new verifier drops the state of the owner before any CREATE_SESSION confirms it',
     'tick': 'change is the ctime, which stands still for a clock tick on ext4 and btrfs: a second change within it does not show',
-    'symlink-setattr': 'SETATTR of a symlink: mode is IO on Linux; the macOS build changes the target instead, wherever it is',
     'deny-delegated': 'OPEN with deny READ beside another client\'s delegation is SHARE_DENIED and recalls nothing',
     'open-delegated': 'OPEN for writing beside another client\'s delegation is granted and recalls nothing',
     'deleg-seqid': 'any seqid is taken in a delegation stateid',
@@ -1088,7 +1087,7 @@ class Menu:
     def commit(self): return (n := self.file()) is not None and ('commit', self.who(), n) or None
     def setattr(self):
         i, n, spec = self.io(2)
-        if not spec or self.sim.nodes[n].kind == 'l' and 'symlink-setattr' in self.sim.avoid: return None
+        if not spec: return None
         size, mode, mtime = self.one([None, 0, 1, 4096, 5000, 30000]), self.one([None, None, 0o600, 0o644, 0o666]), self.one([None, None, 10**18 + 1, 1])
         if mode and self.sim.nodes[n].kind == 'd': mode |= 0o111
         return ('setattr', i, n, spec, size, mode, mtime) if (size, mode, mtime) != (None,) * 3 else None
