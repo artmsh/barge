@@ -225,8 +225,13 @@ pub fn singleWithAllow(exp: Export, writable: bool, allow: Allow) Exports {
     var e = exp;
     e.index = 0;
     table.slots[0] = 0;
+    // The descriptor supplies an absolute path even for a relative CLI argument.
+    const disk = table.intern(exp.prefix[0..exp.prefix_len]) catch unreachable;
+    table.tree_start = table.buf_len;
     table.entries[0] = .{
         .exp = e,
+        .disk_start = disk.start,
+        .disk_len = disk.len,
         .rule_start = 0,
         .rule_len = 1,
         .parent = .none,

@@ -96,3 +96,10 @@ An OPEN of an existing file with size 0 SHALL truncate it only when the OPEN suc
 - **GIVEN** client A has a file open with deny WRITE
 - **WHEN** client B opens it for writing with size 0
 - **THEN** B gets NFS4ERR_SHARE_DENIED and the file keeps its data
+
+### Requirement: Named-attribute writes are serialized
+Concurrent writes to the same named attribute SHALL serialize their read-modify-write sequence so bytes from neither write are lost.
+
+#### Scenario: Concurrent named-attribute writes
+- **WHEN** two clients write disjoint ranges of one named attribute concurrently
+- **THEN** both ranges are present in the final value

@@ -558,6 +558,19 @@ class FileHandles(Case):
                     else: self.assertEqual((fh[0], fh[1], fh[2:-8]), (kernel_handle(srv.export / path)[0], index, kernel_handle(srv.export / path)[1]))
             self.assertEqual(len({c.walk(p) for p in ('', 'b')}), 2)
 
+    def test_replaced_handle_is_stale(self):
+        with Server() as srv:
+            c = srv.client()
+            path = srv.export / 'f'
+            path.write_bytes(b'old')
+            for i in range(16):
+                old = c.walk('f')
+                replacement = srv.export / 'replacement'
+                replacement.write_bytes(bytes(i + 1))
+                with path.open('rb'):  # a local fd is not an NFS open
+                    replacement.replace(path)
+                    self.assertEqual(c.at(old, GETATTR('size')).status, Status.STALE)
+
     def test_follows_the_inode(self):
         """FH-02: an open file through renames above it, of a directory, and of another file over its name."""
         with Server(dirs=['a/b', 'c']) as srv:
@@ -700,6 +713,32 @@ class FileHandles(Case):
             self.assertEqual(c.at(a, CREATE('new')).status, Status.ROFS)
             self.assertEqual(os.listdir(srv.export / 'a'), [])
 
+    @unittest.skipUnless(sys.platform == 'darwin' and os.geteuid() != 0, 'macOS permission check')
+    def test_unreadable_directory(self):
+        with Server(dirs=['closed']) as srv:
+            c = srv.client()
+            fh = c.walk('closed')
+            path = srv.export / 'closed'
+            path.chmod(0)
+            try:
+                self.assertEqual(c.at(fh, READDIR()).status, Status.ACCESS)
+            finally:
+                path.chmod(0o700)
+
+    def test_export_mode_switch(self):
+        with Server(dirs=['sub']) as srv:
+            c = srv.client()
+            root = c.walk('')
+            srv.restart(exports='{export}/sub *(rw)\n')
+            c.reconnect().mount()
+            sub = c.walk('sub')
+            self.assertNotEqual(root[1], sub[1])
+            self.assertEqual(c.at(root).status, Status.STALE)
+            srv.restart(exports=None)
+            c.reconnect().mount()
+            self.assertEqual(c.walk(''), root)
+            self.assertEqual(c.at(sub).status, Status.STALE)
+
     def test_export_numbers(self):
         """FH-12: a path keeps its number, in handles and fsid, whatever the table's order; a line that goes takes its handles with it."""
         def row(*names): return ''.join(f'{{export}}/{n} *(rw)\n' for n in names)
@@ -741,6 +780,16 @@ class FileHandles(Case):
 @needs_vm
 class AccessControl(Case):
     """Squash is 501:1000 unless a test says otherwise; 1002 is another user, in group 1000 or in 1002."""
+    def test_unsquashed_root_without_search_bits(self):
+        with Server(dirs=['closed']) as srv:
+            c = srv.client()
+            d = srv.export / 'closed'
+            (d / 'f').touch()
+            fh = c.walk('closed')
+            d.chmod(0)
+            c.at(fh, REMOVE('f')).ok()
+            self.assertFalse((d / 'f').exists())
+
     def test_squash_ids(self):
         """ACC-01"""
         def make(c, path):
@@ -981,6 +1030,18 @@ class SpecialStateids(Case):
 
 
 class NamedAttributes(Case):
+    def test_disjoint_writes(self):
+        with Server(workers=4) as srv:
+            (srv.export / 'f').touch()
+            c = srv.client()
+            fh = attr(c, c.walk('f'), 'race', b'0000')
+            for i in range(32):
+                data = bytes([i + 1]) * 4
+                calls = [c.start([PUTFH(fh), WRITE(data[j:j+1], offset=j)], slot=j) for j in range(4)]
+                for call in calls: c.finish(call).ok()
+                self.assertEqual(c.at(fh, READ(ANON)).ok().value.data, data)
+
+
     @needs_vm
     def test_stored_as_xattrs(self):
         """NAM-01"""

@@ -207,7 +207,7 @@ pub const Reader = struct {
 pub const Writer = struct {
     interface: Io.Writer,
     fd: std.posix.fd_t,
-    /// Workers that hold a shared buffer until their reply has left.
+    /// Pending callbacks and workers holding a shared reply buffer.
     holding: std.atomic.Value(u32) = .init(0),
 
     fn init(fd: std.posix.fd_t, buffer: []u8) Writer {
@@ -240,7 +240,7 @@ pub const Writer = struct {
     }
 
     /// Nothing left for `patience`. A client may take its time over a reply
-    /// that only its own workers wait for, but not over a shared buffer.
+    /// that only its own workers wait for, but not over a shared buffer or callback.
     fn stalled(w: *Writer) error{Stalled}!void {
         if (w.holding.load(.monotonic) == 0) return;
         log("no byte of a reply left for {d} s -> closing the connection", .{patience});
@@ -325,6 +325,16 @@ pub const Connection = struct {
         const whole: usize = 4 + @as(usize, mark & 0x7fff_ffff);
         const last = mark & 0x8000_0000 != 0;
         _ = try in.peek(if (last and whole <= in.buffer.len) whole else @min(whole, 5));
+    }
+
+    /// Count a callback before acquiring the mutex so a stalled short
+    /// reply ahead of it is subject to the same deadline.
+    pub fn sendCallback(c: *Connection, record: []const u8) !void {
+        _ = c.writer.holding.fetchAdd(1, .monotonic);
+        defer _ = c.writer.holding.fetchSub(1, .monotonic);
+        c.write_mutex.lockUncancelable(c.io);
+        defer c.write_mutex.unlock(c.io);
+        try Rpc.writeRecord(&c.writer.interface, record);
     }
 
     /// One reply: the record mark counts the body and the trailer, the body
@@ -587,4 +597,20 @@ test "a connection leaves two shared buffers and an address one, and a buffer go
     pool.slots = slots[0..1]; // with BUFFERS 1 there is nothing to leave
     slots[0].holder = null;
     try std.testing.expect(pool.grant(a) != null);
+}
+
+test "a callback without a pool buffer times out on a stalled socket" {
+    const Socket = struct {
+        fn timeout(out: *Io.Writer, _: []const []const u8, _: usize) Io.Writer.Error!usize {
+            const w: *Writer = @alignCast(@fieldParentPtr("interface", out));
+            w.stalled() catch return error.WriteFailed;
+            unreachable; // a callback must never retry indefinitely
+        }
+    };
+    var c: Connection = .{ .io = std.testing.io, .server = undefined, .pool = undefined, .stream = undefined, .reader = undefined, .writer = undefined };
+    c.writer = .init(-1, &c.write_buf);
+    c.writer.interface.vtable = &.{ .drain = Socket.timeout };
+    try c.writer.stalled();
+    try std.testing.expectError(error.WriteFailed, c.sendCallback("recall"));
+    try c.writer.stalled();
 }

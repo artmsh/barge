@@ -607,7 +607,8 @@ pub fn sequenceOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, seq: *Sequenced, p
     // fit the session and the slot's cache; a long tag or a tiny session leaves no room.
     // Asked before the slot moves: the request has not run.
     const least = w.pos + result_bytes + compound.error_room;
-    if (least > granted.maxresponsesize or least - seq.body_at > protocol.reply_cache_bytes) {
+    const cache_limit = if (cachethis) granted.maxresponsesize_cached else protocol.reply_cache_bytes;
+    if (least > granted.maxresponsesize or least - seq.body_at > cache_limit) {
         const status: Status = if (least > granted.maxresponsesize) .rep_too_big else .rep_too_big_to_cache;
         log("  SEQUENCE slot {d}: a reply of {d} bytes at least does not fit -> {t}", .{ slotid, least, status });
         return result(w, .sequence, status);

@@ -174,7 +174,7 @@ pub fn readPlus(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh,
     var file = v.exp.?.openFile(s.io, fh) catch |err| return result(w, .read_plus, status(err));
     defer file.close(s.io);
     const st = try Export.statAt(file.handle, "");
-    const available = (if (seq.cachethis) @min(w.buf.len, seq.max_cached) else w.buf.len) -| w.pos;
+    const available = w.room().len;
     if (available < 32) return error.NoSpace;
     var data_end = st.size;
     if (asked > 0 and offset < st.size) {

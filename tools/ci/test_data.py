@@ -189,6 +189,18 @@ class MainMoves(Scratch):
         old, new, ran = self.move_during_a_run()
         self.assertEqual(ran, [old, new])
 
+    def test_main_is_pinned_only_during_publication(self):
+        old = self.git('rev-parse', 'main')
+        new = self.commit('new')
+        self.ran()
+        with self.assertRaises(subprocess.CalledProcessError) as caught:
+            with deploy._main_guard(self.repo / '.git', old): self.fail('published an old commit')
+        self.assertEqual(caught.exception.returncode, 4)
+        with deploy._main_guard(self.repo / '.git', new):
+            self.assertNotEqual(self.run_in('git', 'update-ref', 'refs/heads/main', old, cwd=self.repo).returncode, 0)
+        self.git('update-ref', 'refs/heads/main', old)
+        self.ran()
+
     def test_a_commit_main_left_is_not_installed(self):
         """DL-08: the install runs only while the commit is still main's head, and the hook does not call the other one deployed."""
         old, new, _ = self.move_during_a_run()
@@ -276,6 +288,32 @@ class Install(Scratch):
                 turns = [pid for pid, _ in itertools.groupby((root / 'order').read_text().split())]
                 self.assertEqual(len(turns), len(set(turns)), 'the two were at work at the same time')
 
+    def test_prune_preserves_running_and_rollback(self):
+        root = self.root('nas')
+        base = root / 'usr/local/lib/barge'
+        releases = base / 'releases'
+        self.assertEqual(self.promote(root, 1).returncode, 0)
+        running = (base / 'current').resolve()
+        (root / 'run/barge.pid').write_text('123')
+        proc = root / 'proc/123'
+        proc.mkdir(parents=True)
+        (proc / 'exe').symlink_to(running / 'barge')
+        (releases / 'other').mkdir()
+        for n in range(2, 6): self.assertEqual(self.promote(root, n).returncode, 0)
+        kept = {(base / name).resolve() for name in ('current', 'previous')}
+        self.assertEqual({p.name.split('-')[0] for p in kept}, {'4', '5'})
+        self.assertEqual(set(releases.resolve().iterdir()), kept | {running, (releases / 'other').resolve()})
+        (root / 'run/barge.pid').unlink()
+        self.assertEqual(self.promote(root, 5).returncode, 0)
+        self.assertTrue(running.exists())  # manually started
+        (root / 'run/barge.pid').write_text('123')
+        (proc / 'exe').unlink()
+        self.assertEqual(self.promote(root, 5).returncode, 0)
+        self.assertTrue(running.exists())  # process identity unknown
+        (proc / 'exe').symlink_to((base / 'current/barge').resolve())
+        self.assertEqual(self.promote(root, 5).returncode, 0)
+        self.assertEqual(set(releases.resolve().iterdir()), kept | {(releases / 'other').resolve()})
+
     def test_the_service_goes_on(self):
         """DL-12: an install touches no service, and the running barge keeps its old file."""
         root = self.root('nas')
@@ -347,7 +385,7 @@ esac
         """DL-10: install.sh whose sequence fell behind the NAS's (a manual install, a lost file) installs nothing, and says so."""
         root, repo, state = self.root('nas'), self.tmp / 'repo', self.tmp / 'state'
         self.nas(root)
-        self.tools(git='echo "$REV"')  # main is where the commit is
+        self.tools(git='case "$*" in *update-ref*) read -r a; read -r b; read -r c; echo "start: ok"; echo "prepare: ok"; read -r d; echo "abort: ok";; *) echo "$REV";; esac')  # main is where the commit is
         self.assertEqual(self.promote(root, 60).returncode, 0)
         shutil.copytree(REPO / 'nas/openrc', repo / 'nas/openrc')
         (repo / 'tools/ci').mkdir(parents=True)

@@ -9,7 +9,7 @@ the request must have an answer and a second client must be served; after each b
 changed, and at the end memory and descriptors must be back near where they were. --races adds requests that run at once,
 which no seed repeats. Exits 1 with one line for each distinct finding.
 """
-import argparse, contextlib, itertools, os, random, re, shutil, socket, struct, subprocess, sys, threading, time
+import argparse, contextlib, ctypes, itertools, os, random, re, shutil, socket, struct, sys, threading, time
 from pathlib import Path
 import nfs4
 from nfs4 import (ACCESS, ALLOCATE, ANON, ANSWERED, BIND_CONN_TO_SESSION, BYPASS, CLAIM_DELEGATE_CUR, CLAIM_DELEG_CUR_FH, CLAIM_NULL, CLONE, CLOSE,
@@ -208,8 +208,19 @@ class Fuzzer:
         """Resident KiB and descriptors of barge."""
         pid = self.srv.proc.pid
         if linux: return int(re.search(r'VmRSS:\s+(\d+)', Path(f'/proc/{pid}/status').read_text())[1]), len(os.listdir(f'/proc/{pid}/fd'))
-        def run(*a): return subprocess.run(a, capture_output=True, text=True).stdout
-        return int(run('ps', '-o', 'rss=', '-p', str(pid))), len(re.findall(r'^f\d', run('lsof', '-n', '-P', '-Ff', '-p', str(pid)), re.M))
+        # libproc reports the child's resident bytes and open descriptors
+        # directly. A failed query must never be counted as zero descriptors.
+        info = ctypes.CDLL('/usr/lib/libproc.dylib', use_errno=True).proc_pidinfo
+        def query(flavor, size):
+            buf = ctypes.create_string_buffer(size)
+            n = info(pid, flavor, 0, buf, size)
+            if n <= 0: raise OSError(ctypes.get_errno(), 'proc_pidinfo')
+            return buf.raw[:n]
+        # proc_taskinfo starts with uint64_t virtual_size, resident_size.
+        rss = struct.unpack_from('=Q', query(4, 96), 8)[0] // 1024  # PROC_PIDTASKINFO
+        size = 4096
+        while len(fds := query(1, size)) == size: size *= 2  # PROC_PIDLISTFDS
+        return rss, len(fds) // 8  # proc_fdinfo has two 32-bit fields
     def at_rest(self):
         """With every connection closed, barge is back near where it began."""
         self.witness.disconnect()

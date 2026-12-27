@@ -232,6 +232,52 @@ test "DEL-05: a NAS process that opens the file for writing inside the holder's 
     s.changeEnd(rename);
 }
 
+test "a same-tick NAS move recalls despite an unchanged snapshot" {
+    if (!Nfs4.delegations) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const s = fx.server;
+    const d = &s.delegs[try fx.delegate("f")].?;
+    const mine = try s.changeBegin(d.fh, 1, .meta);
+    s.fileMoved(d.watch);
+    try expectEqual(.held, d.state);
+    s.changeEnd(mine);
+    s.fileChanged(d.watch, "unchanged");
+    try expectEqual(.held, d.state);
+    s.fileMoved(d.watch);
+    try expect(d.state != .held);
+}
+
+test "CLAIM_PREVIOUS reclaims the open but no delegation during a change" {
+    if (!Nfs4.delegations) return error.SkipZigTest;
+    var fx: Fixture = undefined;
+    try fx.init();
+    defer fx.deinit();
+    const s = fx.server;
+    s.grace_end = s.now() + 60;
+    s.clients[0].?.reclaimed = false;
+    s.clients[0].?.recorded = true;
+    const fh = try fx.handle("f");
+    const change = try s.changeBegin(fh, 2, .meta);
+    defer s.changeEnd(change);
+    var a = try fx.c.begin(s, 2);
+    try a.word(@backingInt(Nfs4.Op.putfh));
+    try a.bytes(fh.wire());
+    try a.word(@backingInt(Nfs4.Op.open));
+    try a.word(0);
+    try a.word(1);
+    try a.word(0);
+    try a.hyper(1);
+    try a.bytes("reader");
+    try a.word(0);
+    try a.word(1); // CLAIM_PREVIOUS
+    try a.word(1); // read delegation
+    try expectEqual(0, (try fx.c.run(s, &fx.conn)).status);
+    try expect(s.opens[0] != null);
+    try expect(t.heldDeleg(s, fh) == null);
+}
+
 test "DEL-09: the sweep recalls when any one recorded field differs, and never inside the holder's change" {
     if (!Nfs4.delegations) return error.SkipZigTest;
     var fx: Fixture = undefined;
@@ -358,6 +404,14 @@ test "RR-12: the boot number is the clock's seconds, or one more than the last w
     defer tmp.cleanup();
     for ([_][2]u32{ .{ 100, 100 }, .{ 100, 101 }, .{ 101, 102 }, .{ 40, 103 }, .{ 104, 104 }, .{ 2_000_000_000, 2_000_000_000 }, .{ 5, 2_000_000_001 } }) |case|
         try expectEqual(case[1], try recovery.nextBoot(io, tmp.dir, case[0]));
+    try tmp.dir.writeFile(io, .{ .sub_path = "barge.boot", .data = "0000000200\ntrailing garbage" });
+    try expectEqual(201, try recovery.nextBoot(io, tmp.dir, 42));
+    var buf: [32]u8 = undefined;
+    try std.testing.expectEqualStrings("0000000201\n", try tmp.dir.readFile(io, "barge.boot", &buf));
+    try expectEqual(202, try recovery.nextBoot(io, tmp.dir, 42));
+    try expectEqual(std.math.maxInt(u32), try recovery.nextBoot(io, tmp.dir, std.math.maxInt(u32)));
+    try std.testing.expectError(error.BootNumberExhausted, recovery.nextBoot(io, tmp.dir, 1));
+    try std.testing.expectEqualStrings("4294967295\n", try tmp.dir.readFile(io, "barge.boot", &buf));
     // a power cut left it empty, or half written: as if there were none
     for ([_][]const u8{ "", "garbage", "99999999999\n" }) |text| {
         try tmp.dir.writeFile(io, .{ .sub_path = "barge.boot", .data = text });

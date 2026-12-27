@@ -285,6 +285,8 @@ pub fn open(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: *?Export.Fh, se
                 // a new or emptied attribute is a change to its file by this client (dk 1879)
                 const change = if (creating and s.hasDelegs()) s.changeBeginLocked(exp.baseOf(start), seq.clientid, .meta) catch return result(w, .open, .delay) else Server.Change{};
                 defer s.changeEndLocked(change);
+                const lock = named.lockAttrs(s, exp.baseOf(start));
+                defer lock.unlock(s.io);
                 const got = named.openChild(sv, start, name, creating, exclusive, false) catch |err| {
                     log("  OPEN named \"{s}\" in \"{s}\" -> {t}", .{ name, start.label(), err });
                     return result(w, .open, switch (err) {
@@ -482,6 +484,8 @@ fn empty(s: *Server, v: @import("../exports.zig").View, fh: Export.Fh, clientid:
     const change = try s.changeBeginLocked(base, clientid, if (fh.named() == .plain) .data else .meta);
     defer s.changeEndLocked(change);
     if (fh.named() != .plain) {
+        const lock = named.lockAttrs(s, base);
+        defer lock.unlock(s.io);
         var name: [Export.attr_name_max]u8 = undefined;
         return v.xattrSet(base, try v.exp.?.attrName(&fh, &name), "", .replace);
     }

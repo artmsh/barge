@@ -9,7 +9,6 @@ const protocol = @import("protocol.zig");
 const Server = @import("server.zig");
 const Op = protocol.Op;
 const Status = protocol.Status;
-const reply_cache_bytes = protocol.reply_cache_bytes;
 const Trailer = protocol.Trailer;
 const Sequenced = Server.Sequenced;
 const files = @import("files.zig");
@@ -62,8 +61,16 @@ pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !
         // The reply, RPC header included, stays within the session's
         // ca_maxresponsesize (§18.36.3); every operation but the last
         // leaves room behind it for the next one's error.
-        const limit = if (seq.slot != null) @min(whole.len, seq.max_response) else whole.len;
+        const response = if (seq.slot != null) @min(whole.len, seq.max_response) else whole.len;
+        // The replay slot stores the compound body, excluding the RPC header.
+        const limit = if (seq.cachethis) @min(response, seq.body_at + seq.max_cached) else response;
         w.buf = whole[0..@max(w.pos, if (seq.last_op) limit else limit -| error_room)];
+        const need = mutationRoom(op);
+        if (need > w.room().len) {
+            w.buf = whole;
+            status = try refuse(w, op, seq.minor, if (seq.cachethis) .rep_too_big_to_cache else .rep_too_big);
+            continue;
+        }
         status = (if (op == .sequence) s.sequenceOp(&r, w, &seq, done, nops) else s.operation(op, &r, w, &current, &saved, &seq)) catch |err| switch (err) {
             error.NoSpace => blk: {
                 // §2.10.6.4: the reply has outgrown ca_maxresponsesize at this operation
@@ -83,17 +90,30 @@ pub fn compound(s: *Server, call: Rpc.Call, w: *Xdr.Writer, conn: *Connection) !
             },
         };
         if (seq.replayed) return null;
-        if (seq.cachethis and w.pos - seq.body_at > reply_cache_bytes) {
-            // §2.10.6.4: a reply the client asked to have cached has to fit the cache.
-            w.pos = op_at;
-            status = try refuse(w, op, seq.minor, .rep_too_big_to_cache);
-            log("  {s} reply would not fit the {d}-byte cache -> {t}", .{ nameOf(op), reply_cache_bytes, status });
-        }
     }
     w.patch(status_at, @backingInt(status));
     w.patch(count_at, done);
     if (seq.slot) |slot| try s.remember(seq.sessionid, slot, &seq, w.written()[seq.body_at..]);
     return seq.trailer;
+}
+
+/// Upper bounds in bytes, including op and status. Reserve before changing
+/// state, since discovering NoSpace in the encoder is too late to retry.
+/// Session setup can also be seen following SEQUENCE.
+fn mutationRoom(op: Op) usize {
+    return switch (op) {
+        .exchange_id => 108,
+        .create_session => Server.create_reply_max,
+        .open => 112, // stateid, change_info, flags, bitmap and read delegation
+        .rename => 48,
+        .create => 44,
+        .copy => 40,
+        .link, .remove => 28,
+        .close, .open_downgrade, .lock, .locku, .write, .setattr => 24,
+        .commit => 16,
+        .allocate, .deallocate, .clone, .delegreturn, .free_stateid, .reclaim_complete, .destroy_session, .destroy_clientid => 8,
+        else => 0,
+    };
 }
 
 /// For the log: {t} panics on a number the protocol has no name for.
@@ -331,8 +351,9 @@ pub fn operation(s: *Server, op: Op, r: *Xdr.Reader, w: *Xdr.Writer, current: *?
                 break :blk s.holdsHandle(fh);
             };
             _ = exp.find(&fh, held) catch |err| {
-                log("  PUTFH {x} -> stale ({t})", .{ fh.wire()[0 .. fh.len - Export.Fh.tag_len], err });
-                return result(w, op, .stale);
+                const status: Status = if (err == error.Access) .access else .stale;
+                log("  PUTFH {x} -> {t} ({t})", .{ fh.wire()[0 .. fh.len - Export.Fh.tag_len], status, err });
+                return result(w, op, status);
             };
             log("  PUTFH \"{s}\"", .{fh.label()});
             current.* = fh;

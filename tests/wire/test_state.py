@@ -75,6 +75,19 @@ class ClientState(unittest.TestCase):
                 put(srv, 'f', data=b'new' * 4096)
                 self.assertEqual(c.resend().raw, r.raw)
 
+    def test_small_reply_cache(self):
+        with Server() as srv:
+            put(srv, 'f', data=bytes(1024))
+            c = srv.client(mount=False).mount(fore=Channel(cached=96))
+            fh = c.walk('f')
+            for target, op in ((c.root, OPEN('oversized', create=UNCHECKED)), (fh, READ(count=512))):
+                r = c.at(target, op, cachethis=True)
+                self.assertEqual(r.status, Status.REP_TOO_BIG_TO_CACHE)
+                self.assertEqual(c.resend().raw, r.raw)
+                self.assertFalse((srv.export / 'oversized').exists())
+            self.assertEqual(len(c.at(fh, READ(count=16), cachethis=True).ok().raw), 96)
+            self.assertEqual(len(c.at(fh, READ(count=512)).ok().value.data), 512)
+
     def test_retry_with_another_highest_slot(self):
         """CS-26: Linux builds the SEQUENCE of a resend anew, with the highest slot it uses by then; the rest is the retry's proof."""
         with Server() as srv:
@@ -331,7 +344,7 @@ class Restart(unittest.TestCase):
                 key = (srv.state / 'barge.key').read_bytes()
                 self.assertEqual((len(key), stat.S_IMODE((srv.state / 'barge.key').stat().st_mode)), (16, 0o600))
                 srv.client().open('f', deny=DENY_READ)
-                self.assertEqual({p.name for p in srv.state.iterdir()}, {'log', 'barge.key', 'barge.boot', 'barge.clients', 'barge.deny'})
+                self.assertEqual({p.name for p in srv.state.iterdir()}, {'log', 'barge.key', 'barge.numbers', 'barge.boot', 'barge.clients', 'barge.deny'})
                 self.assertEqual(os.listdir(srv.export), ['f'])
                 srv.restart()
                 self.assertEqual((srv.state / 'barge.key').read_bytes(), key)

@@ -55,7 +55,7 @@ Each delegated file SHALL be guarded so that any open for writing on the NAS (sh
 - **THEN** barge sends CB_RECALL to the holder before that process proceeds
 
 ### Requirement: Rename and unlink recall delegations
-A rename onto, a rename of, an unlink of, or an attribute change to a delegated file on the NAS SHALL trigger a recall as soon as the inode's change notification arrives. A periodic sweep SHALL catch lost notifications by checking the kernel lease and the inode, every `min(10, max(1, lease/3))` seconds. A notification or sweep SHALL NOT recall while the holder's own change runs, nor when it finds the inode as barge recorded it at the grant or after the holder's last change.
+A NAS rename of or onto a delegated file, unlink or attribute change SHALL trigger recall on notification. A sweep SHALL check the kernel lease and inode every `min(10, max(1, lease/3))` seconds for missed changes. Neither SHALL recall during the holder's own change. Only attribute notifications and sweeps SHALL ignore an unchanged inode snapshot taken at grant or after the holder's last change.
 
 #### Scenario: Write-then-rename
 - **WHEN** rsync on the NAS renames a new file over a delegated file
@@ -80,6 +80,10 @@ A rename onto, a rename of, an unlink of, or an attribute change to a delegated 
 - **GIVEN** the file's mode was changed on the NAS just before a client opened it and got a delegation
 - **WHEN** that change's notification arrives after the grant
 - **THEN** barge does not recall the delegation
+
+#### Scenario: Same-tick NAS rename
+- **WHEN** a move notification arrives outside the holder’s change and the inode snapshot is unchanged
+- **THEN** barge recalls the delegation
 
 ### Requirement: Watching costs scale with delegations, not directory size
 Change detection SHALL watch delegated inodes, not directories, so that activity in a large directory wakes barge only for delegated files.
@@ -220,7 +224,7 @@ A change through barge to a delegated file, by a client that does not hold the d
 - **THEN** A's new OPEN gets no delegation, and B's retried REMOVE succeeds
 
 ### Requirement: Only real changes recall
-COMMIT SHALL recall no delegation: it changes no data. A REMOVE, RENAME or LINK that the directory's mode bits refuse the client SHALL get NFS4ERR_ACCESS, and one whose directory handle is no directory NFS4ERR_NOTDIR, before any recall; so SHALL a RENAME of a name that does not exist get NFS4ERR_NOENT. The sticky bit and ACLs are left to the kernel, after the recall. The NFS4ERR_ACCESS answer applies to both builds; delegations exist in Linux builds only.
+COMMIT SHALL recall nothing. Before recall, REMOVE, RENAME and LINK SHALL return NOTDIR for a non-directory or ACCESS if mode bits deny the squashed client. RENAME of a missing name SHALL return NOENT before recall. The kernel decides unsquashed access, sticky-bit and ACL checks. These access checks apply on both builds. Only Linux grants delegations.
 
 #### Scenario: Another client's COMMIT
 - **WHEN** client B sends COMMIT for a file client A holds a delegation on
@@ -235,6 +239,10 @@ COMMIT SHALL recall no delegation: it changes no data. A REMOVE, RENAME or LINK 
 - **GIVEN** client A holds a delegation on `f`
 - **WHEN** client B renames `missing` to `f`
 - **THEN** B gets NFS4ERR_NOENT and A's delegation stays held
+
+#### Scenario: Unsquashed root
+- **WHEN** the kernel allows root to remove a name in a directory without search bits
+- **THEN** the unsquashed operation can succeed
 
 ### Requirement: The holder writes back during its recall
 While a delegation is being recalled, its holder's WRITE and other changes to the file SHALL go ahead rather than get NFS4ERR_DELAY, so that the holder can flush its cached data and return the delegation. From the holder's first such write to the return, a process on the NAS that opens the file for writing SHALL no longer be held up. Linux builds only.

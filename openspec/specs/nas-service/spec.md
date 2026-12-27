@@ -57,6 +57,12 @@ barge SHALL set TCP keepalive on every connection, with the first probe after 5 
 - **WHEN** a client with an idle connection loses power
 - **THEN** barge closes the connection within 10 minutes
 
+A pending callback SHALL count as held output for the stalled writer deadline.
+
+#### Scenario: Callback client stops reading
+- **WHEN** the socket makes no progress for the reply timeout with a callback waiting
+- **THEN** barge closes the connection
+
 ### Requirement: Out of descriptors
 When a new connection cannot be accepted because descriptors or memory have run out, or because the client is gone again, barge SHALL go on serving the connections it has, SHALL accept new ones once that is possible, and SHALL log the error at most once every 10 s.
 

@@ -21,7 +21,7 @@ CI SHALL cross-build for `arm-linux-musleabi`, CPU `generic+v7a`, with Zig 0.17.
 - **THEN** it names the commit and SHA-256 of the running binary's release
 
 ### Requirement: Immutable, ordered releases
-Each install SHALL go into its own immutable release directory and SHALL be published by atomically replacing the `current` symlink, keeping `previous`. Installs SHALL hold a lock and SHALL carry a sequence number, and an install whose sequence is not above the recorded high-water mark SHALL be rejected. Existing configuration and state SHALL be left untouched.
+Each install SHALL hold the deploy lock, reject sequences at or below the high-water mark, and publish an immutable release by atomically replacing `current`, keeping `previous`. After publication under the lock it SHALL prune obsolete releases while retaining both targets and the running release. It SHALL preserve configuration and state.
 
 #### Scenario: Stale run
 - **WHEN** a CI run for an older commit reaches the install step after a newer one has installed
@@ -30,6 +30,10 @@ Each install SHALL go into its own immutable release directory and SHALL be publ
 #### Scenario: Interrupted upload
 - **WHEN** an upload fails partway
 - **THEN** `current` still points to the last complete release
+
+#### Scenario: Service still on an older release
+- **WHEN** several installs complete without activation
+- **THEN** the running binary and the rollback target remain available and obsolete releases are removed
 
 ### Requirement: Resilient install
 The install SHALL run only after a move of the local `main` whose checks passed, and only while that commit is still main's head. Each attempt SHALL probe the NAS over SSH with a 10 s connect timeout. SSH connection failures SHALL be retried from a fresh stage, with 5, 10, 20, 40 and 80 s backoff. The install SHALL exit successfully with `Already installed` when that sequence and SHA are already live. Validation errors SHALL fail at once.

@@ -1,5 +1,5 @@
 #!/bin/sh
-# local-ci-hook template v1
+# local-ci-hook template v2
 # CI of $BRANCH on this machine, in place of a forge runner: CMD, then DEPLOY when CMD passed, on the
 # newest commit of $BRANCH, in a clone of its own ($state/src, fetched from the local repository, with
 # history, sharing its objects), never in a working tree. Config: hooks/ci.conf. Started by hooks/reference-transaction.
@@ -11,7 +11,7 @@
 # passes). A failure also shows a macOS notification. With STATUS_CONTEXT, the result is posted to
 # the forge as a commit status of repository SLUG (through `tea api`) once the commit is there, so a
 # forge job (a deploy on another runner) can wait for it.
-# Lock and queue as in the release-install-hook skill (template v3): lock/pid names the holder (pid and
+# Lock and queue as in the release-install-hook skill (template v5): lock/pid names the holder (pid and
 # start time), a gone holder's lock is taken over, and a run that finds a live holder leaves
 # $state/again, so the holder runs one more pass and the newest commit gets its run.
 set -eu
@@ -89,8 +89,9 @@ if [ "${1:-}" = --pass ]; then
   done
 fi
 
-# --- lock (release-install-hook template v3) ---
-started() { ps -o lstart= -p "$1" 2>/dev/null | sed 's/  */ /g;s/^ //;s/ $//'; }
+# --- lock (release-install-hook template v5) ---
+# One time zone and locale: a caller with another would read another start time and call a live holder gone.
+started() { TZ=UTC LC_ALL=C ps -o lstart= -p "$1" 2>/dev/null | sed 's/  */ /g;s/^ //;s/ $//'; }
 me="$$ $(started $$)"
 holder() { cat "$lock/pid" 2>/dev/null || true; }
 alive() {

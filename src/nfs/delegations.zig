@@ -309,10 +309,19 @@ pub fn leaseBroken(s: *Server, fd: i32) void {
 /// event queued before the grant also finds (dk 1931). Called under the
 /// lock.
 pub fn fileChanged(s: *Server, wd: i32, what: []const u8) void {
+    notifyChanged(s, wd, what, false);
+}
+
+/// A rename may leave the entire snapshot unchanged in one ctime tick.
+pub fn fileMoved(s: *Server, wd: i32) void {
+    notifyChanged(s, wd, "was renamed", true);
+}
+
+fn notifyChanged(s: *Server, wd: i32, what: []const u8, moved: bool) void {
     for (&s.delegs, 0..) |*entry, i| {
         const d = &(entry.* orelse continue);
         if (d.watch != wd or d.state != .held) continue;
-        if (counted(d)) {
+        if (d.own > 0 or (!moved and counted(d))) {
             log("\"{s}\" {s} by the holder of delegation {d}; kept", .{ d.fh.label(), what, i });
             continue;
         }
@@ -326,9 +335,8 @@ pub fn fileChanged(s: *Server, wd: i32, what: []const u8) void {
 }
 
 /// Whether a change seen on delegation `d`'s file is one barge already
-/// counted: the holder's own in flight, or none since `d.seen`.
+/// counted in the inode snapshot.
 fn counted(d: *const Deleg) bool {
-    if (d.own > 0) return true;
     const file = d.file orelse return false;
     const now = seenOf(file) orelse return false;
     return now.eql(d.seen);
@@ -568,10 +576,7 @@ pub fn sendCalls(s: *Server, conn: *Connection) void {
         conn.calls.reset(); // before the look, so that a call left after it sets it again
         if (conn.closing.load(.acquire)) return;
         while (takeCall(s, conn, &buf)) |record| {
-            conn.write_mutex.lockUncancelable(s.io);
-            const sent = Rpc.writeRecord(&conn.writer.interface, record);
-            conn.write_mutex.unlock(s.io);
-            sent catch |err| {
+            conn.sendCallback(record) catch |err| {
                 callFailed(s, conn, std.mem.readInt(u32, record[0..4], .big), err);
                 return conn.fail(err);
             };

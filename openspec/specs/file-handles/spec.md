@@ -39,7 +39,7 @@ A handle whose tag does not verify, whose export byte was altered, or whose expo
 - **THEN** barge answers NFS4ERR_STALE
 
 ### Requirement: Handles survive restarts
-Handles SHALL stay valid across server restarts as long as the server's state directory is kept (`barge.key` and `barge.numbers`) and their export's path is in the exports table, whatever the table's order. With an exports table, barge SHALL keep the number of each export path in `barge.numbers`, first written in the table's order, SHALL give a new path a number no path had before, and SHALL refuse to start when it cannot read the file or has used all 255 numbers.
+Handles SHALL stay valid across server restarts as long as the server's state directory is kept (`barge.key` and `barge.numbers`) and their export's path is in the exports table, whatever the table's order. In both single-tree and table mode, barge SHALL keep the number of each export path in `barge.numbers`, first written in the table's order, SHALL give a new path a number no path had before, and SHALL refuse to start when it cannot read the file or has used all 255 numbers.
 
 #### Scenario: New binary
 - **WHEN** barge restarts with the same `barge.key`
@@ -58,6 +58,10 @@ Handles SHALL stay valid across server restarts as long as the server's state di
 - **WHEN** barge restarts without an export's line and with a new path in the table
 - **THEN** the removed export's handles are answered NFS4ERR_STALE, and accepted again once the line is back
 
+#### Scenario: Switch export modes
+- **WHEN** a single-tree export is replaced by a table containing only a different path
+- **THEN** its old handles are stale and become valid again when the original export returns
+
 ### Requirement: Handles stay inside their export
 An object on a filesystem or bind mount below an export that is not itself an export SHALL get no handle, and a handle SHALL NOT resolve to a directory outside its export: such a handle SHALL be answered NFS4ERR_STALE.
 
@@ -69,3 +73,14 @@ An object on a filesystem or bind mount below an export that is not itself an ex
 #### Scenario: Export directory renamed
 - **WHEN** the export's own directory is renamed on the NAS while a Linux build of barge serves it
 - **THEN** handles of the directories in it are still accepted
+
+### Requirement: Handle resolution errors
+barge SHALL distinguish permission failures from a missing inode and SHALL validate the inode opened by path on macOS against the handle.
+
+#### Scenario: Unreadable directory
+- **WHEN** macOS denies access to the directory named by PUTFH
+- **THEN** barge answers ACCESS
+
+#### Scenario: Replaced inode
+- **WHEN** a replacement rename makes an unheld handle resolve to a different inode
+- **THEN** a metadata read answers STALE

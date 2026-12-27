@@ -88,7 +88,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
         .delegations_enabled = delegations_enabled,
     };
     defer server.exports.deinit(io);
-    if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC));
+    if (Nfs4.delegations) server.notify = @intCast(std.os.linux.inotify_init1(std.os.linux.IN.CLOEXEC | std.os.linux.IN.NONBLOCK));
     if (Nfs4.delegations) server.wake = @intCast(std.os.linux.eventfd(0, std.os.linux.EFD.CLOEXEC | std.os.linux.EFD.NONBLOCK));
     const pool = try Pool.init(server, if (buffers == 0) Pool.default(workers) else buffers);
     const recorded = try denyRecorded(io);
@@ -168,7 +168,9 @@ fn loadExports(
     exp.squash = squash;
     @memcpy(exp.groups[0..groups.len], groups);
     exp.groups_len = @intCast(groups.len);
-    return .{ .table = Exports.singleWithAllow(exp, writable, allow) };
+    var table = Exports.singleWithAllow(exp, writable, allow);
+    try table.keepNumbers(io, .cwd());
+    return .{ .table = table };
 }
 
 fn logExports(

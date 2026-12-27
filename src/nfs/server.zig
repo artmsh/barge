@@ -50,6 +50,9 @@ notify: i32 = -1,
 /// that it works out again when to wake (recallsDue).
 wake: i32 = -1,
 mutex: Io.Mutex = .init,
+/// Whole-value xattr replacements must not interleave. Never acquire
+/// the server mutex while holding one of these locks.
+attr_locks: [64]Io.Mutex = @splat(.init),
 /// The grace period (§8.4.2.1): until this second on the monotonic
 /// clock, clients may reclaim what the last instance gave them.
 grace_end: i64 = 0,
@@ -457,6 +460,7 @@ pub const dropDelegs = delegations_ops.dropDelegs;
 pub const delegreturn = delegations_ops.delegreturn;
 pub const millis = delegations_ops.millis;
 pub const leaseBroken = delegations_ops.leaseBroken;
+pub const fileMoved = delegations_ops.fileMoved;
 pub const fileChanged = delegations_ops.fileChanged;
 pub const callRecall = delegations_ops.callRecall;
 pub const sendCalls = delegations_ops.sendCalls;

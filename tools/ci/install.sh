@@ -9,7 +9,8 @@ cd "$(dirname "$0")/../.."
 rev=${REV:-$(git rev-parse HEAD)}
 state=${LOCAL_CI_STATE:-$HOME/.local/state/barge-ci}
 # hooks/ci-main runs this in a clone; GIT_REPO is the repository whose main moved
-head=$(git --git-dir="${GIT_REPO:-$(git rev-parse --path-format=absolute --git-common-dir)}" rev-parse --verify refs/heads/main)
+repo=${GIT_REPO:-$(git rev-parse --path-format=absolute --git-common-dir)}
+head=$(git --git-dir="$repo" rev-parse --verify refs/heads/main)
 if [ "$rev" != "$head" ]; then
   echo "install.sh: $rev not installed: main is at $head by now"
   exit 3
@@ -18,7 +19,11 @@ mkdir -p "$state"
 seq=$(( $(cat "$state/sequence" 2>/dev/null || echo 38) + 1 ))
 rc=0
 secretspec run --profile default --reason "Install tested barge main artifact" --provider env -- \
-  python3 tools/ci/deploy.py --sha "$rev" --sequence "$seq" || rc=$?
+  python3 tools/ci/deploy.py --sha "$rev" --sequence "$seq" --main-repo "$repo" || rc=$?
+if [ "$rc" = 4 ]; then
+  echo "install.sh: $rev not installed: main moved during staging"
+  exit 3
+fi
 [ $rc != 3 ] || echo "install.sh: $rev not installed: write the NAS's sequence to $state/sequence, then run this again"
 [ $rc = 0 ] || exit $rc
 echo "$seq" >"$state/sequence"

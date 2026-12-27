@@ -178,9 +178,12 @@ pub fn nextBoot(io: Io, dir: Io.Dir, clock: u32) !u32 {
     defer file.close(io);
     var buf: [16]u8 = undefined;
     const n = try file.readPositionalAll(io, &buf, 0);
-    const last = std.fmt.parseInt(u32, std.mem.trimEnd(u8, buf[0..n], "\n"), 10) catch 0;
-    const boot = if (clock > last) clock else last +% 1;
-    try file.writePositionalAll(io, try std.fmt.bufPrint(&buf, "{d:0>10}\n", .{boot}), 0);
+    const last = std.fmt.parseInt(u32, std.mem.sliceTo(buf[0..n], '\n'), 10) catch 0;
+    if (last == std.math.maxInt(u32)) return error.BootNumberExhausted;
+    const boot = @max(clock, last + 1);
+    const line = try std.fmt.bufPrint(&buf, "{d:0>10}\n", .{boot});
+    try file.writePositionalAll(io, line, 0);
+    if (n > line.len) try file.setLength(io, line.len);
     try file.sync(io);
     try syncDir(io, dir, ".");
     return boot;

@@ -394,6 +394,12 @@ class ReadPath(Wire):
                 with self.row(srv, c, op=Op(int.from_bytes(op[:4])).name):
                     r = c.call([PUTFH(d), SAVEFH(), *fill(200), RESTOREFH(), op] if op[:4] == u32(Op.READDIR) else [*fill(200), op, SAVEFH()])
                     self.assertEqual((r[-1].op, {x.status for x in r[:-1]}, r.status), (int.from_bytes(op[:4]), {Status.OK}, Status.REP_TOO_BIG))
+            create = [PUTROOTFH(), OPEN('too-big', create=GUARDED)]
+            for cached, size, status in ((False, limit, Status.REP_TOO_BIG), (True, 4096 + 24, Status.REP_TOO_BIG_TO_CACHE)):
+                r = c.call([PUTFH(fh), READ(ANON, 0, size // 2), READ(ANON, 0, size - fixed - size // 2 - 40), *create], cachethis=cached)
+                self.assertEqual((r[-1].op, r.status), (Op.OPEN, status))
+                self.assertFalse((srv.export / 'too-big').exists())
+                if cached: self.assertEqual(c.resend().raw, r.raw)
             for left in range(56, -21, -4):
                 with self.row(srv, c, left=left): self.assertIn(c.call([*fill(left), GETFH(), SAVEFH()]).status, (Status.OK, Status.REP_TOO_BIG))
             r = c.at(fh, READ(ANON, 0, 8000), GETFH(), cachethis=True)

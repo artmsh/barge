@@ -60,25 +60,40 @@ pub fn recaller(server: *Nfs4.Server, signals: i32) void {
             }
         }
         if (fds[1].revents != 0) {
-            var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
-            const n = linux.read(server.notify, &buf, buf.len);
-            if (linux.errno(n) != .SUCCESS) continue;
             server.hold();
-            defer server.release();
-            var at: usize = 0;
-            while (at < n) {
-                const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buf[at]));
-                at += @sizeOf(linux.inotify_event) + ev.len;
-                if (ev.mask & linux.IN.Q_OVERFLOW != 0) {
-                    log("inotify: the event queue overflowed; checking every delegation", .{});
-                    server.sweepDelegs();
-                } else if (ev.mask & linux.IN.MOVE_SELF != 0) {
-                    server.fileChanged(ev.wd, "was renamed");
-                } else if (ev.mask & linux.IN.ATTRIB != 0) {
-                    server.fileChanged(ev.wd, "had its links, mode or times changed");
-                }
-                // IN_IGNORED: a watch freeDeleg removed; nothing to do
-            }
+            drainNotifications(server);
+            server.release();
         }
+    }
+}
+
+/// Read and dispatch under the same lock so a holder's RENAME can drain
+/// its own MOVE_SELF before ending the change. The fd is nonblocking.
+/// Limit the work per turn even if other files keep changing.
+pub fn drainNotifications(server: *Nfs4.Server) void {
+    const linux = std.os.linux;
+    for (0..64) |_| {
+        var buf: [4096]u8 align(@alignOf(linux.inotify_event)) = undefined;
+        const n = linux.read(server.notify, &buf, buf.len);
+        switch (linux.errno(n)) {
+            .SUCCESS => {},
+            .INTR => continue,
+            else => return,
+        }
+        var at: usize = 0;
+        while (at < n) {
+            const ev: *const linux.inotify_event = @ptrCast(@alignCast(&buf[at]));
+            at += @sizeOf(linux.inotify_event) + ev.len;
+            if (ev.mask & linux.IN.Q_OVERFLOW != 0) {
+                log("inotify: the event queue overflowed; checking every delegation", .{});
+                server.sweepDelegs();
+            } else if (ev.mask & linux.IN.MOVE_SELF != 0) {
+                server.fileMoved(ev.wd);
+            } else if (ev.mask & linux.IN.ATTRIB != 0) {
+                server.fileChanged(ev.wd, "had its links, mode or times changed");
+            }
+            // IN_IGNORED: a watch freeDeleg removed; nothing to do
+        }
+        if (n < buf.len) return;
     }
 }

@@ -17,7 +17,7 @@ const worker_stack = @import("transport.zig").worker_stack;
 
 /// A server with one client that has one session, as CREATE_SESSION leaves it.
 pub fn testSession(server: *Nfs4.Server, sid: [16]u8, maxops: u32) void {
-    const granted: Nfs4.ChannelAttrs = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 0, .maxoperations = maxops, .maxrequests = 64, .rdma_ird = null };
+    const granted: Nfs4.ChannelAttrs = .{ .headerpadsize = 0, .maxrequestsize = 4096, .maxresponsesize = 4096, .maxresponsesize_cached = 4096, .maxoperations = maxops, .maxrequests = 64, .rdma_ird = null };
     server.clients[0] = .{ .verifier = @splat(0), .owner = undefined, .owner_len = 0, .clientid = 1, .create_seq = 2, .renewed = server.now(), .reclaimed = true, .session = .{ .id = sid, .clientid = 1, .granted = granted, .csr_flags = 0, .back_attrs = granted } };
 }
 
@@ -3768,7 +3768,7 @@ test "the holder's own WRITE, SETATTR and RENAME keep its delegation; a writer l
     try a.bytes("h");
     try a.bytes("h2");
     try std.testing.expectEqual(0, (try c.run(server, &conn)).status);
-    server.fileChanged(server.delegs[i].?.watch, "was renamed");
+    // The rename consumed its own MOVE_SELF before returning.
     try std.testing.expectEqual(.held, server.delegs[i].?.state);
 
     // a named attribute made and written by the holder (xattr -w on a namedattr mount) moves the file's ctime

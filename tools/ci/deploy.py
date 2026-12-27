@@ -6,6 +6,7 @@ The deployment runner supplies NAS access via its existing SSH config/agent.
 SecretSpec optionally supplies BARGE_SSH_IDENTITY as a key-file path.
 """
 import argparse
+import contextlib
 import hashlib
 import json
 import os
@@ -91,7 +92,30 @@ def _run_ssh_step(cmd, step, input_text=None):
     return res
 
 
-def _run_attempt(host, binary, sha, sequence, meta, ssh, scp, promote_script):
+@contextlib.contextmanager
+def _main_guard(repo, sha):
+    """Hold a verify-only Git transaction from the last head check through publication."""
+    if repo is None:
+        yield
+        return
+    git = ['git', f'--git-dir={repo}']
+    with subprocess.Popen(git + ['update-ref', '--stdin'], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as tx:
+        tx.stdin.write(f'start\nverify refs/heads/main {sha}\nprepare\n')
+        tx.stdin.flush()
+        if tx.stdout.readline().strip() != 'start: ok' or tx.stdout.readline().strip() != 'prepare: ok':
+            head = subprocess.check_output(git + ['rev-parse', '--verify', 'refs/heads/main'], text=True).strip()
+            if head != sha:
+                raise subprocess.CalledProcessError(4, git)
+            raise RuntimeError('cannot lock main for installation')
+        try:
+            yield
+        finally:
+            tx.stdin.write('abort\n')
+            tx.stdin.flush()
+            tx.stdout.readline()
+
+
+def _run_attempt(host, binary, sha, sequence, meta, ssh, scp, promote_script, main_repo):
     _run_ssh_step(ssh + [host, 'true'], 'ssh probe')
     # mktemp and the remote flock cover separate workflow processes and interrupted uploads.
     staging = _run_ssh_step(ssh + [host, 'mktemp -d /usr/local/bin/.barge-stage.XXXXXX'], 'mktemp').stdout.strip()
@@ -109,17 +133,18 @@ def _run_attempt(host, binary, sha, sequence, meta, ssh, scp, promote_script):
                     raise _ConnectionFailure(f'scp {name}', probe, cause=res)
                 _emit_output(res)
                 raise subprocess.CalledProcessError(res.returncode, res.args, output=res.stdout, stderr=res.stderr)
-        promote = _run_ssh_step(
-            ssh + [host, 'sh', '-s', '--', staging, str(sequence), sha, meta['sha256']],
-            'promote.sh',
-            input_text=promote_script,
-        )
+        with _main_guard(main_repo, sha):
+            promote = _run_ssh_step(
+                ssh + [host, 'sh', '-s', '--', staging, str(sequence), sha, meta['sha256']],
+                'promote.sh',
+                input_text=promote_script,
+            )
         _emit_output(promote)
     finally:
         subprocess.run(ssh + [host, 'rm -rf -- ' + shlex.quote(staging)], capture_output=True, text=True, check=False)
 
 
-def deploy(host, binary, sha, sequence, identity=None, backoffs=BACKOFFS, sleep=None):
+def deploy(host, binary, sha, sequence, identity=None, backoffs=BACKOFFS, sleep=None, main_repo=None):
     """Verify artifact provenance and install onto the NAS, retrying transient SSH drops."""
     if sequence < 1:
         raise ValueError('positive monotonic sequence required')
@@ -132,7 +157,7 @@ def deploy(host, binary, sha, sequence, identity=None, backoffs=BACKOFFS, sleep=
     for attempt in range(1, max_attempts + 1):
         print(f'deploy attempt {attempt}/{max_attempts}: connecting to {host}', file=sys.stderr, flush=True)
         try:
-            _run_attempt(host, binary, sha, sequence, meta, ssh, scp, promote_script)
+            _run_attempt(host, binary, sha, sequence, meta, ssh, scp, promote_script, main_repo)
             if attempt > 1:
                 print(f'deploy attempt {attempt}/{max_attempts}: succeeded', file=sys.stderr, flush=True)
             return
@@ -152,15 +177,16 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument('--host', default='nas-root')
     ap.add_argument('--binary', type=pathlib.Path, default=pathlib.Path('nas/bin/barge'))
+    ap.add_argument('--main-repo')
     ap.add_argument('--sha', required=True)
     ap.add_argument('--sequence', type=int, required=True)
     args = ap.parse_args()
     if args.sequence < 1: ap.error('positive monotonic sequence required')
     try:
         deploy(args.host, args.binary, args.sha, args.sequence,
-               identity=os.environ.get('BARGE_SSH_IDENTITY'))
+               identity=os.environ.get('BARGE_SSH_IDENTITY'), main_repo=args.main_repo)
     except subprocess.CalledProcessError as err:
-        if err.returncode == SUPERSEDED: sys.exit(SUPERSEDED)
+        if err.returncode in (SUPERSEDED, 4): sys.exit(err.returncode)
         raise
 
 

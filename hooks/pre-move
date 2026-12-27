@@ -1,0 +1,19 @@
+#!/bin/sh
+# Only main is gated. An ancestor already passed, so rollback stays possible.
+here=$(cd "$(dirname "$0")" && pwd)
+. "$here/ci.conf"
+BRANCH=${BRANCH:-main}
+while read -r _ new ref; do
+  [ "$ref" = "refs/heads/$BRANCH" ] || continue
+  case $new in
+    ref:*) echo "gate: $BRANCH may not become a symbolic ref" >&2; exit 1 ;;
+    *[!0]*) ;;
+    *) continue ;;   # deleted; made again, it is checked again
+  esac
+  cur=$(git rev-parse -q --verify "refs/heads/$BRANCH" || true)
+  if [ -n "$cur" ] && git merge-base --is-ancestor "$new" "$cur"; then continue; fi
+  "$here/gate" "$new" >&2 && continue
+  echo "gate: $BRANCH stays at ${cur:-nothing}. After a merge, 'git merge --abort' (or, when it was a" >&2
+  echo "gate: fast-forward, 'git reset --merge') puts the working tree back." >&2
+  exit 1
+done

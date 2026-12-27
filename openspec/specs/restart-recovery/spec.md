@@ -109,7 +109,7 @@ SEQUENCE SHALL carry `SEQ4_STATUS_RESTART_RECLAIM_NEEDED` to a recorded client, 
 - **THEN** its SEQUENCE replies carry RESTART_RECLAIM_NEEDED until its RECLAIM_COMPLETE
 
 ### Requirement: Every start has a larger number
-Client ids, stateids and the write verifier SHALL carry a number for the start of barge that made them, larger than that of any earlier start on the same state directory: the clock's seconds, or one more than the last number when the clock is not past it. barge SHALL keep the number in `barge.boot` in its working directory and SHALL have it on disk before it answers the first client. If it cannot be written, barge SHALL NOT start. A missing or unreadable number SHALL count as none.
+Client ids, stateids and the write verifier SHALL carry the larger of clock seconds and one more than the previous boot number. A missing or unreadable number counts as none. Before serving clients barge SHALL persist the decimal line in `barge.boot` in its working directory, truncating any stale tail. It SHALL fail startup if persistence fails or the 32-bit counter is exhausted.
 
 #### Scenario: Restart within the same second
 - **WHEN** barge is killed and started again within one second
@@ -123,3 +123,11 @@ Client ids, stateids and the write verifier SHALL carry a number for the start o
 - **GIVEN** a state directory with `barge.key` and `barge.clients/` but no `barge.boot`
 - **WHEN** barge starts
 - **THEN** it creates `barge.boot`, and recorded clients reclaim as before
+
+#### Scenario: A stale tail
+- **WHEN** the persisted line is followed by junk
+- **THEN** the new line replaces all contents and the next restart advances again
+
+#### Scenario: Number exhausted
+- **WHEN** the last boot number was 4294967295
+- **THEN** startup fails without changing the file

@@ -415,8 +415,12 @@ pub fn resolve(e: *const Export, fh_in: *const Fh, how: How) !i32 {
     }
     if (fh.len != 2 + 8 + Fh.tag_len or fh.buf[0] != 0) return error.Stale;
     var path: [1024]u8 = undefined;
-    const n = fsgetpath(&path, path.len, &e.fsid, std.mem.readInt(u64, fh.buf[2..10], .little));
-    if (n <= 0) return error.Stale;
+    const ino = std.mem.readInt(u64, fh.buf[2..10], .little);
+    const n = fsgetpath(&path, path.len, &e.fsid, ino);
+    if (n <= 0) return switch (std.posix.errno(n)) {
+        .ACCES, .PERM => error.Access,
+        else => error.Stale,
+    };
     if (e.below(std.mem.sliceTo(&path, 0)) == null) return error.Stale;
     const flags: std.c.O = switch (how) {
         .look => .{ .SYMLINK = true, .NONBLOCK = true, .CLOEXEC = true },
@@ -425,7 +429,15 @@ pub fn resolve(e: *const Export, fh_in: *const Fh, how: How) !i32 {
         .list => .{ .DIRECTORY = true, .CLOEXEC = true },
     };
     const fd = std.c.open(@ptrCast(&path), flags);
-    if (fd < 0) try check(std.posix.errno(fd));
+    if (fd < 0) {
+        const err = std.posix.errno(fd);
+        if (err == .NOENT) return error.Stale;
+        try check(err);
+    }
+    errdefer close(fd);
+    // A rename can replace the path between fsgetpath and open.
+    const st = try statAt(fd, "");
+    if (st.ino != ino or st.dev != e.root_dev) return error.Stale;
     return fd;
 }
 

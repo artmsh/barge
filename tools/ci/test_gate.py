@@ -1,4 +1,5 @@
 """The merge gate (hooks/): main takes no commit whose checks fail, by whatever command it moves; and what did not run is no pass."""
+import fcntl
 import os
 import re
 import shutil
@@ -204,10 +205,18 @@ class Runner(unittest.TestCase):
 
     def test_a_test_that_hangs(self):
         """It ends when the time is up, and what it started with it."""
-        code, out = self.run_tests(f"def test_a(self): open('{self.tmp}/pid', 'w').write(str(subprocess.Popen(['sleep', '60']).pid)); time.sleep(60)", "--timeout", "3")
+        # The sleeper inherits a locked descriptor. It releases the lock
+        # on exit, even if the dead child has yet to be reaped.
+        lock = self.tmp / "held"
+        code, out = self.run_tests(f"""def test_a(self):
+  import fcntl
+  with open({str(lock)!r}, 'w') as f:
+   fcntl.flock(f, fcntl.LOCK_EX)
+   subprocess.Popen(['sleep', '60'], pass_fds=(f.fileno(),))
+  time.sleep(60)""", "--timeout", "3")
         self.assertEqual((1, True), (code, "not done after 3 s: test_it.T.test_a" in out), out)
-        state = subprocess.run(["ps", "-o", "stat=", "-p", (self.tmp / "pid").read_text()], capture_output=True, text=True).stdout.strip()
-        self.assertIn(state[:1], ("", "Z"))
+        with lock.open() as f:
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
 
     def test_a_guest_that_does_not_boot(self):
         shutil.copy(REPO / "tools/vm/run.py", self.tmp)

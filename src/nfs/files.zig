@@ -18,11 +18,23 @@ const resolve = @import("opens.zig").resolve;
 const readStateid = @import("opens.zig").readStateid;
 const extended = @import("extended.zig");
 
+/// A concurrent replacement can unlink a file after PUTFH validated it.
+/// Only a descriptor held by our own state keeps that handle live.
+fn metadata(s: *Server, fh: Export.Fh, peer: ?Io.net.IpAddress) !Export.Stat {
+    const st = try named.statFh(s, fh, peer);
+    if (st.nlink == 0 and !fh.isPseudo()) {
+        s.hold();
+        defer s.release();
+        if (!s.holdsHandle(fh)) return error.Stale;
+    }
+    return st;
+}
+
 pub fn getattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, peer: ?Io.net.IpAddress) !Status {
     const requested = try Attrs.readBitmap(r);
     const fh = current orelse return result(w, .getattr, .nofilehandle);
     const view = s.exports.viewFor(fh, peer) catch |err| return result(w, .getattr, fsStatus(err));
-    var st = named.statFh(s, fh, peer) catch |err| {
+    var st = metadata(s, fh, peer) catch |err| {
         log("  GETATTR \"{s}\" -> {t}", .{ fh.label(), err });
         return result(w, .getattr, if (err == error.Access) .access else if (err == error.Stale) .stale else .noent);
     };
@@ -51,7 +63,7 @@ pub fn verify(s: *Server, op: protocol.Op, r: *Xdr.Reader, w: *Xdr.Writer, curre
         if (std.mem.indexOfScalar(u8, &Attrs.supported, bit) == null) return result(w, op, .attrnotsupp);
     }
     const view = s.exports.viewFor(fh, peer) catch |err| return result(w, op, fsStatus(err));
-    var st = named.statFh(s, fh, peer) catch |err| {
+    var st = metadata(s, fh, peer) catch |err| {
         log("  {t} \"{s}\" -> {t}", .{ op, fh.label(), err });
         return result(w, op, if (err == error.Access) .access else if (err == error.Stale) .stale else .noent);
     };
@@ -92,7 +104,7 @@ pub fn accessOp(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh,
     const asked = try r.word();
     const fh = current orelse return result(w, .access, .nofilehandle);
     const view = s.exports.viewFor(fh, peer) catch |err| return result(w, .access, fsStatus(err));
-    const st = named.statFh(s, fh, peer) catch |err| return result(w, .access, if (err == error.Access) .access else if (err == error.Stale) .stale else .noent);
+    const st = metadata(s, fh, peer) catch |err| return result(w, .access, if (err == error.Access) .access else if (err == error.Stale) .stale else .noent);
     // The squashed client's class of the mode decides (barge's own ids
     // with no squash); the write rights only on a writable export.
     const may = view.rights(st);
@@ -928,6 +940,11 @@ pub fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, current: ?Export.Fh, s
         log("  RENAME \"{s}\" in \"{s}\" to \"{s}\" in \"{s}\" -> {t}", .{ old, src.label(), new, dst.label(), err });
         return result(w, .rename, fsStatus(err));
     };
+    if (protocol.delegations and moved.i != null) {
+        s.hold();
+        @import("background.zig").drainNotifications(s);
+        s.release();
+    }
     log("  RENAME \"{s}\" in \"{s}\" to \"{s}\" in \"{s}\"", .{ old, src.label(), new, dst.label() });
     _ = try result(w, .rename, .ok);
     try writeCinfo(w, src_before, dirChangeView(s, src_v, src));
@@ -990,6 +1007,9 @@ fn entriesRefused(s: *Server, view: Exports.View, dir: Export.Fh) ?Status {
     const exp = view.exp orelse return null;
     const st = exp.stat(s.io, dir) catch return null;
     if (st.kind != .directory) return .notdir;
+    // Without squash the kernel checks the real credentials, including
+    // root's search override and access granted through an ACL.
+    if (view.squash == null) return null;
     return if (view.rights(st) & 3 == 3) null else .access;
 }
 

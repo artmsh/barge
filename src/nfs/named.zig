@@ -283,6 +283,15 @@ fn read(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenc
     return .ok;
 }
 
+/// Serialize the read and replacement on the base inode, including
+/// both sides of an attribute rename and aliases in other exports.
+pub fn lockAttrs(s: *Server, base: Export.Fh) *std.Io.Mutex {
+    const fid = base.wire()[2 .. base.len - Export.Fh.tag_len];
+    const lock = &s.attr_locks[@intCast(std.hash.Wyhash.hash(0, fid) % s.attr_locks.len)];
+    lock.lockUncancelable(s.io);
+    return lock;
+}
+
 pub fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequenced) !Status {
     const given = try readStateid(r);
     const offset = try r.hyper();
@@ -302,6 +311,8 @@ pub fn write(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Se
     // the holder of a delegation on the file keeps it (dk 1879)
     const change = s.changeBegin(base, seq.clientid, .meta) catch return result(w, .write, .delay);
     defer s.changeEnd(change);
+    const lock = lockAttrs(s, base);
+    defer lock.unlock(s.io);
     var name: AttrName = undefined;
     const attr = exp.attrName(&fh, &name) catch |err| return result(w, .write, attrStatus(err));
     var buf: [Export.xattr_max]u8 = undefined;
@@ -352,6 +363,8 @@ fn setattr(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, fh: Export.Fh, seq: *Sequ
         if (may != .ok) return setattrDone(w, may, done);
         const change = s.changeBegin(base, seq.clientid, .meta) catch return setattrDone(w, .delay, done);
         defer s.changeEnd(change);
+        const lock = lockAttrs(s, base);
+        defer lock.unlock(s.io);
         var name: AttrName = undefined;
         const attr = exp.attrName(&fh, &name) catch |err| return setattrDone(w, attrStatus(err), done);
         var buf: [Export.xattr_max]u8 = undefined;
@@ -389,8 +402,11 @@ fn remove(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dir: Export.Fh, seq: *Sequ
     const exp = v.exp orelse return result(w, .remove, .rofs);
     if (!v.writable) return result(w, .remove, .rofs);
     const before = baseChange(s, exp, dir);
-    const change = s.changeBegin(exp.baseOf(dir), seq.clientid, .meta) catch return result(w, .remove, .delay);
+    const base = exp.baseOf(dir);
+    const change = s.changeBegin(base, seq.clientid, .meta) catch return result(w, .remove, .delay);
     defer s.changeEnd(change);
+    const lock = lockAttrs(s, base);
+    defer lock.unlock(s.io);
     v.xattrRemove(exp.baseOf(dir), name) catch |err| {
         log("  REMOVE named \"{s}\" in \"{s}\" -> {t}", .{ name, dir.label(), attrStatus(err) });
         return result(w, .remove, attrStatus(err));
@@ -416,6 +432,8 @@ fn rename(s: *Server, r: *Xdr.Reader, w: *Xdr.Writer, dst: Export.Fh, saved: ?Ex
     const before = baseChange(s, exp, dst);
     const change = s.changeBegin(base, seq.clientid, .meta) catch return result(w, .rename, .delay);
     defer s.changeEnd(change);
+    const lock = lockAttrs(s, base);
+    defer lock.unlock(s.io);
     var buf: [Export.xattr_max]u8 = undefined;
     const len = v.xattrGet(base, old, &buf) catch |err| return result(w, .rename, attrStatus(err));
     if (!std.mem.eql(u8, old, new)) { // onto itself changes nothing (§18.26.3)
